@@ -18,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,6 +79,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.ringagent.call.LiquidColors
 import dev.ringagent.call.LiquidGlassBackground
@@ -98,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var voiceprintRecorder: VoiceprintSampleRecorder
     private var hasOverlayPermission by mutableStateOf(false)
+    private var hasNotificationListenerPermission by mutableStateOf(false)
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -111,6 +116,9 @@ class MainActivity : ComponentActivity() {
         )
         voiceprintRecorder = VoiceprintSampleRecorder(this)
         hasOverlayPermission = Settings.canDrawOverlays(this)
+        hasNotificationListenerPermission = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
 
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -149,6 +157,9 @@ class MainActivity : ComponentActivity() {
                 var museSdkTokenInput by remember { mutableStateOf("") }
                 var museTokenHintMsg by remember { mutableStateOf("") }
                 var fileSettings by remember { mutableStateOf(fileTransferManager.loadSettings()) }
+                var notifForwardEnabled by remember { mutableStateOf(NotificationForwardingStore.isEnabled(this)) }
+                var notifWhitelist by remember { mutableStateOf(NotificationForwardingStore.getWhitelist(this)) }
+                var notifStats by remember { mutableStateOf(NotificationForwardingStore.getStats(this)) }
 
                 // 手机端本地声纹锁状态
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
@@ -208,8 +219,12 @@ class MainActivity : ComponentActivity() {
                     museCallActive = museCallActive,
                     museUi = museUi,
                     hasOverlayPermission = hasOverlayPermission,
+                    hasNotificationListenerPermission = hasNotificationListenerPermission,
                     callMode = callMode,
                     fileSettings = fileSettings,
+                    notifForwardEnabled = notifForwardEnabled,
+                    notifWhitelist = notifWhitelist,
+                    notifStats = notifStats,
                     museSdkTokenInput = museSdkTokenInput,
                     museTokenHintMsg = museTokenHintMsg,
                     wsUrl = wsUrl,
@@ -227,6 +242,19 @@ class MainActivity : ComponentActivity() {
                     onFileSettingsChange = { updated ->
                         fileSettings = updated
                         fileTransferManager.saveSettings(updated)
+                    },
+                    onToggleNotifForward = { enabled ->
+                        notifForwardEnabled = enabled
+                        NotificationForwardingStore.setEnabled(this, enabled)
+                        notifStats = NotificationForwardingStore.getStats(this)
+                    },
+                    onToggleNotifPreset = { preset, checked ->
+                        notifWhitelist = NotificationForwardingStore.togglePreset(this, preset, checked)
+                    },
+                    onOpenNotifListenerSettings = {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        }
                     },
                     onStartMuseDirectCall = {
                         val intent = Intent(this, RingAgentForegroundService::class.java).apply {
@@ -365,6 +393,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hasOverlayPermission = Settings.canDrawOverlays(this)
+        hasNotificationListenerPermission = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
     }
 
     override fun onDestroy() {
@@ -379,14 +410,19 @@ private val SAMPLE_PROMPTS = listOf(
     "建议第 3 句：「好的我知道了，待会儿再给我打过来吧」",
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RingAgentHomeScreen(
     connectionState: ConnectionState,
     museCallActive: Boolean,
     museUi: MuseSdkUiState,
     hasOverlayPermission: Boolean,
+    hasNotificationListenerPermission: Boolean,
     callMode: String,
     fileSettings: FileTransferSettings,
+    notifForwardEnabled: Boolean,
+    notifWhitelist: Set<String>,
+    notifStats: Pair<Int, Int>,
     museSdkTokenInput: String,
     museTokenHintMsg: String,
     wsUrl: String,
@@ -399,6 +435,9 @@ private fun RingAgentHomeScreen(
     recordingSec: Float,
     onCallModeChange: (String) -> Unit,
     onFileSettingsChange: (FileTransferSettings) -> Unit,
+    onToggleNotifForward: (Boolean) -> Unit,
+    onToggleNotifPreset: (WhitelistAppPreset, Boolean) -> Unit,
+    onOpenNotifListenerSettings: () -> Unit,
     onStartMuseDirectCall: () -> Unit,
     onOpenOverlayPermission: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -421,6 +460,7 @@ private fun RingAgentHomeScreen(
     // 已配对时默认收起底层配置抽屉，让主界面保持旗舰级通透感
     var showMuseSetup by remember(museUi.isPaired) { mutableStateOf(!museUi.isPaired) }
     var showFileSettings by remember { mutableStateOf(false) }
+    var showNotifSettings by remember { mutableStateOf(false) }
     var showBridgeConfig by remember { mutableStateOf(false) }
 
     val museOnline = museUi.connectedVmId != null
@@ -864,6 +904,93 @@ private fun RingAgentHomeScreen(
                             uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
                         ),
                     )
+                }
+            }
+
+            // ---------- 4.6 可折叠抽屉：短信与 App 通知白名单转发（端侧拦截验证码） ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.MarkEmailRead,
+                title = "短信与通知白名单转发",
+                subtitle = if (notifForwardEnabled && hasNotificationListenerPermission) {
+                    "已开启 · 已转发 ${notifStats.first} 条 · 拦截敏感验证码 ${notifStats.second} 条"
+                } else if (!hasNotificationListenerPermission) {
+                    "待授权通知读取权限 · 敏感 OTP 验证码默认本地死拦"
+                } else {
+                    "已关闭 · 可按需勾选快递取件码/微信等转发给念念"
+                },
+                expanded = showNotifSettings,
+                onToggle = { showNotifSettings = !showNotifSettings },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("启用白名单转发给云端念念", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                        Text(
+                            "本地脱敏：放行取件码/外卖，死拦支付与登录验证码",
+                            color = LiquidColors.TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(
+                        checked = notifForwardEnabled,
+                        onCheckedChange = onToggleNotifForward,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = LiquidColors.AccentEmerald,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        ),
+                    )
+                }
+
+                if (!hasNotificationListenerPermission) {
+                    GlassActionChip(
+                        icon = Icons.Rounded.NotificationsActive,
+                        label = "前往授权通知读取权限",
+                        accent = LiquidColors.AccentAmber,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onOpenNotifListenerSettings,
+                    )
+                }
+
+                Text(
+                    text = "允许转发的应用白名单（点击切换）：",
+                    color = LiquidColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    NotificationForwardingStore.PRESETS.forEach { preset ->
+                        val checked = NotificationForwardingStore.isPresetChecked(notifWhitelist, preset)
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (checked) LiquidColors.AccentSky.copy(alpha = 0.24f)
+                                    else Color.White.copy(alpha = 0.06f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (checked) LiquidColors.AccentSky.copy(alpha = 0.60f)
+                                    else Color.White.copy(alpha = 0.14f),
+                                    CircleShape,
+                                )
+                                .clickable { onToggleNotifPreset(preset, !checked) }
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = preset.label,
+                                color = if (checked) LiquidColors.TextPrimary else LiquidColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
                 }
             }
 

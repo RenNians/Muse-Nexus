@@ -23,6 +23,7 @@ import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.ServiceEvent
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
+import jp.nuits.muse.protocol.sendChat
 import jp.nuits.muse.protocol.withCallSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -90,6 +91,7 @@ class MuseGadgetController private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val store = GadgetStateStore(File(appContext.noBackupFilesDir, "muse"))
+    private val butlerSkills = ButlerSkillExecutor(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _uiState = MutableStateFlow(buildInitialState())
@@ -256,10 +258,10 @@ class MuseGadgetController private constructor(context: Context) {
             version = "0.2.0",
             modelId = "ringagent-android",
             modelName = "${Build.MANUFACTURER} ${Build.MODEL}".take(64).replace("\"", ""),
-            guide = "RingAgent is the user's personal Android phone companion. " +
-                "Use ringagent.ring to ring the user's phone screen with an incoming call alert, " +
-                "ringagent.send_file to send files or images to the user's Dynamic Island (size-capped & Wi-Fi safe), " +
-                "and ringagent.status to check battery and charging state.",
+            guide = "RingAgent is the user's personal Android phone butler. " +
+                "Skills: ringagent.ring (full-screen incoming call), ringagent.send_file (Dynamic Island file/image transfer), " +
+                "ringagent.status (battery/network/lock state), ringagent.alert (Dynamic Island popup), " +
+                "ringagent.set_alarm (system alarm), ringagent.open_app (launch app), ringagent.set_clipboard (copy text).",
         )
 
         val service = GadgetService(
@@ -439,6 +441,26 @@ class MuseGadgetController private constructor(context: Context) {
         _uiState.value = _uiState.value.copy(isVoiceCallActive = false)
     }
 
+    /**
+     * 将白名单通知或快递取件码通过 Muse 官方加密通道异步转发给云端真·念念。
+     * 所有敏感验证码在进入本方法前已由 PrivacyRedactor 拦截。
+     */
+    fun forwardNotificationToMuse(messageText: String) {
+        val pairing = store.loadPairing() ?: return
+        scope.launch {
+            runCatching {
+                val targetVmId = _uiState.value.connectedVmId
+                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                store.withCallSession(targetVmId) { link ->
+                    link.sendChat(messageText)
+                }
+                Log.i(TAG, "Forwarded notification to Muse vm=$targetVmId len=${messageText.length}")
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to forward notification to Muse: ${err.message}")
+            }
+        }
+    }
+
     private suspend fun resolveVmId(accessToken: String, apiUrlV2: String, preferredVmId: String?): String =
         withContext(Dispatchers.IO) {
             val (vms, status) = MuseApi.fetchVmsWithStatus(accessToken, ServerHosts.apiRoot(apiUrlV2))
@@ -505,20 +527,73 @@ class MuseGadgetController private constructor(context: Context) {
 
         val statusCmd = Command(
             name = "ringagent.status",
-            description = "Read Android phone battery level, charging state, and device model.",
+            description = "Read phone battery, charging, network type, screen/lock state, and notification filter counters.",
         ) {
-            val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-            val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
-            val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
-            JSONObject()
-                .put("battery_percent", pct)
-                .put("charging", charging)
-                .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
-                .put("android_version", Build.VERSION.RELEASE)
+            butlerSkills.readDeviceStatus()
+        }
+
+        val alertCmd = Command(
+            name = "ringagent.alert",
+            description = "Show a brief notification card on the phone's top Dynamic Island.",
+            required = mapOf(
+                "title" to Parameter(JsonType.STRING, "Short alert title"),
+                "message" to Parameter(JsonType.STRING, "Alert message text"),
+            ),
+            optional = mapOf(
+                "accent" to Parameter(JsonType.STRING, "Color accent: sky, emerald, amber, or rose"),
+                "duration_sec" to Parameter(JsonType.INTEGER, "Display duration in seconds (3..15)"),
+            ),
+        ) { args ->
+            butlerSkills.showDynamicAlert(
+                title = args.optString("title", "念念提醒"),
+                message = args.optString("message", ""),
+                accent = args.optString("accent", "sky"),
+                durationSec = args.optInt("duration_sec", 6),
+            )
+        }
+
+        val setAlarmCmd = Command(
+            name = "ringagent.set_alarm",
+            description = "Schedule a real Android system alarm on the user's phone.",
+            required = mapOf(
+                "hour" to Parameter(JsonType.INTEGER, "Hour in 24h format (0..23)"),
+                "minute" to Parameter(JsonType.INTEGER, "Minute (0..59)"),
+            ),
+            optional = mapOf(
+                "message" to Parameter(JsonType.STRING, "Alarm label"),
+            ),
+        ) { args ->
+            butlerSkills.setSystemAlarm(
+                hour = args.optInt("hour", -1),
+                minute = args.optInt("minute", -1),
+                message = args.optString("message", "念念提醒闹钟"),
+            )
+        }
+
+        val openAppCmd = Command(
+            name = "ringagent.open_app",
+            description = "Launch an installed Android app by Chinese/English name or package name.",
+            required = mapOf(
+                "app" to Parameter(JsonType.STRING, "App name (e.g. 微信, 网易云音乐) or Android package name"),
+            ),
+        ) { args ->
+            butlerSkills.openInstalledApp(args.optString("app", ""))
+        }
+
+        val clipboardCmd = Command(
+            name = "ringagent.set_clipboard",
+            description = "Copy text into the user's Android clipboard and show a Dynamic Island toast.",
+            required = mapOf(
+                "text" to Parameter(JsonType.STRING, "Text to copy into clipboard"),
+            ),
+            optional = mapOf(
+                "label" to Parameter(JsonType.STRING, "Clipboard label"),
+            ),
+        ) { args ->
+            butlerSkills.setClipboardText(
+                text = args.optString("text", ""),
+                label = args.optString("label", "RingAgent"),
+            )
         }
 
         val sendFileCmd = Command(
@@ -552,7 +627,7 @@ class MuseGadgetController private constructor(context: Context) {
                 .put("file_name", req.fileName)
         }
 
-        return listOf(ringCmd, statusCmd, sendFileCmd)
+        return listOf(ringCmd, statusCmd, alertCmd, setAlarmCmd, openAppCmd, clipboardCmd, sendFileCmd)
     }
 
     private fun buildInitialState(): MuseSdkUiState {
