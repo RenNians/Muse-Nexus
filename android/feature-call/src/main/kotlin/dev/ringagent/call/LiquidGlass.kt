@@ -85,7 +85,7 @@ data class RingAppearanceConfig(
     val scrimAlpha: Float = 0.16f,
     val borderGlow: Float = 0.16f,
     val islandPersistentIdle: Boolean = false,
-    val islandTopOffsetDp: Float = 6f,
+    val islandTopOffsetDp: Float = 0f,
     val onboardingCompleted: Boolean = false,
 ) {
     val isDark: Boolean get() = themeMode == RingThemeMode.DARK

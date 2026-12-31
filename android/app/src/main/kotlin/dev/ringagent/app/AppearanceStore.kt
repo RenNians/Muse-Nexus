@@ -64,7 +64,7 @@ object AppearanceStore {
             scrimAlpha = prefs.getFloat(KEY_SCRIM_ALPHA, 0.16f).coerceIn(0f, 0.70f),
             borderGlow = prefs.getFloat(KEY_BORDER_GLOW, 0.16f).coerceIn(0.06f, 0.35f),
             islandPersistentIdle = prefs.getBoolean(KEY_ISLAND_PERSISTENT, false),
-            islandTopOffsetDp = prefs.getFloat(KEY_ISLAND_TOP_OFFSET, 6f).coerceIn(-32f, 56f),
+            islandTopOffsetDp = prefs.getFloat(KEY_ISLAND_TOP_OFFSET, 0f).coerceIn(-24f, 56f),
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_DONE, false),
         )
         _state.value = loaded

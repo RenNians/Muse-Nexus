@@ -12,6 +12,7 @@ import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -64,6 +65,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
@@ -176,9 +179,10 @@ class DynamicIslandOverlay(
     }
 
     private fun computeTargetY(offsetDp: Float): Int {
-        val basePx = resolveStatusBarHeightPx()
+        // 基准设为状态栏高度的 68%（既紧贴挖孔下沿不显偏低，又确保整块胶囊稳妥可点击不被状态栏吞噬）
+        val basePx = (resolveStatusBarHeightPx() * 0.68f).toInt()
         val deltaPx = (offsetDp * context.resources.displayMetrics.density).toInt()
-        return (basePx + deltaPx).coerceAtLeast(0)
+        return (basePx + deltaPx).coerceAtLeast(4)
     }
 
     private fun updateTopOffset(offsetDp: Float) {
@@ -345,28 +349,65 @@ private fun DynamicIslandSurface(
 
     val cornerRadius by animateDpAsState(
         targetValue = if (isExpanded) 20.dp else 15.dp,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        animationSpec = spring(
+            dampingRatio = 0.58f,
+            stiffness = 780f,
+        ),
         label = "islandCorner",
     )
 
-    // 仅包裹实际可见尺寸，不占满全宽以免遮挡两侧点击
+    // 果冻 DuangDuang 弹跳微形变：每次展开/收起时触发一次极速 Q 弹过冲
+    val jellyScaleX = remember { Animatable(1f) }
+    val jellyScaleY = remember { Animatable(1f) }
+    LaunchedEffect(isExpanded) {
+        if (isExpanded) {
+            jellyScaleX.snapTo(0.92f)
+            jellyScaleY.snapTo(0.86f)
+            launch {
+                jellyScaleX.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.48f, stiffness = 820f),
+                )
+            }
+            jellyScaleY.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.45f, stiffness = 760f),
+            )
+        } else {
+            jellyScaleX.snapTo(1.06f)
+            jellyScaleY.snapTo(0.93f)
+            launch {
+                jellyScaleX.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.52f, stiffness = 860f),
+                )
+            }
+            jellyScaleY.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.54f, stiffness = 860f),
+            )
+        }
+    }
+
+    // 预留少量四周弹性溢出空间，防止果冻放大过冲时被裁切
     Box(
-        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
         AnimatedVisibility(
             visible = visible,
-            enter = fadeIn(tween(150)) + scaleIn(
-                initialScale = 0.88f,
-                animationSpec = tween(200, easing = FastOutSlowInEasing),
+            enter = fadeIn(tween(110)) + scaleIn(
+                initialScale = 0.72f,
+                transformOrigin = TransformOrigin(0.5f, 0f),
+                animationSpec = spring(dampingRatio = 0.52f, stiffness = 820f),
             ),
-            exit = fadeOut(tween(130)) + scaleOut(
-                targetScale = 0.90f,
-                animationSpec = tween(140, easing = FastOutSlowInEasing),
+            exit = fadeOut(tween(100)) + scaleOut(
+                targetScale = 0.78f,
+                transformOrigin = TransformOrigin(0.5f, 0f),
+                animationSpec = tween(110, easing = FastOutSlowInEasing),
             ),
         ) {
             val shape = RoundedCornerShape(cornerRadius)
-            // 未展开状态整块表面全部可点击，确保手指点任何像素都能 100% 灵敏展开
             val wholeClickModifier = if (!isExpanded) {
                 Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -379,6 +420,11 @@ private fun DynamicIslandSurface(
 
             Box(
                 modifier = Modifier
+                    .graphicsLayer {
+                        scaleX = jellyScaleX.value
+                        scaleY = jellyScaleY.value
+                        transformOrigin = TransformOrigin(0.5f, 0f)
+                    }
                     .shadow(
                         elevation = if (isExpanded) 14.dp else 6.dp,
                         shape = shape,
@@ -394,17 +440,17 @@ private fun DynamicIslandSurface(
                     )
                     .then(wholeClickModifier),
             ) {
-                // 单一尺寸变换源（SizeTransform），彻底避免多层尺寸动画打架导致的抽搐与闪烁
+                // 单源高刚度低阻尼果冻弹簧形变：极速瞬间展开 + 清脆 DuangDuang 回弹
                 AnimatedContent(
                     targetState = state,
                     contentAlignment = Alignment.TopCenter,
                     transitionSpec = {
-                        (fadeIn(tween(170, delayMillis = 55)) togetherWith fadeOut(tween(80)))
+                        (fadeIn(tween(90)) togetherWith fadeOut(tween(55)))
                             .using(
                                 SizeTransform(clip = true) { _, _ ->
                                     spring(
-                                        dampingRatio = 0.86f,
-                                        stiffness = 440f,
+                                        dampingRatio = 0.55f,
+                                        stiffness = 780f,
                                     )
                                 }
                             )

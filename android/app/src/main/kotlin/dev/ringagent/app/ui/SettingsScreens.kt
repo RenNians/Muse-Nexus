@@ -707,10 +707,10 @@ private fun DynamicIslandSubContent(
             }
 
             LabeledSlider(
-                label = "状态栏下方偏移（默认 +6 dp 防误触遮挡）",
+                label = "顶部位置微调（向上负值更贴挖孔，向下正值下移）",
                 valueText = "${cfg.islandTopOffsetDp.toInt()} dp",
                 value = cfg.islandTopOffsetDp,
-                valueRange = -32f..56f,
+                valueRange = -24f..56f,
                 onValueChange = { v -> actions.onUpdateAppearance { it.copy(islandTopOffsetDp = v) } },
             )
         }
