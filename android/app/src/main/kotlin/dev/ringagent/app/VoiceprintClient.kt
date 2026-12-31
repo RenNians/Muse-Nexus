@@ -1,7 +1,9 @@
 package dev.ringagent.app
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -12,13 +14,16 @@ import kotlin.concurrent.thread
 /**
  * 手机端本地声纹录入专用 16kHz / 16-bit / 单声道 PCM 采集器。
  *
- * 与通话麦克风使用完全一致的 VOICE_COMMUNICATION + AEC + NS 声学链路，
- * 确保端侧录下的声纹特征与真实通话时高度匹配。
+ * 录音期间与真实通话保持完全一致的 MODE_IN_COMMUNICATION + VOICE_COMMUNICATION + AEC + NS 声学链路，
+ * 避免普通模式与通话模式硬件 DSP 滤波差异导致真机通话时声纹相似度偏低误拦主人。
  */
 class VoiceprintSampleRecorder(
+    context: Context,
     private val sampleRate: Int = 16_000,
     private val maxDurationSec: Float = 8.0f,
 ) {
+    private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
+    private var previousAudioMode: Int? = null
     @Volatile
     private var recording = false
     private var worker: Thread? = null
@@ -35,6 +40,14 @@ class VoiceprintSampleRecorder(
     ): Boolean {
         if (recording) return false
         output.reset()
+
+        // 切到与真实通话一致的通信音频模式，确保硬件 DSP 频响一致
+        runCatching {
+            audioManager?.let { am ->
+                previousAudioMode = am.mode
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
+        }
 
         val chunkBytes = 3200 // 100ms @ 16kHz 16-bit mono
         val minBuf = AudioRecord.getMinBufferSize(
@@ -125,5 +138,10 @@ class VoiceprintSampleRecorder(
             audioRecord?.release()
         }
         audioRecord = null
+        // 还原录音前的系统音频模式
+        previousAudioMode?.let { prev ->
+            runCatching { audioManager?.mode = prev }
+        }
+        previousAudioMode = null
     }
 }

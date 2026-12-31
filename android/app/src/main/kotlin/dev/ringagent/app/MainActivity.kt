@@ -25,7 +25,9 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -47,7 +49,7 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
 
-    private val voiceprintRecorder = VoiceprintSampleRecorder()
+    private lateinit var voiceprintRecorder: VoiceprintSampleRecorder
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -55,6 +57,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        voiceprintRecorder = VoiceprintSampleRecorder(this)
 
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -90,6 +93,7 @@ class MainActivity : ComponentActivity() {
                         vpStatus = st
                         vpMessage = when {
                             !st.ready -> st.loadError.ifBlank { "本地声纹引擎未就绪" }
+                            !st.enabled -> "声纹锁已临时关闭（通话语音将全部直通服务端）"
                             st.enrolled -> "本地声纹锁已生效（已录 ${st.enrolledCount} 句 · 旁人声音直接在手机端拦截）"
                             else -> "本地模型已就绪！请录制 3 句你的声音开启端侧声纹锁"
                         }
@@ -104,6 +108,7 @@ class MainActivity : ComponentActivity() {
                             .onSuccess { newCount ->
                                 vpStatus = LocalVoiceprintStatus(
                                     ready = true,
+                                    enabled = vpEngine.isLockEnabled(),
                                     enrolled = newCount > 0,
                                     enrolledCount = newCount,
                                 )
@@ -202,6 +207,15 @@ class MainActivity : ComponentActivity() {
                             enrollCollectedPcmLocally(bytes)
                         }
                     },
+                    onToggleVoiceprintLock = { enabled ->
+                        val st = vpEngine.setLockEnabled(enabled)
+                        vpStatus = st
+                        vpMessage = when {
+                            !st.enabled -> "声纹锁已关闭（通话语音将直接发往服务端，不再拦截）"
+                            st.enrolled -> "本地声纹锁已开启（已录 ${st.enrolledCount} 句）"
+                            else -> "本地声纹锁已开启，请先录制 3 句你的声音"
+                        }
+                    },
                     onRefreshVoiceprint = { refreshLocalVoiceprintStatus() },
                     onClearVoiceprint = {
                         scope.launch {
@@ -256,6 +270,7 @@ private fun P0ControlPanel(
     onOpenFullScreenPermission: () -> Unit,
     onTestWakeup: () -> Unit,
     onToggleVoiceprintRecord: () -> Unit,
+    onToggleVoiceprintLock: (Boolean) -> Unit,
     onRefreshVoiceprint: () -> Unit,
     onClearVoiceprint: () -> Unit,
 ) {
@@ -320,15 +335,34 @@ private fun P0ControlPanel(
             ) {
                 val count = vpStatus?.enrolledCount ?: 0
                 val ready = vpStatus?.ready == true
-                Text(
-                    text = "手机本地声纹锁（已录 $count 句 · 端侧拦截旁人）",
-                    style = MaterialTheme.typography.titleMedium,
-                )
+                val enabled = vpStatus?.enabled ?: true
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "手机本地声纹锁（已录 $count 句）",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = onToggleVoiceprintLock,
+                        enabled = !isRecordingVp && !isProcessingVp,
+                    )
+                }
                 Text(
                     text = vpMessage,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (!vpStatus?.lastScoreHint.isNullOrBlank()) {
+                    Text(
+                        text = vpStatus?.lastScoreHint.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
                 if (ready && count < 3) {
                     Text(
                         text = SAMPLE_PROMPTS[count.coerceIn(0, SAMPLE_PROMPTS.lastIndex)],

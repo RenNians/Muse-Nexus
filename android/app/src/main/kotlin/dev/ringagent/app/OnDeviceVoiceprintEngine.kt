@@ -20,9 +20,11 @@ import kotlin.math.sqrt
 /** 手机端本地声纹锁状态快照。 */
 data class LocalVoiceprintStatus(
     val ready: Boolean = false,
+    val enabled: Boolean = true,
     val enrolled: Boolean = false,
     val enrolledCount: Int = 0,
     val loadError: String = "",
+    val lastScoreHint: String = "",
 )
 
 /** 单次本地声纹核验结果。 */
@@ -43,6 +45,7 @@ data class LocalVoiceprintCheck(
 class OnDeviceVoiceprintEngine private constructor(private val appContext: Context) {
 
     private val lock = Any()
+    private val prefs = appContext.getSharedPreferences("ringagent_voiceprint_prefs", Context.MODE_PRIVATE)
     private val modelsDir = File(appContext.filesDir, "models")
     private val sileroFile = File(modelsDir, SILERO_MODEL_NAME)
     private val campplusFile = File(modelsDir, CAMPPLUS_MODEL_NAME)
@@ -54,7 +57,19 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
     private var centroid: FloatArray = FloatArray(0)
 
     @Volatile
+    private var lastScoreHint: String = ""
+
+    @Volatile
     private var initialized = false
+
+    fun isLockEnabled(): Boolean = prefs.getBoolean(KEY_LOCK_ENABLED, true)
+
+    fun setLockEnabled(enabled: Boolean): LocalVoiceprintStatus {
+        prefs.edit().putBoolean(KEY_LOCK_ENABLED, enabled).apply()
+        synchronized(lock) {
+            return statusSnapshotLocked()
+        }
+    }
 
     /** 确保模型文件已就绪、CAM++ 提取器已初始化并读取已保存的主人声纹。 */
     fun ensureInitialized(): LocalVoiceprintStatus {
@@ -148,8 +163,14 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
                 if (s > bestSample) bestSample = s
             }
             val finalScore = maxOf(centroidScore, bestSample * 0.96f)
+            val matched = finalScore >= threshold
+            lastScoreHint = if (matched) {
+                "最近通话声纹：已放行 (得分 ${String.format("%.2f", finalScore)} >= ${String.format("%.2f", threshold)})"
+            } else {
+                "最近通话声纹：已拦截 (得分 ${String.format("%.2f", finalScore)} < ${String.format("%.2f", threshold)}，若为本人请清空重录)"
+            }
             return LocalVoiceprintCheck(
-                isOwner = finalScore >= threshold,
+                isOwner = matched,
                 score = finalScore,
                 threshold = threshold,
             )
@@ -159,6 +180,10 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
     /** 为单通电话创建独立的本地 Silero VAD + CAM++ 声纹门控实例。 */
     fun createCallVoiceGate(onEmitUplinkPcm: (ByteArray) -> Unit): OnDeviceCallVoiceGate? {
         val st = ensureInitialized()
+        if (!st.enabled) {
+            Log.i(TAG, "用户已手动关闭本地声纹锁，上行音频直通")
+            return null
+        }
         if (!st.ready || !st.enrolled || !sileroFile.isFile) {
             Log.i(TAG, "本地声纹门控未激活（ready=${st.ready}, enrolled=${st.enrolled}），上行音频直通")
             return null
@@ -176,9 +201,11 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
 
     private fun statusSnapshotLocked(): LocalVoiceprintStatus = LocalVoiceprintStatus(
         ready = extractor != null && sileroFile.isFile,
+        enabled = isLockEnabled(),
         enrolled = centroid.isNotEmpty(),
         enrolledCount = embeddings.size,
         loadError = loadError,
+        lastScoreHint = lastScoreHint,
     )
 
     private fun extractEmbeddingLocked(ex: SpeakerEmbeddingExtractor, samples: FloatArray): FloatArray {
@@ -251,11 +278,13 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
 
     companion object {
         private const val TAG = "RingAgentVoiceprint"
+        private const val KEY_LOCK_ENABLED = "voiceprint_lock_enabled"
         const val SAMPLE_RATE = 16_000
         const val SILERO_MODEL_NAME = "silero_vad.onnx"
         const val CAMPPLUS_MODEL_NAME = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-        const val DEFAULT_THRESHOLD = 0.52f
-        const val BARGE_IN_THRESHOLD = 0.48f
+        // 适配免提/通话模式 DSP 频响后的推荐阈值（仍可有效拦截常见旁人声音）
+        const val DEFAULT_THRESHOLD = 0.40f
+        const val BARGE_IN_THRESHOLD = 0.36f
         private const val MAX_SAMPLES = 10
 
         @Volatile
