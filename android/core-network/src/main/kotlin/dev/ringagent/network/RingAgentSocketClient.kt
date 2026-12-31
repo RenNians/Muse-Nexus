@@ -1,5 +1,6 @@
 package dev.ringagent.network
 
+import java.util.logging.Logger
 import dev.ringagent.protocol.AudioChunkPayload
 import dev.ringagent.protocol.AuthHelloPayload
 import dev.ringagent.protocol.CallActionPayload
@@ -28,6 +29,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /** 长连接状态枚举，用于界面展示与重连控制。 */
@@ -76,6 +78,7 @@ class RingAgentSocketClient(
     @Volatile
     private var manualDisconnect: Boolean = false
 
+    private val connectionGen = AtomicLong(0L)
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
@@ -92,10 +95,12 @@ class RingAgentSocketClient(
     /** 主动断开连接，停止自动重连与心跳。 */
     fun disconnect() {
         manualDisconnect = true
+        connectionGen.incrementAndGet()
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
-        activeSocket?.close(1000, "Client disconnected")
+        val old = activeSocket
         activeSocket = null
+        old?.close(1000, "Client disconnected")
         _state.value = ConnectionState.DISCONNECTED
     }
 
@@ -138,7 +143,14 @@ class RingAgentSocketClient(
         )
 
     private fun openSocket(config: SocketConfig) {
-        activeSocket?.cancel()
+        // 递增连接代次并清空旧引用，任何旧连接的异步回调因代次不匹配会被立即忽略，绝不误伤新连接
+        val myGen = connectionGen.incrementAndGet()
+        val previous = activeSocket
+        activeSocket = null
+        heartbeatJob?.cancel()
+        previous?.close(1000, "Replacing connection")
+        previous?.cancel()
+
         _state.value = if (reconnectAttempt == 0) ConnectionState.CONNECTING else ConnectionState.RECONNECTING
 
         val request = Request.Builder().url(config.serverWsUrl).build()
@@ -146,6 +158,11 @@ class RingAgentSocketClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (myGen != connectionGen.get()) {
+                        webSocket.close(1000, "Stale socket")
+                        return
+                    }
+                    logger.info("WebSocket 已连接 (gen=$myGen)，发送 auth.hello 握手")
                     // 连接建立后立即发出 auth.hello 握手
                     val hello = RingProtocol.buildEnvelope(
                         EventTypes.AUTH_HELLO,
@@ -159,15 +176,18 @@ class RingAgentSocketClient(
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (myGen != connectionGen.get()) return
                     val env = runCatching {
                         RingProtocol.json.decodeFromString<Envelope>(text)
                     }.getOrNull() ?: return
 
                     if (env.type == EventTypes.AUTH_OK) {
+                        logger.info("设备鉴权成功 (gen=$myGen)，进入在线待命状态")
                         reconnectAttempt = 0
                         _state.value = ConnectionState.CONNECTED_AUTHED
                         startHeartbeat(config.heartbeatIntervalMs)
                     } else if (env.type == EventTypes.AUTH_ERROR) {
+                        logger.warning("设备鉴权失败 (gen=$myGen)，停止自动重连，请检查设备令牌")
                         // 令牌错误属于配置问题，停止盲目重连避免刷爆服务端日志
                         manualDisconnect = true
                         _state.value = ConnectionState.DISCONNECTED
@@ -177,11 +197,15 @@ class RingAgentSocketClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    handleConnectionLost()
+                    if (myGen != connectionGen.get()) return
+                    logger.warning("WebSocket 已关闭 (gen=$myGen): code=$code, reason=$reason")
+                    handleConnectionLost(myGen)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    handleConnectionLost()
+                    if (myGen != connectionGen.get()) return
+                    logger.warning("WebSocket 连接异常 (gen=$myGen): ${t.javaClass.simpleName}: ${t.message}")
+                    handleConnectionLost(myGen)
                 }
             },
         )
@@ -204,7 +228,8 @@ class RingAgentSocketClient(
         }
     }
 
-    private fun handleConnectionLost() {
+    private fun handleConnectionLost(failedGen: Long) {
+        if (failedGen != connectionGen.get()) return
         heartbeatJob?.cancel()
         activeSocket = null
         if (manualDisconnect) {
@@ -218,10 +243,15 @@ class RingAgentSocketClient(
             // 指数退避重连：2s -> 4s -> 8s -> 最大 30s，避免弱网耗电
             val delaySec = min(30L, 2L shl min(reconnectAttempt, 4))
             reconnectAttempt += 1
+            logger.info("将在 ${delaySec}s 后发起第 $reconnectAttempt 次自动重连")
             delay(delaySec * 1000L)
-            if (!manualDisconnect) {
+            if (!manualDisconnect && failedGen == connectionGen.get()) {
                 openSocket(config)
             }
         }
+    }
+
+    companion object {
+        private val logger: Logger = Logger.getLogger("RingAgentSocket")
     }
 }
