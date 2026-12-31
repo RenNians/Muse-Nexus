@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -36,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -270,6 +272,25 @@ class RingAgentForegroundService : Service() {
         currentCallId = callId
         callRinger.stop()
         CallNotificationHelper.cancelCallNotification(this)
+
+        val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
+        val callMode = prefs.getString(PREF_CALL_MODE, CALL_MODE_MUSE_OFFICIAL) ?: CALL_MODE_MUSE_OFFICIAL
+        if (callMode == CALL_MODE_MUSE_OFFICIAL) {
+            // Muse 官方通话模式：先向服务端确认接听（停止闹钟重呼），随后优雅结束语音占位并直跳 Muse 官方应用
+            socketClient.sendCallAccept(callId)
+            val museUrl = prefs.getString(PREF_MUSE_URL, DEFAULT_MUSE_URL)
+                ?.trim()
+                ?.ifBlank { DEFAULT_MUSE_URL }
+                ?: DEFAULT_MUSE_URL
+            launchMuseOfficialApp(museUrl)
+            serviceScope.launch {
+                delay(250L)
+                socketClient.sendCallEnd(callId, reason = "handoff_muse_official")
+                cleanupActiveCall()
+            }
+            return
+        }
+
         callAudioRouter.startCallAudio()
         audioRecorder.setMuted(false)
         audioPlayer.start()
@@ -317,6 +338,25 @@ class RingAgentForegroundService : Service() {
                         autoAnswered = true,
                     )
                 )
+            }
+        }
+    }
+
+    private fun launchMuseOfficialApp(targetUrl: String) {
+        // 优先直接以 VIEW Intent 打开 muse.ai（已安装 Muse WebAPK 时系统直接拉起独立 Muse 应用），失败时兜底通用浏览器
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val launched = runCatching {
+            startActivity(viewIntent)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            runCatching {
+                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(DEFAULT_MUSE_URL)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
             }
         }
     }
@@ -432,6 +472,12 @@ class RingAgentForegroundService : Service() {
         const val EXTRA_WS_URL = "extra_ws_url"
         const val EXTRA_DEVICE_ID = "extra_device_id"
         const val EXTRA_DEVICE_TOKEN = "extra_device_token"
+
+        const val PREF_CALL_MODE = "call_mode"
+        const val PREF_MUSE_URL = "muse_entry_url"
+        const val CALL_MODE_MUSE_OFFICIAL = "muse_official"
+        const val CALL_MODE_CUSTOM_TTS = "custom_tts"
+        const val DEFAULT_MUSE_URL = "https://muse.ai"
 
         private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
         val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()

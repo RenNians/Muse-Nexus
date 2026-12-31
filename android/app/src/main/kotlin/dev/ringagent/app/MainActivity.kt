@@ -79,6 +79,18 @@ class MainActivity : ComponentActivity() {
                 var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
                 var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
                 var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "dev-device-token-001") ?: "dev-device-token-001") }
+                var callMode by remember {
+                    mutableStateOf(
+                        prefs.getString(RingAgentForegroundService.PREF_CALL_MODE, RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL)
+                            ?: RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
+                    )
+                }
+                var museEntryUrl by remember {
+                    mutableStateOf(
+                        prefs.getString(RingAgentForegroundService.PREF_MUSE_URL, RingAgentForegroundService.DEFAULT_MUSE_URL)
+                            ?: RingAgentForegroundService.DEFAULT_MUSE_URL
+                    )
+                }
 
                 // 手机端本地声纹锁状态（全程端侧推理，不依赖服务端）
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
@@ -134,6 +146,8 @@ class MainActivity : ComponentActivity() {
                     wsUrl = wsUrl,
                     deviceId = deviceId,
                     deviceToken = deviceToken,
+                    callMode = callMode,
+                    museEntryUrl = museEntryUrl,
                     vpStatus = vpStatus,
                     vpMessage = vpMessage,
                     isRecordingVp = isRecordingVp,
@@ -142,6 +156,14 @@ class MainActivity : ComponentActivity() {
                     onWsUrlChange = { wsUrl = it },
                     onDeviceIdChange = { deviceId = it },
                     onDeviceTokenChange = { deviceToken = it },
+                    onCallModeChange = { nextMode ->
+                        callMode = nextMode
+                        prefs.edit().putString(RingAgentForegroundService.PREF_CALL_MODE, nextMode).apply()
+                    },
+                    onMuseEntryUrlChange = { nextUrl ->
+                        museEntryUrl = nextUrl
+                        prefs.edit().putString(RingAgentForegroundService.PREF_MUSE_URL, nextUrl.trim()).apply()
+                    },
                     onConnect = {
                         prefs.edit()
                             .putString("ws_url", wsUrl.trim())
@@ -257,6 +279,8 @@ private fun P0ControlPanel(
     wsUrl: String,
     deviceId: String,
     deviceToken: String,
+    callMode: String,
+    museEntryUrl: String,
     vpStatus: LocalVoiceprintStatus?,
     vpMessage: String,
     isRecordingVp: Boolean,
@@ -265,6 +289,8 @@ private fun P0ControlPanel(
     onWsUrlChange: (String) -> Unit,
     onDeviceIdChange: (String) -> Unit,
     onDeviceTokenChange: (String) -> Unit,
+    onCallModeChange: (String) -> Unit,
+    onMuseEntryUrlChange: (String) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -325,6 +351,55 @@ private fun P0ControlPanel(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("测试快捷反向唤醒（触发一通来电）")
+        }
+
+        // ---------- 通话接听模式设置卡片（Muse 官方原声 vs 自定义克隆音色） ----------
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val isOfficial = callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
+                Text(
+                    text = "通话语音模式",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = if (isOfficial) {
+                        "当前：Muse 官方通话模式（接听后自动跳转 Muse 官方应用，100% 真·念念原声与记忆，零外接 TTS 费用）"
+                    } else {
+                        "当前：自定义音色直连模式（在灵响内使用外部 ASR + 主脑桥接 + 克隆音色 TTS 与本地声纹锁）"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isOfficial) {
+                        Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
+                            Text("Muse 官方通话")
+                        }
+                        OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
+                            Text("自定义音色")
+                        }
+                    } else {
+                        OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
+                            Text("Muse 官方通话")
+                        }
+                        Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
+                            Text("自定义音色")
+                        }
+                    }
+                }
+                if (isOfficial) {
+                    OutlinedTextField(
+                        value = museEntryUrl,
+                        onValueChange = onMuseEntryUrlChange,
+                        label = { Text("Muse 跳转地址（默认自动唤起 Muse 应用）") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                }
+            }
         }
 
         // ---------- 手机端本地声纹锁设置卡片 ----------
