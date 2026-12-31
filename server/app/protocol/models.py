@@ -36,6 +36,7 @@ class EventType(StrEnum):
     AUDIO_INTERRUPT = "audio.interrupt"
     CALL_TRANSCRIPT = "call.transcript"
     WAKEUP_TRIGGER = "wakeup.trigger"
+    FILE_OFFER = "file.offer"
 
 
 class CallMode(StrEnum):
@@ -143,6 +144,21 @@ class WakeupTriggerPayload(BaseModel):
     source: Literal["shortcut", "kws", "manual_button"]
     keyword: str | None = Field(default=None, max_length=32)
     want_call: bool = True
+
+
+class FileOfferPayload(BaseModel):
+    """服务端下发给手机灵动岛的文件/图片传输邀请。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transfer_id: str = Field(min_length=1, max_length=64)
+    file_name: str = Field(min_length=1, max_length=255)
+    mime_type: str = Field(default="application/octet-stream", max_length=128)
+    size_bytes: int = Field(default=0, ge=0)
+    url: str | None = None
+    content_b64: str | None = None
+    caption: str | None = Field(default=None, max_length=300)
+    sender_name: str = Field(default="念念", max_length=64)
 
 
 class WebhookTriggerCallRequest(BaseModel):

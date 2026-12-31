@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -125,6 +126,7 @@ class MainActivity : ComponentActivity() {
         val defaultWs = "wss://ring.lanyuapi.live/ws/v1/device"
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
+        val fileTransferManager = FileTransferManager(this)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -146,6 +148,7 @@ class MainActivity : ComponentActivity() {
                 }
                 var museSdkTokenInput by remember { mutableStateOf("") }
                 var museTokenHintMsg by remember { mutableStateOf("") }
+                var fileSettings by remember { mutableStateOf(fileTransferManager.loadSettings()) }
 
                 // 手机端本地声纹锁状态
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
@@ -206,6 +209,7 @@ class MainActivity : ComponentActivity() {
                     museUi = museUi,
                     hasOverlayPermission = hasOverlayPermission,
                     callMode = callMode,
+                    fileSettings = fileSettings,
                     museSdkTokenInput = museSdkTokenInput,
                     museTokenHintMsg = museTokenHintMsg,
                     wsUrl = wsUrl,
@@ -219,6 +223,10 @@ class MainActivity : ComponentActivity() {
                     onCallModeChange = { nextMode ->
                         callMode = nextMode
                         prefs.edit().putString(RingAgentForegroundService.PREF_CALL_MODE, nextMode).apply()
+                    },
+                    onFileSettingsChange = { updated ->
+                        fileSettings = updated
+                        fileTransferManager.saveSettings(updated)
                     },
                     onStartMuseDirectCall = {
                         val intent = Intent(this, RingAgentForegroundService::class.java).apply {
@@ -378,6 +386,7 @@ private fun RingAgentHomeScreen(
     museUi: MuseSdkUiState,
     hasOverlayPermission: Boolean,
     callMode: String,
+    fileSettings: FileTransferSettings,
     museSdkTokenInput: String,
     museTokenHintMsg: String,
     wsUrl: String,
@@ -389,6 +398,7 @@ private fun RingAgentHomeScreen(
     isProcessingVp: Boolean,
     recordingSec: Float,
     onCallModeChange: (String) -> Unit,
+    onFileSettingsChange: (FileTransferSettings) -> Unit,
     onStartMuseDirectCall: () -> Unit,
     onOpenOverlayPermission: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -410,6 +420,7 @@ private fun RingAgentHomeScreen(
 ) {
     // 已配对时默认收起底层配置抽屉，让主界面保持旗舰级通透感
     var showMuseSetup by remember(museUi.isPaired) { mutableStateOf(!museUi.isPaired) }
+    var showFileSettings by remember { mutableStateOf(false) }
     var showBridgeConfig by remember { mutableStateOf(false) }
 
     val museOnline = museUi.connectedVmId != null
@@ -775,6 +786,84 @@ private fun RingAgentHomeScreen(
                             Text("清空重录", fontSize = 12.sp)
                         }
                     }
+                }
+            }
+
+            // ---------- 4.5 可折叠抽屉：灵动岛文件传输与限额保护 ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.CloudDownload,
+                title = "灵动岛文件与图片传输",
+                subtitle = if (fileSettings.autoDownloadMaxMb == 0) {
+                    "全部文件均由灵动岛手动确认下载"
+                } else {
+                    "≤ ${fileSettings.autoDownloadMaxMb} MB" +
+                        (if (fileSettings.wifiOnly) " · 仅 Wi-Fi 自动接收" else " · 任意网络自动接收")
+                },
+                expanded = showFileSettings,
+                onToggle = { showFileSettings = !showFileSettings },
+            ) {
+                Text(
+                    text = "自动下载体积上限（超限文件绝不静默下载，由灵动岛弹卡确认）",
+                    color = LiquidColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(0 to "手动", 5 to "5MB", 10 to "10MB", 25 to "25MB", 50 to "50MB").forEach { (mb, label) ->
+                        GlassSegmentTab(
+                            label = label,
+                            selected = fileSettings.autoDownloadMaxMb == mb,
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(
+                                    1.dp,
+                                    if (fileSettings.autoDownloadMaxMb == mb) LiquidColors.AccentSky.copy(alpha = 0.55f)
+                                    else Color.White.copy(alpha = 0.12f),
+                                    CircleShape,
+                                ),
+                            onClick = { onFileSettingsChange(fileSettings.copy(autoDownloadMaxMb = mb)) },
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("仅 Wi-Fi 下自动下载", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                        Text("使用移动流量时强制弹出灵动岛确认", color = LiquidColors.TextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = fileSettings.wifiOnly,
+                        onCheckedChange = { onFileSettingsChange(fileSettings.copy(wifiOnly = it)) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = LiquidColors.AccentSky,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        ),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("图片自动存入系统相册", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                        Text("非图片文件自动存入 Download/RingAgent", color = LiquidColors.TextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = fileSettings.saveImagesToGallery,
+                        onCheckedChange = { onFileSettingsChange(fileSettings.copy(saveImagesToGallery = it)) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = LiquidColors.AccentEmerald,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        ),
+                    )
                 }
             }
 

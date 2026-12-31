@@ -24,6 +24,7 @@ from app.protocol.models import (
     CallMode,
     Envelope,
     EventType,
+    FileOfferPayload,
 )
 from app.signaling.history import CallHistoryStore
 from app.signaling.state_machine import CallSession, CallState, InvalidCallTransitionError
@@ -452,6 +453,46 @@ class SignalingManager:
             self._schedule_alarm_retry(session)
 
         return session
+
+    async def send_file_offer(
+        self,
+        *,
+        device_id: str,
+        file_name: str,
+        url: str | None = None,
+        content_b64: str | None = None,
+        mime_type: str = "application/octet-stream",
+        size_bytes: int = 0,
+        caption: str | None = None,
+        sender_name: str = "念念",
+    ) -> FileOfferPayload:
+        """向在线安卓设备推送文件或图片传输请求（手机端按限额与 Wi-Fi 策略自动下载或弹灵动岛确认）。"""
+        transfer_id = f"ft_{uuid.uuid4().hex[:12]}"
+        async with self._lock:
+            device = self._devices.get(device_id)
+            if device is None:
+                raise DeviceOfflineError(f"设备 {device_id} 当前未在线")
+            target_ws = device.websocket
+
+        offer = FileOfferPayload(
+            transfer_id=transfer_id,
+            file_name=file_name,
+            mime_type=mime_type or "application/octet-stream",
+            size_bytes=max(0, int(size_bytes)),
+            url=url,
+            content_b64=content_b64,
+            caption=caption,
+            sender_name=sender_name or "念念",
+        )
+        envelope = Envelope(
+            type=EventType.FILE_OFFER,
+            payload=offer.model_dump(),
+        )
+        try:
+            await target_ws.send_json(envelope.model_dump())
+        except Exception as exc:
+            raise DeviceOfflineError(f"向设备 {device_id} 推送文件邀请失败，连接已断开") from exc
+        return offer
 
     async def get_call(self, call_id: str) -> CallSession | None:
         """查询单个呼叫会话（供测试与状态追踪使用）。"""

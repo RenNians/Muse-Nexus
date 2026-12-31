@@ -107,9 +107,17 @@ class MuseGadgetController private constructor(context: Context) {
     @Volatile
     private var incomingRingHandler: ((callerName: String, mode: String, greeting: String) -> Unit)? = null
 
+    @Volatile
+    private var incomingFileHandler: ((IncomingFileRequest) -> String)? = null
+
     /** 注册云端念念通过官方 Gadget 指令主动触发来电时的回调。 */
     fun setIncomingRingHandler(handler: ((callerName: String, mode: String, greeting: String) -> Unit)?) {
         incomingRingHandler = handler
+    }
+
+    /** 注册云端念念通过官方 Gadget 指令向手机灵动岛发送文件/图片时的回调。 */
+    fun setIncomingFileHandler(handler: ((IncomingFileRequest) -> String)?) {
+        incomingFileHandler = handler
     }
 
     /** 刷新持久化状态（Token / 配对状态 / BLE 广播名）。 */
@@ -250,6 +258,7 @@ class MuseGadgetController private constructor(context: Context) {
             modelName = "${Build.MANUFACTURER} ${Build.MODEL}".take(64).replace("\"", ""),
             guide = "RingAgent is the user's personal Android phone companion. " +
                 "Use ringagent.ring to ring the user's phone screen with an incoming call alert, " +
+                "ringagent.send_file to send files or images to the user's Dynamic Island (size-capped & Wi-Fi safe), " +
                 "and ringagent.status to check battery and charging state.",
         )
 
@@ -512,7 +521,38 @@ class MuseGadgetController private constructor(context: Context) {
                 .put("android_version", Build.VERSION.RELEASE)
         }
 
-        return listOf(ringCmd, statusCmd)
+        val sendFileCmd = Command(
+            name = "ringagent.send_file",
+            description = "Send a file or image to the user's phone Dynamic Island. Small files within cap auto-download; large files prompt confirmation.",
+            required = mapOf(
+                "file_name" to Parameter(JsonType.STRING, "Filename with extension"),
+            ),
+            optional = mapOf(
+                "url" to Parameter(JsonType.STRING, "Direct HTTPS download URL"),
+                "content_base64" to Parameter(JsonType.STRING, "Inline Base64 content for small files/images"),
+                "mime_type" to Parameter(JsonType.STRING, "MIME type such as image/png or application/pdf"),
+                "size_bytes" to Parameter(JsonType.INTEGER, "File size in bytes"),
+                "caption" to Parameter(JsonType.STRING, "Short note displayed on Dynamic Island"),
+            ),
+        ) { args ->
+            val transferId = "mft_${System.currentTimeMillis()}"
+            val req = IncomingFileRequest(
+                transferId = transferId,
+                fileName = args.optString("file_name", "").trim(),
+                mimeType = args.optString("mime_type", "application/octet-stream").ifBlank { "application/octet-stream" },
+                sizeBytes = args.optLong("size_bytes", 0L).coerceAtLeast(0L),
+                url = args.optString("url", "").trim().ifBlank { null },
+                contentBase64 = args.optString("content_base64", "").trim().ifBlank { null },
+                caption = args.optString("caption", "").trim().ifBlank { null },
+            )
+            val outcome = incomingFileHandler?.invoke(req) ?: "service_not_ready"
+            JSONObject()
+                .put("status", outcome)
+                .put("transfer_id", transferId)
+                .put("file_name", req.fileName)
+        }
+
+        return listOf(ringCmd, statusCmd, sendFileCmd)
     }
 
     private fun buildInitialState(): MuseSdkUiState {

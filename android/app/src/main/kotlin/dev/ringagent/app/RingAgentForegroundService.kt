@@ -31,6 +31,7 @@ import dev.ringagent.protocol.AudioChunkPayload
 import dev.ringagent.protocol.CallInvitePayload
 import dev.ringagent.protocol.CallTranscriptPayload
 import dev.ringagent.protocol.EventTypes
+import dev.ringagent.protocol.FileOfferPayload
 import dev.ringagent.protocol.RingProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,7 @@ class RingAgentForegroundService : Service() {
     private lateinit var callRinger: CallRinger
     private lateinit var callAudioRouter: CallAudioRouter
     private lateinit var museController: MuseGadgetController
+    private lateinit var fileTransferManager: FileTransferManager
     private var dynamicIslandOverlay: DynamicIslandOverlay? = null
     private var callVoiceGate: OnDeviceCallVoiceGate? = null
 
@@ -115,6 +117,7 @@ class RingAgentForegroundService : Service() {
         callRinger = CallRinger(this)
         callAudioRouter = CallAudioRouter(this)
         museController = MuseGadgetController.getInstance(this)
+        fileTransferManager = FileTransferManager(this)
         dynamicIslandOverlay = DynamicIslandOverlay(
             context = this,
             onReturnToCall = { reopenActiveCallUi() },
@@ -125,7 +128,16 @@ class RingAgentForegroundService : Service() {
             onHangup = {
                 handleHangup(currentCallId ?: "muse-direct")
             },
+            onConfirmFile = { transferId ->
+                fileTransferManager.confirmDownload(transferId)
+            },
+            onRejectFile = { transferId ->
+                fileTransferManager.rejectTransfer(transferId)
+            },
         ).also { it.start() }
+        museController.setIncomingFileHandler { req ->
+            fileTransferManager.handleIncomingOffer(req)
+        }
         museController.setIncomingRingHandler { callerName, mode, greeting ->
             // 云端真·念念直接通过官方加密指令 ringagent.ring 触发全屏来电
             handleIncomingInvite(
@@ -205,6 +217,7 @@ class RingAgentForegroundService : Service() {
         dynamicIslandOverlay?.destroy()
         dynamicIslandOverlay = null
         museController.setIncomingRingHandler(null)
+        museController.setIncomingFileHandler(null)
         museController.stopLink()
         socketClient.disconnect()
         runCatching { unregisterReceiver(callUiReceiver) }
@@ -264,6 +277,22 @@ class RingAgentForegroundService : Service() {
                     }
                     EventTypes.CALL_END -> {
                         cleanupActiveCall()
+                    }
+                    EventTypes.FILE_OFFER -> {
+                        val offer = runCatching {
+                            RingProtocol.json.decodeFromJsonElement<FileOfferPayload>(env.payload)
+                        }.getOrNull() ?: return@collect
+                        fileTransferManager.handleIncomingOffer(
+                            IncomingFileRequest(
+                                transferId = offer.transferId,
+                                fileName = offer.fileName,
+                                mimeType = offer.mimeType,
+                                sizeBytes = offer.sizeBytes,
+                                url = offer.url,
+                                contentBase64 = offer.contentB64,
+                                caption = offer.caption,
+                            )
+                        )
                     }
                 }
             }

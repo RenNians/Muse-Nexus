@@ -52,6 +52,7 @@ object EventTypes {
     const val AUDIO_INTERRUPT = "audio.interrupt"
     const val CALL_TRANSCRIPT = "call.transcript"
     const val WAKEUP_TRIGGER = "wakeup.trigger"
+    const val FILE_OFFER = "file.offer"
 }
 
 /** WebSocket 双向通信统一消息信封。 */
@@ -132,4 +133,17 @@ data class WakeupTriggerPayload(
     val source: String,
     val keyword: String? = null,
     @SerialName("want_call") val wantCall: Boolean = true,
+)
+
+/** 服务端下发到手机灵动岛的文件/图片传输邀请。 */
+@Serializable
+data class FileOfferPayload(
+    @SerialName("transfer_id") val transferId: String,
+    @SerialName("file_name") val fileName: String,
+    @SerialName("mime_type") val mimeType: String = "application/octet-stream",
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val url: String? = null,
+    @SerialName("content_b64") val contentB64: String? = null,
+    val caption: String? = null,
+    @SerialName("sender_name") val senderName: String = "念念",
 )

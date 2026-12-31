@@ -112,6 +112,52 @@ _MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "send_file_to_phone",
+        "description": (
+            "Send a file or image to the user's Android phone via RingAgent Dynamic Island. "
+            "Small files within the user's configured size/Wi-Fi cap download automatically; "
+            "oversized or cellular files show a confirmation card on the phone's Dynamic Island."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": {
+                    "type": "string",
+                    "description": "Target device ID (optional if only one device is online).",
+                },
+                "file_name": {
+                    "type": "string",
+                    "description": "Filename with extension, e.g. summary.pdf or card.png.",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Direct HTTPS/HTTP download URL for the file.",
+                },
+                "content_base64": {
+                    "type": "string",
+                    "description": "Optional inline Base64 content for small files/images when no URL is hosted.",
+                },
+                "mime_type": {
+                    "type": "string",
+                    "description": "MIME type such as image/png, application/pdf, or text/plain.",
+                    "default": "application/octet-stream",
+                },
+                "size_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional file size in bytes (used for phone auto-download cap check).",
+                    "default": 0,
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "Short note displayed on the phone's Dynamic Island.",
+                },
+            },
+            "required": ["file_name"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -309,6 +355,58 @@ async def _execute_mcp_tool(
                 "call_id": session.call_id,
                 "device_id": session.device_id,
                 "mode": mode.value,
+            }
+        )
+
+    if tool_name == "send_file_to_phone":
+        file_name = str(arguments.get("file_name", "")).strip()
+        url = str(arguments.get("url", "")).strip() or None
+        content_b64 = str(arguments.get("content_base64", "")).strip() or None
+        if not file_name:
+            return _tool_text_result({"error": "file_name is required"}, is_error=True)
+        if not url and not content_b64:
+            return _tool_text_result({"error": "Either url or content_base64 is required"}, is_error=True)
+        if url and not (url.startswith("https://") or url.startswith("http://")):
+            return _tool_text_result({"error": "url must start with https:// or http://"}, is_error=True)
+
+        device_id = str(arguments.get("device_id", "")).strip()
+        if not device_id:
+            devices = await manager.list_devices()
+            if len(devices) == 1:
+                device_id = str(devices[0]["device_id"])
+            elif len(devices) == 0:
+                return _tool_text_result({"error": "No online Android device available"}, is_error=True)
+            else:
+                ids = [str(d["device_id"]) for d in devices]
+                return _tool_text_result(
+                    {"error": "Multiple devices online; please specify device_id", "devices": ids},
+                    is_error=True,
+                )
+
+        size_bytes = int(arguments.get("size_bytes", 0) or 0)
+        if size_bytes <= 0 and content_b64:
+            size_bytes = (len(content_b64) * 3) // 4
+
+        try:
+            offer = await manager.send_file_offer(
+                device_id=device_id,
+                file_name=file_name,
+                url=url,
+                content_b64=content_b64,
+                mime_type=str(arguments.get("mime_type", "application/octet-stream")).strip() or "application/octet-stream",
+                size_bytes=size_bytes,
+                caption=str(arguments.get("caption", "")).strip() or None,
+            )
+        except DeviceOfflineError as exc:
+            return _tool_text_result({"error": str(exc)}, is_error=True)
+
+        return _tool_text_result(
+            {
+                "status": "offered_to_phone",
+                "transfer_id": offer.transfer_id,
+                "device_id": device_id,
+                "file_name": offer.file_name,
+                "size_bytes": offer.size_bytes,
             }
         )
 

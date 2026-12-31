@@ -39,7 +39,8 @@
         "audio.uplink",
         "audio.interrupt",
         "call.transcript",
-        "wakeup.trigger"
+        "wakeup.trigger",
+        "file.offer"
       ],
       "description": "信令事件类型"
     },

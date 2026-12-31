@@ -66,7 +66,12 @@ def test_mcp_initialize_list_and_ring_user_phone() -> None:
     )
     assert list_resp.status_code == 200
     tool_names = {t["name"] for t in list_resp.json()["result"]["tools"]}
-    assert tool_names == {"list_online_devices", "ring_user_phone", "get_recent_calls"}
+    assert tool_names == {
+        "list_online_devices",
+        "ring_user_phone",
+        "get_recent_calls",
+        "send_file_to_phone",
+    }
 
     # 2) 模拟一加手机上线后，Muse 无需指定 device_id 即可自动拨通唯一在线设备
     with client.websocket_connect("/ws/v1/device") as ws:
@@ -124,6 +129,38 @@ def test_mcp_initialize_list_and_ring_user_phone() -> None:
         assert invite["type"] == "call.invite"
         assert invite["payload"]["caller_name"] == "念念"
         assert invite["payload"]["mode"] == "alarm_wakeup"
+
+        # 3) 验证 send_file_to_phone 工具能下发 file.offer 到手机灵动岛
+        file_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_file_to_phone",
+                    "arguments": {
+                        "file_name": "newyear.png",
+                        "url": "https://example.com/newyear.png",
+                        "mime_type": "image/png",
+                        "size_bytes": 524288,
+                        "caption": "跨年贺图",
+                    },
+                },
+            },
+        )
+        assert file_resp.status_code == 200
+        file_result = file_resp.json()["result"]
+        assert file_result["isError"] is False
+        file_data = json.loads(file_result["content"][0]["text"])
+        assert file_data["status"] == "offered_to_phone"
+        assert file_data["file_name"] == "newyear.png"
+
+        offer = ws.receive_json()
+        assert offer["type"] == "file.offer"
+        assert offer["payload"]["file_name"] == "newyear.png"
+        assert offer["payload"]["size_bytes"] == 524288
 
 
 def test_muse_link_llm_selection_and_reply_parsing() -> None:
