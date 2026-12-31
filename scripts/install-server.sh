@@ -8,7 +8,7 @@
 # 4. 可选传入 --tunnel-token，为无公网 IP 主机一键配置 Cloudflare Tunnel。
 #
 # 用法示例：
-#   bash scripts/install-server.sh --port 8765 --domain ring.lanyuapi.live
+#   bash scripts/install-server.sh --port 8765 --domain ring.example.com
 
 set -euo pipefail
 

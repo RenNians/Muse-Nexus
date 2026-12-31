@@ -15,22 +15,32 @@
 ```text
 ├── protocol/        # 信令与 Webhook 协议 Schema（唯一真相源）
 ├── server/          # Python (FastAPI) 桥接中枢、MCP 工具网关与语音/主脑适配器
-├── android/         # Android (Kotlin + Compose) 客户端（端侧声纹锁 + 全屏来电 + 模块化扩展）
-├── scripts/         # Android 自动化构建与真机安装脚本
-├── docs/            # 架构设计、开源调研与交接文档
+├── android/         # Android (Kotlin + Compose) 客户端
+│   ├── app/             # 主壳工程（Liquid Glass UI、全局灵动岛、文件限额传输、通知白名单转发、端侧声纹锁）
+│   ├── core-protocol/   # 协议强类型实体
+│   ├── core-network/    # WebSocket 长连接与心跳重连
+│   ├── core-media/      # 音频路由与 PCM 采集播放
+│   ├── feature-call/    # iOS Liquid Glass 锁屏全屏来电与通话控制界面
+│   ├── feature-wakeup/  # 可插拔唤醒契约（磁贴 / 默认助理 / 离线 KWS）
+│   └── feature-root/    # 可选 Root 满血守护模块（与无 Root 核心物理隔离）
+├── scripts/         # Android 自动化构建与 Linux 服务端一键部署脚本
+├── docs/            # 架构设计、路线图与调研文档
 └── docker-compose.yml
 ```
 
-## 当前进展与路线图
+## 当前进展（BETA 0.1）
 
 - [x] Monorepo 仓库骨架、`protocol/v1` 协议规范与自动校验
-- [x] Python 桥接服务端（HMAC 鉴权、Streamable HTTP `/mcp` 工具端点、呼叫状态机、离线补呼队列、闹钟防赖床重呼、通话历史与字幕落盘）
+- [x] Python 桥接服务端（HMAC 鉴权、Streamable HTTP `/mcp` 工具端点、呼叫状态机、离线补呼队列、闹钟防赖床重呼、文件推送、通话历史与字幕落盘）
 - [x] 严格防夺舍大脑路由（`muse_link` 桥接与 `UnconfiguredBrainLLM` 显式保护）
-- [x] Android 客户端（锁屏亮屏全屏来电、听筒/免提/蓝牙/静音路由、Android 14–16 前台通话权限适配、手机端本地 Silero VAD + CAM++ 声纹锁）
-- [ ] 云端主脑（Muse）双向实时桥接实测与付费 VPS 公网 HTTPS/WSS 部署
-- [ ] 自定义克隆音色与弱网传输升级（Opus / LiveKit）
-- [ ] 本地关键词唤醒（KWS）+ 快捷键/默认助手唤醒落地
-- [ ] 生活管家设备能力 MCP 工具箱（手机状态、通知分级、闹钟/日程自动化与可选 Root 进阶能力）
+- [x] Meta 官方 Muse Gadget SDK 原生集成（BLE 一次性配对、Noise XX 加密常驻通道、双向 Opus 实时语音与实时字幕同步）
+- [x] iOS Liquid Glass 液态玻璃界面重做 + 全局顶部灵动岛悬浮胶囊（空闲彻底卸载隐身，通话切后台自动收起为实时波形胶囊）
+- [x] 灵动岛文件与图片限额传输（可配自动下载上限与仅 Wi-Fi 开关，超限弹卡手动确认）
+- [x] 短信与 App 通知白名单转发（本地端侧死拦支付/登录 OTP 验证码，放行快递取件码）+ 原生生活管家技能（电量网络状态、灵动岛提醒、系统闹钟、启动应用、剪贴板写入）
+- [x] 下拉控制中心「呼叫念念」磁贴、默认数字助理快捷键唤醒、离线 `"Hey Muse"` 语音门卫
+- [x] 独立 `feature-root` 可选模块（一键 ColorOS 满血守护 + 强力叫醒防静音）
+- [ ] 自定义克隆音色直连（CosyVoice / Fish Speech）与弱网 LiveKit 传输扩展
+- [ ] 更多上游大脑原生适配器（OpenClaw / Dify / n8n）与插件生态文档
 
 ## 快速启动服务端（本地开发）
 

@@ -135,7 +135,7 @@ class MainActivity : ComponentActivity() {
         requestPermissionsLauncher.launch(needed.toTypedArray())
 
         val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
-        val defaultWs = "wss://ring.lanyuapi.live/ws/v1/device"
+        val defaultWs = "wss://your-bridge-domain.example/ws/v1/device"
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
         val fileTransferManager = FileTransferManager(this)
