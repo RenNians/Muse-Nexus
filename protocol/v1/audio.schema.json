@@ -1,0 +1,48 @@
+{
+  "title": "Audio & Transcript Signaling Payloads v1",
+  "description": "双向实时音频分片、打断信号与实时字幕事件定义",
+  "$defs": {
+    "audio_chunk": {
+      "type": "object",
+      "required": ["call_id", "seq", "encoding", "sample_rate", "channels", "data_b64"],
+      "additionalProperties": false,
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "encoding": { "type": "string", "enum": ["pcm_s16le", "opus"] },
+        "sample_rate": { "type": "integer", "enum": [16000, 24000, 48000] },
+        "channels": { "type": "integer", "enum": [1, 2] },
+        "data_b64": { "type": "string", "minLength": 1 }
+      }
+    },
+    "audio_done": {
+      "type": "object",
+      "required": ["call_id", "total_chunks"],
+      "additionalProperties": false,
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "total_chunks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "audio_interrupt": {
+      "type": "object",
+      "required": ["call_id"],
+      "additionalProperties": false,
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"], "default": "user_barge_in" }
+      }
+    },
+    "call_transcript": {
+      "type": "object",
+      "required": ["call_id", "role", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "text": { "type": "string" },
+        "is_final": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

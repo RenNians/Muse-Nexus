@@ -1,0 +1,16 @@
+services:
+  bridge-server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: ringagent-bridge
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1', 8000, timeout=3); c.request('GET', '/health'); r=c.getresponse(); exit(0 if r.status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

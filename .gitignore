@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.pytest_cache_local/
+.pytest_tmp/
+.ruff_cache/
+.mypy_cache/
+
+# 环境变量与密钥（严禁提交到仓库）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+dist/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# 本地 ONNX 模型、安卓预编译 AAR 与个人声纹数据（体积大或涉及隐私，禁止提交到 Git）
+server/models/
+server/data/
+android/app/libs/*.aar
+android/app/src/main/assets/models/
+*.onnx
+
+# IDE 与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+GEMINI.md
