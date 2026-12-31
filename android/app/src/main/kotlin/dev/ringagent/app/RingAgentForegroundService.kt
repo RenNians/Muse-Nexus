@@ -67,6 +67,9 @@ class RingAgentForegroundService : Service() {
     @Volatile
     private var currentInvite: CallInvitePayload? = null
 
+    @Volatile
+    private var isMuseEmbeddedCallActive: Boolean = false
+
     private val callUiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
@@ -134,6 +137,26 @@ class RingAgentForegroundService : Service() {
                 val callId = intent.getStringExtra(IncomingCallActivity.EXTRA_CALL_ID) ?: currentCallId
                 if (callId != null) handleReject(callId)
             }
+            ACTION_MUSE_EMBEDDED_STARTED -> {
+                isMuseEmbeddedCallActive = true
+                _museCallActive.value = true
+                val caller = intent.getStringExtra(MuseEmbeddedCallActivity.EXTRA_CALLER_NAME)
+                    .orEmpty()
+                    .ifBlank { "念念" }
+                // 升级前台服务为含 microphone 类型，保证 Muse 内嵌通话切后台时系统不回收录音权限
+                startForegroundNotification("正在与 $caller 进行 Muse 官方通话", includeMicrophone = true)
+            }
+            ACTION_MUSE_EMBEDDED_ENDED -> {
+                isMuseEmbeddedCallActive = false
+                _museCallActive.value = false
+                if (_connectionState.value == ConnectionState.DISCONNECTED) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                } else {
+                    val label = connectionStateLabel(_connectionState.value)
+                    startForegroundNotification("灵响通道：$label", includeMicrophone = false)
+                }
+            }
         }
         return START_STICKY
     }
@@ -153,13 +176,9 @@ class RingAgentForegroundService : Service() {
         serviceScope.launch {
             socketClient.state.collect { state ->
                 _connectionState.value = state
-                val label = when (state) {
-                    ConnectionState.DISCONNECTED -> "未连接"
-                    ConnectionState.CONNECTING -> "连接中..."
-                    ConnectionState.CONNECTED_AUTHED -> "已在线待命"
-                    ConnectionState.RECONNECTING -> "断线重连中..."
+                if (!isMuseEmbeddedCallActive) {
+                    updateForegroundNotification("灵响通道：${connectionStateLabel(state)}")
                 }
-                updateForegroundNotification("灵响通道：$label")
             }
         }
 
@@ -276,17 +295,31 @@ class RingAgentForegroundService : Service() {
         val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
         val callMode = prefs.getString(PREF_CALL_MODE, CALL_MODE_MUSE_OFFICIAL) ?: CALL_MODE_MUSE_OFFICIAL
         if (callMode == CALL_MODE_MUSE_OFFICIAL) {
-            // Muse 官方通话模式：先向服务端确认接听（停止闹钟重呼），随后优雅结束语音占位并直跳 Muse 官方应用
+            // Muse 官方内嵌通话模式：
+            // 1) 向服务端确认接听（停止闹钟重呼）
+            // 2) 直接在灵响 App 内拉起 MuseEmbeddedCallActivity 并自动触发官方「通话」
+            // 3) 升级前台服务 microphone 保活，随后结束桥接侧音频占位避免重复播报
+            val inviteSnapshot = currentInvite
             socketClient.sendCallAccept(callId)
             val museUrl = prefs.getString(PREF_MUSE_URL, DEFAULT_MUSE_URL)
                 ?.trim()
                 ?.ifBlank { DEFAULT_MUSE_URL }
                 ?: DEFAULT_MUSE_URL
-            launchMuseOfficialApp(museUrl)
+            isMuseEmbeddedCallActive = true
+            _museCallActive.value = true
+            val callerName = inviteSnapshot?.callerName?.ifBlank { "念念" } ?: "念念"
+            val greeting = inviteSnapshot?.greetingText.orEmpty()
+            startForegroundNotification("正在与 $callerName 进行 Muse 官方通话", includeMicrophone = true)
+            launchMuseEmbeddedCall(
+                targetUrl = museUrl,
+                callerName = callerName,
+                greetingText = greeting,
+                autoStartCall = true,
+            )
             serviceScope.launch {
                 delay(250L)
                 socketClient.sendCallEnd(callId, reason = "handoff_muse_official")
-                cleanupActiveCall()
+                cleanupActiveCall(preserveMuseEmbedded = true)
             }
             return
         }
@@ -342,21 +375,29 @@ class RingAgentForegroundService : Service() {
         }
     }
 
-    private fun launchMuseOfficialApp(targetUrl: String) {
-        // 优先直接以 VIEW Intent 打开 muse.ai（已安装 Muse WebAPK 时系统直接拉起独立 Muse 应用），失败时兜底通用浏览器
-        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val launched = runCatching {
-            startActivity(viewIntent)
-            true
-        }.getOrDefault(false)
-        if (!launched) {
+    private fun launchMuseEmbeddedCall(
+        targetUrl: String,
+        callerName: String,
+        greetingText: String,
+        autoStartCall: Boolean,
+    ) {
+        val embeddedIntent = MuseEmbeddedCallActivity.createIntent(
+            context = this,
+            museUrl = targetUrl,
+            callerName = callerName,
+            greetingText = greetingText,
+            autoStartCall = autoStartCall,
+        )
+        runCatching {
+            startActivity(embeddedIntent)
+        }.onFailure {
+            // 极端系统限制下回退外部打开，确保不漏接
             runCatching {
-                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(DEFAULT_MUSE_URL)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(fallback)
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
             }
         }
     }
@@ -371,7 +412,7 @@ class RingAgentForegroundService : Service() {
         cleanupActiveCall()
     }
 
-    private fun cleanupActiveCall() {
+    private fun cleanupActiveCall(preserveMuseEmbedded: Boolean = false) {
         currentCallId = null
         currentInvite = null
         callRinger.stop()
@@ -381,6 +422,10 @@ class RingAgentForegroundService : Service() {
         audioPlayer.stop()
         callAudioRouter.stopCallAudio()
         CallNotificationHelper.cancelCallNotification(this)
+        if (!preserveMuseEmbedded && isMuseEmbeddedCallActive) {
+            isMuseEmbeddedCallActive = false
+            _museCallActive.value = false
+        }
         sendBroadcast(
             Intent(IncomingCallActivity.ACTION_SERVICE_CALL_ENDED).apply {
                 setPackage(packageName)
@@ -415,12 +460,40 @@ class RingAgentForegroundService : Service() {
         }
     }
 
+    private fun connectionStateLabel(state: ConnectionState): String {
+        return when (state) {
+            ConnectionState.DISCONNECTED -> "未连接"
+            ConnectionState.CONNECTING -> "连接中..."
+            ConnectionState.CONNECTED_AUTHED -> "已在线待命"
+            ConnectionState.RECONNECTING -> "断线重连中..."
+        }
+    }
+
+    private fun buildNotificationContentIntent(): PendingIntent {
+        val targetIntent = if (isMuseEmbeddedCallActive) {
+            Intent(this, MuseEmbeddedCallActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        } else {
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+        return PendingIntent.getActivity(
+            this,
+            if (isMuseEmbeddedCallActive) 202 else 201,
+            targetIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     private fun startForegroundNotification(contentText: String, includeMicrophone: Boolean = false) {
         ensureKeepAliveChannel()
         val notif = NotificationCompat.Builder(this, CHANNEL_KEEPALIVE)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("灵响 RingAgent")
             .setContentText(contentText)
+            .setContentIntent(buildNotificationContentIntent())
             .setOngoing(true)
             .build()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -443,6 +516,7 @@ class RingAgentForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("灵响 RingAgent")
             .setContentText(contentText)
+            .setContentIntent(buildNotificationContentIntent())
             .setOngoing(true)
             .build()
         manager.notify(NOTIFICATION_ID_KEEPALIVE, notif)
@@ -468,6 +542,8 @@ class RingAgentForegroundService : Service() {
         const val ACTION_WAKEUP_SHORTCUT = "dev.ringagent.service.WAKEUP_SHORTCUT"
         const val ACTION_NOTIF_ACCEPT = "dev.ringagent.service.NOTIF_ACCEPT"
         const val ACTION_NOTIF_REJECT = "dev.ringagent.service.NOTIF_REJECT"
+        const val ACTION_MUSE_EMBEDDED_STARTED = "dev.ringagent.service.MUSE_EMBEDDED_STARTED"
+        const val ACTION_MUSE_EMBEDDED_ENDED = "dev.ringagent.service.MUSE_EMBEDDED_ENDED"
 
         const val EXTRA_WS_URL = "extra_ws_url"
         const val EXTRA_DEVICE_ID = "extra_device_id"
@@ -481,5 +557,8 @@ class RingAgentForegroundService : Service() {
 
         private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
         val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+        private val _museCallActive = MutableStateFlow(false)
+        val museCallActive: StateFlow<Boolean> = _museCallActive.asStateFlow()
     }
 }

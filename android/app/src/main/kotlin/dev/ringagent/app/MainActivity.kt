@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 val scope = rememberCoroutineScope()
                 val state by RingAgentForegroundService.connectionState.collectAsState()
+                val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
                 var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
                 var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
                 var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "dev-device-token-001") ?: "dev-device-token-001") }
@@ -143,6 +144,7 @@ class MainActivity : ComponentActivity() {
 
                 P0ControlPanel(
                     state = state,
+                    museCallActive = museCallActive,
                     wsUrl = wsUrl,
                     deviceId = deviceId,
                     deviceToken = deviceToken,
@@ -163,6 +165,17 @@ class MainActivity : ComponentActivity() {
                     onMuseEntryUrlChange = { nextUrl ->
                         museEntryUrl = nextUrl
                         prefs.edit().putString(RingAgentForegroundService.PREF_MUSE_URL, nextUrl.trim()).apply()
+                    },
+                    onOpenEmbeddedMuse = { autoCall ->
+                        val targetUrl = museEntryUrl.trim().ifBlank { RingAgentForegroundService.DEFAULT_MUSE_URL }
+                        startActivity(
+                            MuseEmbeddedCallActivity.createIntent(
+                                context = this,
+                                museUrl = targetUrl,
+                                callerName = "念念",
+                                autoStartCall = autoCall,
+                            )
+                        )
                     },
                     onConnect = {
                         prefs.edit()
@@ -276,6 +289,7 @@ private val SAMPLE_PROMPTS = listOf(
 @Composable
 private fun P0ControlPanel(
     state: ConnectionState,
+    museCallActive: Boolean,
     wsUrl: String,
     deviceId: String,
     deviceToken: String,
@@ -291,6 +305,7 @@ private fun P0ControlPanel(
     onDeviceTokenChange: (String) -> Unit,
     onCallModeChange: (String) -> Unit,
     onMuseEntryUrlChange: (String) -> Unit,
+    onOpenEmbeddedMuse: (Boolean) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -310,6 +325,16 @@ private fun P0ControlPanel(
         Spacer(modifier = Modifier.height(12.dp))
         Text("灵响 RingAgent", style = MaterialTheme.typography.headlineSmall)
         Text("当前连接状态：${state.name}", style = MaterialTheme.typography.bodyLarge)
+
+        if (museCallActive) {
+            Button(
+                onClick = { onOpenEmbeddedMuse(false) },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
+            ) {
+                Text("回到进行中的 Muse 官方通话")
+            }
+        }
 
         OutlinedTextField(
             value = wsUrl,
@@ -366,7 +391,7 @@ private fun P0ControlPanel(
                 )
                 Text(
                     text = if (isOfficial) {
-                        "当前：Muse 官方通话模式（接听后自动跳转 Muse 官方应用，100% 真·念念原声与记忆，零外接 TTS 费用）"
+                        "当前：Muse 官方内嵌通话（接听后直接在灵响 App 内接通念念官方通话，100% 真·念念原声与记忆，支持切后台不断线）"
                     } else {
                         "当前：自定义音色直连模式（在灵响内使用外部 ASR + 主脑桥接 + 克隆音色 TTS 与本地声纹锁）"
                     },
@@ -376,14 +401,14 @@ private fun P0ControlPanel(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (isOfficial) {
                         Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方通话")
+                            Text("Muse 官方内嵌")
                         }
                         OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
                             Text("自定义音色")
                         }
                     } else {
                         OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方通话")
+                            Text("Muse 官方内嵌")
                         }
                         Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
                             Text("自定义音色")
@@ -394,10 +419,18 @@ private fun P0ControlPanel(
                     OutlinedTextField(
                         value = museEntryUrl,
                         onValueChange = onMuseEntryUrlChange,
-                        label = { Text("Muse 跳转地址（默认自动唤起 Muse 应用）") },
+                        label = { Text("Muse 内嵌页面地址（默认 https://muse.ai）") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { onOpenEmbeddedMuse(false) }) {
+                            Text("登录 / 预打开 Muse")
+                        }
+                        Button(onClick = { onOpenEmbeddedMuse(true) }) {
+                            Text("直接内嵌发起通话")
+                        }
+                    }
                 }
             }
         }

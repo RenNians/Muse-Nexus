@@ -35,6 +35,16 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
 
+        <!-- App 内嵌 Muse 官方通话页（支持锁屏唤醒、WebRTC 音频与切后台保持连接） -->
+        <activity
+            android:name=".MuseEmbeddedCallActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
         <!-- 前台长连接保活与通话收音服务 -->
         <service
             android:name=".RingAgentForegroundService"
