@@ -3,18 +3,15 @@ package dev.ringagent.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,10 +23,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.DynamicFeed
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DynamicFeed
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -37,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,10 +49,9 @@ import androidx.compose.ui.unit.sp
 import dev.ringagent.call.LiquidGlassBackground
 import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.ProvideRingTheme
-import dev.ringagent.call.bouncyClick
 
 /**
- * 灵响 RingAgent BETA 0.2 主容器（方案 B：微信式底部三标签导航 + 独立设置二级推入 + 首次引导层）。
+ * 灵响 RingAgent 主框架（方案 B：贴底 Apple / 微信式三标签原生磨砂底栏 + 二级页面平滑推入）。
  */
 @Composable
 fun RingAppShell(
@@ -66,7 +64,6 @@ fun RingAppShell(
         mutableStateOf(!ui.appearance.onboardingCompleted)
     }
 
-    // 在设置二级页面按系统返回键时平滑退回设置主菜单
     BackHandler(enabled = !showOnboarding && activeSettingsRoute != null) {
         activeSettingsRoute = null
     }
@@ -79,19 +76,16 @@ fun RingAppShell(
                     val (fromOb, fromRoute) = initialState
                     val (toOb, toRoute) = targetState
                     when {
-                        // 从主界面推入二级设置页：经典 iOS/Telegram 右侧推入
                         !fromOb && !toOb && fromRoute == null && toRoute != null -> {
-                            (slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(220))) togetherWith
-                                (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } + fadeOut(tween(180)))
+                            (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180))) togetherWith
+                                (slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeOut(tween(160)))
                         }
-                        // 从二级设置页退回设置主菜单：左侧回弹
                         !fromOb && !toOb && fromRoute != null && toRoute == null -> {
-                            (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(220))) togetherWith
-                                (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180)))
+                            (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(180))) togetherWith
+                                (slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(160)))
                         }
                         else -> {
-                            (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = tween(260))) togetherWith
-                                fadeOut(tween(180))
+                            fadeIn(tween(220)) togetherWith fadeOut(tween(160))
                         }
                     }
                 },
@@ -121,22 +115,21 @@ fun RingAppShell(
                         )
                     }
                     else -> {
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            val bottomBarReserve = 78.dp
+                        Column(modifier = Modifier.fillMaxSize()) {
                             AnimatedContent(
                                 targetState = activeTab,
                                 transitionSpec = {
-                                    fadeIn(tween(200, easing = FastOutSlowInEasing)) togetherWith
-                                        fadeOut(tween(140, easing = FastOutSlowInEasing))
+                                    fadeIn(tween(160, easing = FastOutSlowInEasing)) togetherWith
+                                        fadeOut(tween(110, easing = FastOutSlowInEasing))
                                 },
                                 label = "mainTabContent",
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.weight(1f),
                             ) { tab ->
                                 when (tab) {
                                     RingMainTab.CHAT -> ChatScreen(
                                         ui = ui,
                                         actions = actions,
-                                        bottomBarInset = bottomBarReserve,
+                                        bottomBarInset = 0.dp,
                                         onJumpToConnectionSettings = {
                                             activeTab = RingMainTab.SETTINGS
                                             activeSettingsRoute = SettingsRoute.CONNECTION
@@ -145,27 +138,23 @@ fun RingAppShell(
                                     RingMainTab.FEED -> FeedScreen(
                                         ui = ui,
                                         actions = actions,
-                                        bottomBarInset = bottomBarReserve,
+                                        bottomBarInset = 0.dp,
                                     )
                                     RingMainTab.SETTINGS -> SettingsHomeScreen(
                                         ui = ui,
                                         actions = actions,
-                                        bottomBarInset = bottomBarReserve,
+                                        bottomBarInset = 0.dp,
                                         onOpenRoute = { route -> activeSettingsRoute = route },
                                         onReplayOnboarding = { showOnboarding = true },
                                     )
                                 }
                             }
 
-                            // 底部微信式三标签悬浮毛玻璃导航栏
-                            FloatingGlassBottomBar(
+                            // Apple / 微信式贴底原生磨砂导航栏（顶部 0.5dp 极细分割线，干净高级）
+                            NativeStyleBottomBar(
                                 activeTab = activeTab,
                                 feedBadgeCount = ui.feedItems.size,
                                 onSelectTab = { activeTab = it },
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .navigationBarsPadding()
-                                    .padding(horizontal = 18.dp, vertical = 10.dp),
                             )
                         }
                     }
@@ -176,113 +165,114 @@ fun RingAppShell(
 }
 
 @Composable
-private fun FloatingGlassBottomBar(
+private fun NativeStyleBottomBar(
     activeTab: RingMainTab,
     feedBadgeCount: Int,
     onSelectTab: (RingMainTab) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val theme = LocalRingTheme.current
-    val shape = RoundedCornerShape(28.dp)
+    val bgAlpha = if (theme.appearance.hasWallpaper) {
+        (theme.appearance.glassOpacity + 0.08f).coerceIn(0.50f, 0.94f)
+    } else {
+        0.97f
+    }
 
-    Row(
-        modifier = modifier
+    Column(
+        modifier = Modifier
             .fillMaxWidth()
-            .height(60.dp)
-            .clip(shape)
-            .background(
-                theme.navBarBg.copy(
-                    alpha = (theme.appearance.glassOpacity + 0.20f).coerceIn(0.68f, 0.96f)
-                )
-            )
-            .border(1.dp, theme.glassBorderTop, shape)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .background(theme.navBarBg.copy(alpha = bgAlpha))
+            .navigationBarsPadding(),
     ) {
-        BottomTabItem(
-            tab = RingMainTab.CHAT,
-            selected = activeTab == RingMainTab.CHAT,
-            icon = if (activeTab == RingMainTab.CHAT) Icons.Rounded.ChatBubble else Icons.Rounded.ChatBubbleOutline,
-            badgeText = null,
-            onClick = { onSelectTab(RingMainTab.CHAT) },
-            modifier = Modifier.weight(1f),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(theme.divider),
         )
-        BottomTabItem(
-            tab = RingMainTab.FEED,
-            selected = activeTab == RingMainTab.FEED,
-            icon = Icons.Rounded.DynamicFeed,
-            badgeText = if (feedBadgeCount > 0) feedBadgeCount.coerceAtMost(99).toString() else null,
-            onClick = { onSelectTab(RingMainTab.FEED) },
-            modifier = Modifier.weight(1f),
-        )
-        BottomTabItem(
-            tab = RingMainTab.SETTINGS,
-            selected = activeTab == RingMainTab.SETTINGS,
-            icon = Icons.Rounded.Settings,
-            badgeText = null,
-            onClick = { onSelectTab(RingMainTab.SETTINGS) },
-            modifier = Modifier.weight(1f),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BottomTabItem(
+                label = RingMainTab.CHAT.title,
+                selected = activeTab == RingMainTab.CHAT,
+                selectedIcon = Icons.Rounded.ChatBubble,
+                unselectedIcon = Icons.Outlined.ChatBubbleOutline,
+                badgeCount = 0,
+                onClick = { onSelectTab(RingMainTab.CHAT) },
+                modifier = Modifier.weight(1f),
+            )
+            BottomTabItem(
+                label = RingMainTab.FEED.title,
+                selected = activeTab == RingMainTab.FEED,
+                selectedIcon = Icons.Rounded.DynamicFeed,
+                unselectedIcon = Icons.Outlined.DynamicFeed,
+                badgeCount = if (activeTab == RingMainTab.FEED) 0 else feedBadgeCount,
+                onClick = { onSelectTab(RingMainTab.FEED) },
+                modifier = Modifier.weight(1f),
+            )
+            BottomTabItem(
+                label = RingMainTab.SETTINGS.title,
+                selected = activeTab == RingMainTab.SETTINGS,
+                selectedIcon = Icons.Rounded.Settings,
+                unselectedIcon = Icons.Outlined.Settings,
+                badgeCount = 0,
+                onClick = { onSelectTab(RingMainTab.SETTINGS) },
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
 @Composable
 private fun BottomTabItem(
-    tab: RingMainTab,
+    label: String,
     selected: Boolean,
-    icon: ImageVector,
-    badgeText: String?,
+    selectedIcon: ImageVector,
+    unselectedIcon: ImageVector,
+    badgeCount: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val theme = LocalRingTheme.current
-    val pillRadius by animateDpAsState(
-        targetValue = if (selected) 22.dp else 16.dp,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-        label = "tabPill",
-    )
+    val tint = if (selected) theme.accentPrimary else theme.textMuted
 
-    Row(
+    Column(
         modifier = modifier
-            .height(46.dp)
-            .clip(RoundedCornerShape(pillRadius))
-            .background(
-                if (selected) theme.accentPrimary.copy(alpha = if (theme.isDark) 0.24f else 0.14f)
-                else Color.Transparent
-            )
-            .bouncyClick(scaleDown = 0.94f, onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+            .height(54.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = tab.title,
-            tint = if (selected) theme.accentPrimary else theme.textSecondary,
-            modifier = Modifier.size(20.dp),
-        )
-        Text(
-            text = tab.title,
-            color = if (selected) theme.accentPrimary else theme.textSecondary,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            modifier = Modifier.padding(start = 6.dp),
-        )
-        if (!badgeText.isNullOrBlank() && !selected) {
-            Box(
-                modifier = Modifier
-                    .padding(start = 5.dp)
-                    .clip(CircleShape)
-                    .background(theme.accentPrimary.copy(alpha = 0.22f))
-                    .padding(horizontal = 5.dp, vertical = 1.dp),
-            ) {
-                Text(
-                    text = badgeText,
-                    color = theme.accentPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
+        Box {
+            Icon(
+                imageVector = if (selected) selectedIcon else unselectedIcon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(22.dp),
+            )
+            if (badgeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(start = 14.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(theme.accentRed),
                 )
             }
         }
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 10.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }

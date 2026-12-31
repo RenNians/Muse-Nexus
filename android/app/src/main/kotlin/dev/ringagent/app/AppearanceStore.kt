@@ -3,7 +3,9 @@ package dev.ringagent.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.util.Log
 import dev.ringagent.call.RingAppearanceConfig
 import dev.ringagent.call.RingThemeMode
 import kotlinx.coroutines.Dispatchers
@@ -17,13 +19,16 @@ import java.io.FileOutputStream
 /**
  * 外观、自定义壁纸、毛玻璃参数与灵动岛偏好持久化中心。
  *
- * 任何设置页滑块调整都会立刻同步至 [state]，让主界面、设置预览卡与顶层悬浮灵动岛零延迟联动。
+ * 壁纸导入使用 Android 9+ 原生 [ImageDecoder]（单次读取 ContentProvider，原生支持 HEIC/WebP/PNG/JPEG
+ * 与 EXIF 旋转校正），彻底解决部分机型两次 openInputStream 失败导致选图无效的问题。
  */
 object AppearanceStore {
 
+    private const val TAG = "AppearanceStore"
     private const val PREFS_NAME = "ringagent_appearance_prefs"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_WALLPAPER_PATH = "wallpaper_path"
+    private const val KEY_WALLPAPER_VER = "wallpaper_version"
     private const val KEY_WALLPAPER_BLUR = "wallpaper_blur_dp"
     private const val KEY_GLASS_OPACITY = "glass_opacity"
     private const val KEY_SCRIM_ALPHA = "scrim_alpha"
@@ -35,6 +40,9 @@ object AppearanceStore {
     private val _state = MutableStateFlow(RingAppearanceConfig())
     val state: StateFlow<RingAppearanceConfig> = _state.asStateFlow()
 
+    private val _wallpaperFeedback = MutableStateFlow("")
+    val wallpaperFeedback: StateFlow<String> = _wallpaperFeedback.asStateFlow()
+
     @Volatile
     private var initialized = false
 
@@ -42,20 +50,21 @@ object AppearanceStore {
         if (initialized) return _state.value
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedPath = prefs.getString(KEY_WALLPAPER_PATH, null)?.takeIf { File(it).exists() }
-        val mode = when (prefs.getString(KEY_THEME_MODE, RingThemeMode.DARK.name)) {
-            RingThemeMode.LIGHT.name -> RingThemeMode.LIGHT
-            else -> RingThemeMode.DARK
+        val savedPath = prefs.getString(KEY_WALLPAPER_PATH, null)?.takeIf { File(it).exists() && File(it).length() > 0L }
+        val mode = when (prefs.getString(KEY_THEME_MODE, RingThemeMode.LIGHT.name)) {
+            RingThemeMode.DARK.name -> RingThemeMode.DARK
+            else -> RingThemeMode.LIGHT
         }
         val loaded = RingAppearanceConfig(
             themeMode = mode,
             wallpaperPath = savedPath,
-            wallpaperBlurDp = prefs.getFloat(KEY_WALLPAPER_BLUR, 10f).coerceIn(0f, 28f),
-            glassOpacity = prefs.getFloat(KEY_GLASS_OPACITY, 0.66f).coerceIn(0.20f, 0.92f),
-            scrimAlpha = prefs.getFloat(KEY_SCRIM_ALPHA, 0.34f).coerceIn(0.05f, 0.72f),
-            borderGlow = prefs.getFloat(KEY_BORDER_GLOW, 0.26f).coerceIn(0.08f, 0.55f),
+            wallpaperVersion = prefs.getLong(KEY_WALLPAPER_VER, if (savedPath != null) 1L else 0L),
+            wallpaperBlurDp = prefs.getFloat(KEY_WALLPAPER_BLUR, 6f).coerceIn(0f, 24f),
+            glassOpacity = prefs.getFloat(KEY_GLASS_OPACITY, 0.78f).coerceIn(0.28f, 0.94f),
+            scrimAlpha = prefs.getFloat(KEY_SCRIM_ALPHA, 0.16f).coerceIn(0f, 0.70f),
+            borderGlow = prefs.getFloat(KEY_BORDER_GLOW, 0.16f).coerceIn(0.06f, 0.35f),
             islandPersistentIdle = prefs.getBoolean(KEY_ISLAND_PERSISTENT, false),
-            islandTopOffsetDp = prefs.getFloat(KEY_ISLAND_TOP_OFFSET, 10f).coerceIn(4f, 72f),
+            islandTopOffsetDp = prefs.getFloat(KEY_ISLAND_TOP_OFFSET, 6f).coerceIn(-32f, 56f),
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_DONE, false),
         )
         _state.value = loaded
@@ -76,54 +85,101 @@ object AppearanceStore {
     }
 
     /**
-     * 将用户从系统相册挑选的壁纸安全采样压缩后拷贝到应用私有目录，防止权限失效或大图 OOM。
+     * 安全导入相册图片到本地私有目录并立即应用为壁纸。
+     * 先单次读取并按最大边 1920px 缩放，防止超大图 OOM，同时兼容 HEIC/WebP/PNG/JPG。
      */
     suspend fun importWallpaperFromUri(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        _wallpaperFeedback.value = "正在处理所选图片..."
         runCatching {
             val appCtx = context.applicationContext
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            appCtx.contentResolver.openInputStream(uri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, bounds)
-            } ?: throw IllegalStateException("无法读取所选壁纸")
+            val bitmap = decodeUriSafely(appCtx, uri)
+                ?: throw IllegalStateException("图片解码失败，请更换 JPG 或 PNG 图片重试")
 
-            // 将长边控制在 1920px 以内，既保证 1.5K/2K 屏清晰度又大幅节省内存
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-            var sample = 1
-            while (maxDim / sample > 1920) {
-                sample *= 2
-            }
-
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bitmap = appCtx.contentResolver.openInputStream(uri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, decodeOpts)
-            } ?: throw IllegalStateException("图片解码失败")
-
-            // 每次保存使用新时间戳文件名，确保 Compose produceState 立即刷新预览
             val dir = File(appCtx.filesDir, "wallpapers").apply { mkdirs() }
             dir.listFiles()?.forEach { old -> runCatching { old.delete() } }
-            val targetFile = File(dir, "wallpaper_${System.currentTimeMillis()}.jpg")
+            val version = System.currentTimeMillis()
+            val targetFile = File(dir, "wallpaper_$version.jpg")
             FileOutputStream(targetFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                if (!ok) throw IllegalStateException("壁纸写入失败")
             }
             bitmap.recycle()
 
+            if (!targetFile.exists() || targetFile.length() <= 0L) {
+                throw IllegalStateException("壁纸文件校验失败")
+            }
+
             val path = targetFile.absolutePath
-            update(appCtx) { it.copy(wallpaperPath = path) }
+            update(appCtx) { cur ->
+                cur.copy(
+                    wallpaperPath = path,
+                    wallpaperVersion = version,
+                    // 首次从无壁纸切入有壁纸时自动设置清晰通透的默认参数，确保立竿见影
+                    glassOpacity = if (!cur.hasWallpaper) 0.76f else cur.glassOpacity,
+                    scrimAlpha = if (!cur.hasWallpaper) 0.14f else cur.scrimAlpha,
+                )
+            }
+            _wallpaperFeedback.value = "壁纸已应用（${targetFile.length() / 1024} KB）"
+            Log.i(TAG, "Wallpaper applied: $path (${targetFile.length()} bytes)")
             path
+        }.onFailure { err ->
+            Log.e(TAG, "Import wallpaper failed: ${err.message}", err)
+            _wallpaperFeedback.value = "壁纸设置失败：${err.message ?: "无法读取所选文件"}"
         }
+    }
+
+    private fun decodeUriSafely(context: Context, uri: Uri): Bitmap? {
+        // 优先使用 Android 9+ 原生 ImageDecoder（单次打开、自动处理方向和 HEIC）
+        val decoded = runCatching {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val maxEdge = maxOf(w, h)
+                if (maxEdge > 1920) {
+                    val scale = 1920f / maxEdge.toFloat()
+                    decoder.setTargetSize(
+                        (w * scale).toInt().coerceAtLeast(1),
+                        (h * scale).toInt().coerceAtLeast(1),
+                    )
+                }
+            }
+        }.getOrNull()
+        if (decoded != null) return decoded
+
+        // 回退方案：先一次性读入字节再解码，避免重复 openInputStream 失败
+        return runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@runCatching null
+            if (bytes.isEmpty()) return@runCatching null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 1920) sample *= 2
+            BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
+        }.getOrNull()
     }
 
     fun clearWallpaper(context: Context) {
         val appCtx = context.applicationContext
         val dir = File(appCtx.filesDir, "wallpapers")
         dir.listFiles()?.forEach { runCatching { it.delete() } }
-        update(appCtx) { it.copy(wallpaperPath = null) }
+        update(appCtx) { it.copy(wallpaperPath = null, wallpaperVersion = System.currentTimeMillis()) }
+        _wallpaperFeedback.value = "已恢复默认纯色背景"
     }
 
     private fun persist(context: Context, config: RingAppearanceConfig) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_THEME_MODE, config.themeMode.name)
             .putString(KEY_WALLPAPER_PATH, config.wallpaperPath)
+            .putLong(KEY_WALLPAPER_VER, config.wallpaperVersion)
             .putFloat(KEY_WALLPAPER_BLUR, config.wallpaperBlurDp)
             .putFloat(KEY_GLASS_OPACITY, config.glassOpacity)
             .putFloat(KEY_SCRIM_ALPHA, config.scrimAlpha)

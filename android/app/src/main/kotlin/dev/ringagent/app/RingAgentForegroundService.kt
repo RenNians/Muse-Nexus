@@ -153,7 +153,13 @@ class RingAgentForegroundService : Service() {
                 }
             },
             onQuickCall = {
-                triggerIslandVoiceWakeup("dynamic_island")
+                // 发起通话默认进入全屏通话页；当用户最小化或关闭全屏时自动切换至灵动岛
+                startMuseDirectVoiceCall(
+                    callerName = museController.uiState.value.museName ?: "Muse",
+                    greetingText = "",
+                    openCallUi = true,
+                    expandIsland = false,
+                )
             },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
@@ -217,8 +223,11 @@ class RingAgentForegroundService : Service() {
                     reopenActiveCallUi()
                 } else {
                     startMuseDirectVoiceCall(
-                        callerName = intent.getStringExtra(IncomingCallActivity.EXTRA_CALLER_NAME).orEmpty().ifBlank { "念念" },
+                        callerName = intent.getStringExtra(IncomingCallActivity.EXTRA_CALLER_NAME).orEmpty()
+                            .ifBlank { museController.uiState.value.museName ?: "Muse" },
                         greetingText = intent.getStringExtra(IncomingCallActivity.EXTRA_GREETING_TEXT).orEmpty(),
+                        openCallUi = true,
+                        expandIsland = false,
                     )
                 }
             }

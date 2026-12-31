@@ -13,7 +13,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,7 +47,6 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -64,7 +62,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 灵响全局主题基调（深色曜石 / 浅色晨雾），两套基调均支持叠加自定义壁纸与毛玻璃调教。
+ * 全局主题基调（深色 / 浅色），两套基调均支持叠加自定义壁纸与克制毛玻璃参数。
  */
 enum class RingThemeMode {
     DARK,
@@ -72,18 +70,22 @@ enum class RingThemeMode {
 }
 
 /**
- * 外观与灵动岛个性化参数配置（实时驱动全应用视觉与悬浮岛偏移）。
+ * 外观与灵动岛个性化配置。
+ *
+ * `islandTopOffsetDp` 为相对系统状态栏底部的额外偏移量（单位 dp，默认 6dp），
+ * 避免悬浮岛被状态栏吞噬上半部分触摸。
  */
 @Immutable
 data class RingAppearanceConfig(
-    val themeMode: RingThemeMode = RingThemeMode.DARK,
+    val themeMode: RingThemeMode = RingThemeMode.LIGHT,
     val wallpaperPath: String? = null,
-    val wallpaperBlurDp: Float = 10f,
-    val glassOpacity: Float = 0.66f,
-    val scrimAlpha: Float = 0.34f,
-    val borderGlow: Float = 0.26f,
+    val wallpaperVersion: Long = 0L,
+    val wallpaperBlurDp: Float = 6f,
+    val glassOpacity: Float = 0.78f,
+    val scrimAlpha: Float = 0.16f,
+    val borderGlow: Float = 0.16f,
     val islandPersistentIdle: Boolean = false,
-    val islandTopOffsetDp: Float = 10f,
+    val islandTopOffsetDp: Float = 6f,
     val onboardingCompleted: Boolean = false,
 ) {
     val isDark: Boolean get() = themeMode == RingThemeMode.DARK
@@ -91,7 +93,9 @@ data class RingAppearanceConfig(
 }
 
 /**
- * 动态主题色板（随深浅模式平滑渐变）。
+ * Apple 原生应用风格的克制高雅色板：
+ * - 浅色模式参考 iOS Settings / Messages（#F2F2F7 画布 + #FFFFFF 分组块 + #007AFF 系统蓝）；
+ * - 深色模式参考 iOS Dark Mode（#000000 纯黑底 + #1C1C1E 分组块 + #0A84FF 系统蓝）。
  */
 @Immutable
 data class RingThemePalette(
@@ -122,90 +126,90 @@ data class RingThemePalette(
 )
 
 /**
- * 保留静态色值常量供全屏来电、深色灵动岛胶囊及工具模块使用。
+ * 供全屏来电界面与深色灵动岛胶囊复用的语义常量。
  */
 object LiquidColors {
-    val CanvasDeep = Color(0xFF060911)
-    val CanvasElevated = Color(0xFF0C1220)
-    val CanvasLight = Color(0xFFF2F5FA)
-    val IslandBlack = Color(0xFF05070B)
+    val CanvasDeep = Color(0xFF0B0C10)
+    val CanvasElevated = Color(0xFF1C1C1E)
+    val CanvasLight = Color(0xFFF2F2F7)
+    val IslandBlack = Color(0xFF0A0A0C)
 
-    val TextPrimary = Color(0xFFF8FAFC)
-    val TextSecondary = Color(0xFF94A3B8)
-    val TextMuted = Color(0xFF64748B)
+    val TextPrimary = Color(0xFFF5F5F7)
+    val TextSecondary = Color(0xFF98989F)
+    val TextMuted = Color(0xFF636366)
 
-    val AccentSky = Color(0xFF38BDF8)
-    val AccentBlue = Color(0xFF3B82F6)
-    val AccentIndigo = Color(0xFF6366F1)
-    val AccentEmerald = Color(0xFF34D399)
-    val AccentAmber = Color(0xFFFBBF24)
-    val AccentRose = Color(0xFFFB7185)
-    val AccentRed = Color(0xFFEF4444)
+    val AccentSky = Color(0xFF0A84FF)
+    val AccentBlue = Color(0xFF007AFF)
+    val AccentIndigo = Color(0xFF5E5CE6)
+    val AccentEmerald = Color(0xFF30D158)
+    val AccentAmber = Color(0xFFFF9F0A)
+    val AccentRose = Color(0xFFFF375F)
+    val AccentRed = Color(0xFFFF453A)
 
-    val GlassBase = Color(0xFF121A2B)
+    val GlassBase = Color(0xFF1C1C1E)
     val GlassBaseLight = Color(0xFFFFFFFF)
 }
 
-private fun defaultDarkPalette(appearance: RingAppearanceConfig = RingAppearanceConfig()): RingThemePalette =
+private fun appleDarkPalette(appearance: RingAppearanceConfig = RingAppearanceConfig(themeMode = RingThemeMode.DARK)): RingThemePalette =
     RingThemePalette(
         isDark = true,
-        canvas = Color(0xFF070B14),
-        canvasElevated = Color(0xFF0F172A),
-        glassSurface = Color(0xFF131C2E),
-        glassHighlight = Color.White.copy(alpha = 0.12f),
-        glassBorderTop = Color.White.copy(alpha = appearance.borderGlow.coerceIn(0.08f, 0.55f)),
-        glassBorderBottom = Color.White.copy(alpha = 0.06f),
-        textPrimary = Color(0xFFF8FAFC),
-        textSecondary = Color(0xFFA3B3C9),
-        textMuted = Color(0xFF6E7F99),
-        divider = Color.White.copy(alpha = 0.09f),
-        bubbleUserStart = Color(0xFF4F46E5),
-        bubbleUserEnd = Color(0xFF2563EB),
+        canvas = Color(0xFF000000),
+        canvasElevated = Color(0xFF1C1C1E),
+        glassSurface = Color(0xFF1C1C1E),
+        glassHighlight = Color.White.copy(alpha = 0.04f),
+        glassBorderTop = Color.White.copy(alpha = appearance.borderGlow.coerceIn(0.06f, 0.32f)),
+        glassBorderBottom = Color.White.copy(alpha = 0.05f),
+        textPrimary = Color(0xFFF5F5F7),
+        textSecondary = Color(0xFF98989F),
+        textMuted = Color(0xFF636366),
+        divider = Color(0xFF38383A).copy(alpha = 0.72f),
+        bubbleUserStart = Color(0xFF0A84FF),
+        bubbleUserEnd = Color(0xFF0A84FF),
         bubbleUserText = Color.White,
-        bubbleAssistantBg = Color(0xFF172236),
-        navBarBg = Color(0xFF0D1424),
-        inputBg = Color(0xFF121B2D),
-        accentPrimary = Color(0xFF4F8CFF),
-        accentSky = Color(0xFF38BDF8),
-        accentEmerald = Color(0xFF34D399),
-        accentAmber = Color(0xFFFBBF24),
-        accentRose = Color(0xFFFB7185),
-        accentRed = Color(0xFFEF4444),
+        bubbleAssistantBg = Color(0xFF1C1C1E),
+        navBarBg = Color(0xFF141416),
+        inputBg = Color(0xFF1C1C1E),
+        accentPrimary = Color(0xFF0A84FF),
+        accentSky = Color(0xFF64D2FF),
+        accentEmerald = Color(0xFF30D158),
+        accentAmber = Color(0xFFFF9F0A),
+        accentRose = Color(0xFFFF375F),
+        accentRed = Color(0xFFFF453A),
         appearance = appearance,
     )
 
-private fun defaultLightPalette(appearance: RingAppearanceConfig): RingThemePalette =
+private fun appleLightPalette(appearance: RingAppearanceConfig): RingThemePalette =
     RingThemePalette(
         isDark = false,
-        canvas = Color(0xFFEEF3FA),
+        canvas = Color(0xFFF2F2F7),
         canvasElevated = Color(0xFFFFFFFF),
         glassSurface = Color(0xFFFFFFFF),
-        glassHighlight = Color.White.copy(alpha = 0.65f),
-        glassBorderTop = Color.White.copy(alpha = (appearance.borderGlow + 0.42f).coerceIn(0.45f, 0.92f)),
-        glassBorderBottom = Color(0xFFCBD5E1).copy(alpha = 0.48f),
-        textPrimary = Color(0xFF0F172A),
-        textSecondary = Color(0xFF475569),
-        textMuted = Color(0xFF7B8AA0),
-        divider = Color(0xFF0F172A).copy(alpha = 0.08f),
-        bubbleUserStart = Color(0xFF3B82F6),
-        bubbleUserEnd = Color(0xFF6366F1),
+        glassHighlight = Color.White.copy(alpha = 0.35f),
+        glassBorderTop = Color(0xFF000000).copy(alpha = (appearance.borderGlow * 0.42f).coerceIn(0.05f, 0.16f)),
+        glassBorderBottom = Color(0xFF000000).copy(alpha = 0.05f),
+        textPrimary = Color(0xFF1C1C1E),
+        textSecondary = Color(0xFF6C6C70),
+        textMuted = Color(0xFF8E8E93),
+        divider = Color(0xFFC6C6C8).copy(alpha = 0.65f),
+        bubbleUserStart = Color(0xFF007AFF),
+        bubbleUserEnd = Color(0xFF007AFF),
         bubbleUserText = Color.White,
         bubbleAssistantBg = Color(0xFFFFFFFF),
-        navBarBg = Color(0xFFF8FAFC),
+        navBarBg = Color(0xFFF9F9FB),
         inputBg = Color(0xFFFFFFFF),
-        accentPrimary = Color(0xFF2563EB),
-        accentSky = Color(0xFF0284C7),
-        accentEmerald = Color(0xFF059669),
-        accentAmber = Color(0xFFD97706),
-        accentRose = Color(0xFFE11D48),
-        accentRed = Color(0xFFDC2626),
+        accentPrimary = Color(0xFF007AFF),
+        accentSky = Color(0xFF007AFF),
+        accentEmerald = Color(0xFF34C759),
+        accentAmber = Color(0xFFFF9500),
+        accentRose = Color(0xFFFF2D55),
+        accentRed = Color(0xFFFF3B30),
         appearance = appearance,
     )
 
-val LocalRingTheme = staticCompositionLocalOf { defaultDarkPalette() }
+val LocalRingTheme = staticCompositionLocalOf { appleLightPalette(RingAppearanceConfig()) }
 
 /**
- * 灵响全局外观宿主：为子树提供实时过渡的深浅主题色板与毛玻璃参数。
+ * 全局外观宿主：提供平滑过渡的 Apple 风格深浅双色板与实时壁纸/毛玻璃参数。
  */
 @Composable
 fun ProvideRingTheme(
@@ -213,9 +217,9 @@ fun ProvideRingTheme(
     content: @Composable () -> Unit,
 ) {
     val target = remember(appearance) {
-        if (appearance.isDark) defaultDarkPalette(appearance) else defaultLightPalette(appearance)
+        if (appearance.isDark) appleDarkPalette(appearance) else appleLightPalette(appearance)
     }
-    val animSpec = tween<Color>(durationMillis = 320, easing = FastOutSlowInEasing)
+    val animSpec = tween<Color>(durationMillis = 240, easing = FastOutSlowInEasing)
 
     val canvas by animateColorAsState(target.canvas, animSpec, label = "t_canvas")
     val canvasElevated by animateColorAsState(target.canvasElevated, animSpec, label = "t_elev")
@@ -245,11 +249,11 @@ fun ProvideRingTheme(
 }
 
 /**
- * 弹性按压修饰符：按下轻微缩小至 0.965 并以 Q 弹弹簧回弹，让全应用交互更有触感。
+ * 克制的弹性按压反馈（0.975 临界微缩，干净利落不发飘）。
  */
 fun Modifier.bouncyClick(
     enabled: Boolean = true,
-    scaleDown: Float = 0.965f,
+    scaleDown: Float = 0.975f,
     onClick: () -> Unit,
 ): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
@@ -257,10 +261,10 @@ fun Modifier.bouncyClick(
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) scaleDown else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium,
+            dampingRatio = 0.85f,
+            stiffness = 520f,
         ),
-        label = "bouncyScale",
+        label = "tapScale",
     )
     this
         .scale(scale)
@@ -273,7 +277,30 @@ fun Modifier.bouncyClick(
 }
 
 /**
- * 全局动态背景：支持深色极光、浅色晨雾极光，以及用户自定义相册壁纸（含实时高斯模糊与蒙层调节）。
+ * 异步加载本地自定义壁纸的共享 Composable，支持 [wallpaperVersion] 变更后立即刷新。
+ */
+@Composable
+fun rememberWallpaperBitmap(path: String?, version: Long): ImageBitmap? {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = path, key2 = version) {
+        value = if (path.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(path)
+                    if (!file.exists() || file.length() <= 0L) return@runCatching null
+                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+                }.getOrNull()
+            }
+        }
+    }
+    return bitmap
+}
+
+/**
+ * 全局克制背景层：
+ * - 未设壁纸时采用纯净高雅的 Apple 级单色画布（无花哨霓虹光球）；
+ * - 设置壁纸后全屏铺满壁纸，叠加实时高斯模糊（Android 12+）与细腻可读性遮罩。
  */
 @Composable
 fun LiquidGlassBackground(
@@ -286,121 +313,73 @@ fun LiquidGlassBackground(
     val isDark = forceDark || theme.isDark
     val appearance = theme.appearance
 
-    // 异步从本地文件解码自定义壁纸，避免主线程卡顿
-    val wallpaperBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = appearance.wallpaperPath, key2 = forceDark) {
-        value = if (forceDark || appearance.wallpaperPath.isNullOrBlank()) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val file = File(appearance.wallpaperPath)
-                    if (!file.exists()) return@runCatching null
-                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
-                }.getOrNull()
-            }
-        }
+    val wallpaperBitmap = if (forceDark) {
+        null
+    } else {
+        rememberWallpaperBitmap(appearance.wallpaperPath, appearance.wallpaperVersion)
     }
-
-    val transition = rememberInfiniteTransition(label = "aurora")
-    val drift by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "auroraDrift",
-    )
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(if (isDark) LiquidColors.CanvasDeep else theme.canvas),
+            .background(
+                if (forceDark) {
+                    if (warmAccent) Color(0xFF151010) else LiquidColors.CanvasDeep
+                } else {
+                    theme.canvas
+                }
+            ),
     ) {
         if (wallpaperBitmap != null) {
-            // 自定义壁纸层：Android 12+ 支持原生实时高斯模糊，低版本退化为柔和蒙层保持流畅
             val blurModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && appearance.wallpaperBlurDp > 0.5f) {
                 Modifier.blur(appearance.wallpaperBlurDp.dp)
             } else {
                 Modifier
             }
             Image(
-                bitmap = wallpaperBitmap!!,
+                bitmap = wallpaperBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
                     .then(blurModifier),
             )
-            // 自适应可读性蒙层：深色压暗、浅色提亮雾化，保证上层气泡与文字永远清晰
-            val scrimColor = if (isDark) Color(0xFF060912) else Color(0xFFF5F8FF)
+            // 克制遮罩：既保留清晰壁纸质感，又确保深浅主题下文字清晰可读
+            val scrimColor = if (isDark) Color(0xFF000000) else Color(0xFFF2F2F7)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(scrimColor.copy(alpha = appearance.scrimAlpha.coerceIn(0.05f, 0.78f))),
+                    .background(scrimColor.copy(alpha = appearance.scrimAlpha.coerceIn(0f, 0.70f))),
             )
-        } else {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                val primaryAlpha = if (isDark) 0.24f else 0.16f
-                val secondaryAlpha = if (isDark) 0.18f else 0.14f
-                val bottomAlpha = if (isDark) 0.16f else 0.12f
-
-                // 顶部极光主光晕（随呼吸缓慢漂移）
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            (if (warmAccent) LiquidColors.AccentAmber else LiquidColors.AccentBlue).copy(alpha = primaryAlpha),
-                            Color.Transparent,
-                        ),
-                        center = Offset(w * (0.20f + 0.15f * drift), h * 0.12f),
-                        radius = w * 0.82f,
+        } else if (forceDark) {
+            // 全屏来电页保留低调沉稳的微渐变底色
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = if (warmAccent) {
+                                listOf(Color(0xFF1E1412), Color(0xFF0D0B0C))
+                            } else {
+                                listOf(Color(0xFF111622), Color(0xFF080A0F))
+                            }
+                        )
                     ),
-                    radius = w * 0.82f,
-                    center = Offset(w * (0.20f + 0.15f * drift), h * 0.12f),
-                )
-
-                // 右中青色折射光晕
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            (if (warmAccent) LiquidColors.AccentRose else LiquidColors.AccentSky).copy(alpha = secondaryAlpha),
-                            Color.Transparent,
-                        ),
-                        center = Offset(w * (0.86f - 0.12f * drift), h * 0.34f),
-                        radius = w * 0.74f,
-                    ),
-                    radius = w * 0.74f,
-                    center = Offset(w * (0.86f - 0.12f * drift), h * 0.34f),
-                )
-
-                // 底部靛蓝深层衬光
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            LiquidColors.AccentIndigo.copy(alpha = bottomAlpha),
-                            Color.Transparent,
-                        ),
-                        center = Offset(w * 0.45f, h * 0.88f),
-                        radius = w * 0.88f,
-                    ),
-                    radius = w * 0.88f,
-                    center = Offset(w * 0.45f, h * 0.88f),
-                )
-            }
+            )
         }
         content()
     }
 }
 
 /**
- * 灵响液态毛玻璃卡片：自动跟随深色/浅色主题与用户自定义的毛玻璃透明度、描边高光参数。
+ * 克制小圆角分组表面容器（默认 12.dp，像 iOS 设置与 Apple 原生应用卡片）。
+ * - 未设壁纸时呈现干净利落的实体分组卡片；
+ * - 设置壁纸后自动切换为可调透明度的精致毛玻璃表面，清晰透出壁纸纹理。
  */
 @Composable
 fun LiquidGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 24.dp,
+    cornerRadius: Dp = 12.dp,
     tintColor: Color? = null,
     borderAlpha: Float? = null,
     opacityOverride: Float? = null,
@@ -409,11 +388,17 @@ fun LiquidGlassCard(
     val theme = LocalRingTheme.current
     val appearance = theme.appearance
     val effectiveTint = tintColor ?: theme.glassSurface
-    val effectiveOpacity = (opacityOverride ?: appearance.glassOpacity).coerceIn(0.18f, 0.94f)
-    val effectiveTopBorder = if (borderAlpha != null) {
+    val effectiveOpacity = when {
+        opacityOverride != null -> opacityOverride
+        appearance.hasWallpaper -> appearance.glassOpacity.coerceIn(0.28f, 0.94f)
+        else -> 1f
+    }
+    val borderColor = if (borderAlpha != null) {
         Color.White.copy(alpha = borderAlpha)
-    } else {
+    } else if (appearance.hasWallpaper) {
         theme.glassBorderTop
+    } else {
+        theme.divider.copy(alpha = if (theme.isDark) 0.45f else 0.55f)
     }
 
     val shape = RoundedCornerShape(cornerRadius)
@@ -421,30 +406,13 @@ fun LiquidGlassCard(
         modifier = modifier
             .clip(shape)
             .background(effectiveTint.copy(alpha = effectiveOpacity))
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        theme.glassHighlight,
-                        Color.Transparent,
-                    )
-                )
-            )
-            .border(
-                width = 1.dp,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        effectiveTopBorder,
-                        theme.glassBorderBottom,
-                    )
-                ),
-                shape = shape,
-            ),
+            .border(width = 0.6.dp, color = borderColor, shape = shape),
         content = content,
     )
 }
 
 /**
- * 紧凑型毛玻璃状态胶囊（带发光状态点，自动适配深浅主题）。
+ * 紧凑型状态胶囊（细边框、小尺寸）。
  */
 @Composable
 fun LiquidStatusPill(
@@ -456,15 +424,15 @@ fun LiquidStatusPill(
     Row(
         modifier = modifier
             .clip(CircleShape)
-            .background(theme.glassSurface.copy(alpha = if (theme.isDark) 0.52f else 0.72f))
-            .border(1.dp, theme.glassBorderTop, CircleShape)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
+            .background(theme.glassSurface.copy(alpha = if (theme.appearance.hasWallpaper) 0.72f else 0.95f))
+            .border(0.6.dp, theme.divider, CircleShape)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(7.dp)
+                .size(6.dp)
                 .clip(CircleShape)
                 .background(dotColor),
         )
@@ -478,7 +446,7 @@ fun LiquidStatusPill(
 }
 
 /**
- * 仿 iOS 圆形毛玻璃通话控制按钮（带弹簧按压缩放反馈）。
+ * 全屏通话圆形控制按钮（iOS Phone 风格）。
  */
 @Composable
 fun LiquidCircleAction(
@@ -489,12 +457,12 @@ fun LiquidCircleAction(
     size: Dp = 64.dp,
     activeBg: Color = Color.White,
     activeIconTint: Color = LiquidColors.CanvasDeep,
-    inactiveBg: Color = Color.White.copy(alpha = 0.13f),
+    inactiveBg: Color = Color.White.copy(alpha = 0.14f),
     inactiveIconTint: Color = LiquidColors.TextPrimary,
     onClick: () -> Unit,
 ) {
     val bgColor = when {
-        !enabled -> Color.White.copy(alpha = 0.05f)
+        !enabled -> Color.White.copy(alpha = 0.06f)
         active -> activeBg
         else -> inactiveBg
     }
@@ -503,22 +471,16 @@ fun LiquidCircleAction(
         active -> activeIconTint
         else -> inactiveIconTint
     }
-    val borderColor = when {
-        !enabled -> Color.White.copy(alpha = 0.06f)
-        active -> activeBg.copy(alpha = 0.65f)
-        else -> Color.White.copy(alpha = 0.22f)
-    }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.bouncyClick(enabled = enabled, scaleDown = 0.92f, onClick = onClick),
+        modifier = Modifier.bouncyClick(enabled = enabled, scaleDown = 0.94f, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
-                .background(bgColor)
-                .border(1.dp, borderColor, CircleShape),
+                .background(bgColor),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -539,32 +501,32 @@ fun LiquidCircleAction(
 }
 
 /**
- * 实时 5 柱语音波形指示器（通话全屏界面与顶部灵动岛胶囊共用）。
+ * 实时多柱语音波形指示器（通话界面与灵动岛共用）。
  */
 @Composable
 fun LiveAudioWaveform(
     level: Float,
     speaking: Boolean,
     modifier: Modifier = Modifier,
-    barColor: Color = LiquidColors.AccentSky,
-    barCount: Int = 5,
-    barWidth: Dp = 3.5.dp,
-    minBarHeight: Dp = 5.dp,
-    maxBarHeight: Dp = 22.dp,
+    barColor: Color = LiquidColors.AccentEmerald,
+    barCount: Int = 4,
+    barWidth: Dp = 2.5.dp,
+    minBarHeight: Dp = 4.dp,
+    maxBarHeight: Dp = 14.dp,
 ) {
     val transition = rememberInfiniteTransition(label = "wave")
     val phase by transition.animateFloat(
         initialValue = 0f,
         targetValue = 6.283185f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "wavePhase",
     )
 
     val energy = when {
-        speaking -> maxOf(level, 0.58f)
+        speaking -> maxOf(level, 0.56f)
         level > 0.05f -> level
         else -> 0.14f
     }.coerceIn(0.1f, 1f)
@@ -572,20 +534,16 @@ fun LiveAudioWaveform(
     Row(
         modifier = modifier.height(maxBarHeight),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
     ) {
         for (i in 0 until barCount) {
-            val weight = when (i) {
-                0, barCount - 1 -> 0.55f
-                1, barCount - 2 -> 0.85f
-                else -> 1.0f
-            }
-            val waveOsc = ((kotlin.math.sin(phase + i * 1.15f) + 1f) * 0.5f)
-            val fraction = (0.22f + energy * weight * (0.45f + 0.55f * waveOsc)).coerceIn(0.18f, 1f)
+            val weight = if (i == 0 || i == barCount - 1) 0.65f else 1.0f
+            val waveOsc = ((kotlin.math.sin(phase + i * 1.25f) + 1f) * 0.5f)
+            val fraction = (0.24f + energy * weight * (0.42f + 0.58f * waveOsc)).coerceIn(0.20f, 1f)
             val targetHeight = minBarHeight + (maxBarHeight - minBarHeight) * fraction
             val animatedHeight by animateDpAsState(
                 targetValue = targetHeight,
-                animationSpec = spring(stiffness = 650f, dampingRatio = 0.72f),
+                animationSpec = spring(stiffness = 620f, dampingRatio = 0.80f),
                 label = "bar_$i",
             )
             Box(

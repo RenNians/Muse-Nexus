@@ -10,26 +10,27 @@ import dev.ringagent.call.RingAppearanceConfig
 import dev.ringagent.network.ConnectionState
 import dev.ringagent.root.RootStatus
 
-/** 方案 B 微信式底部三标签主导航枚举。 */
+/** 方案 B 底部三标签主导航。 */
 enum class RingMainTab(val title: String) {
     CHAT("对话"),
     FEED("动态"),
     SETTINGS("设置"),
 }
 
-/** 独立设置中心的二级子页面路由。 */
+/** 独立设置中心二级页面路由。 */
 enum class SettingsRoute(val title: String) {
-    APPEARANCE("外观与毛玻璃"),
-    DYNAMIC_ISLAND("灵动岛 2.0 与体验台"),
+    APPEARANCE("外观与壁纸"),
+    DYNAMIC_ISLAND("灵动岛"),
     CONNECTION("连接与配对"),
-    VOICE_AND_WAKE("语音、唤醒与声纹锁"),
-    FILES_AND_NOTIFS("文件传输与通知白名单"),
-    ROOT_GUARD("Root 满血守护与引导"),
+    VOICE_AND_WAKE("语音与声纹锁"),
+    FILES_AND_NOTIFS("文件与通知"),
+    ROOT_GUARD("系统保活与引导"),
 }
 
-/** 全应用只读状态快照，供各页面纯声明式渲染。 */
+/** 全应用声明式只读状态快照。 */
 data class RingAppUiState(
     val appearance: RingAppearanceConfig,
+    val wallpaperFeedback: String,
     val connectionState: ConnectionState,
     val museCallActive: Boolean,
     val museUi: MuseSdkUiState,
@@ -61,10 +62,11 @@ data class RingAppUiState(
     val recordingSec: Float,
 )
 
-/** 全应用交互回调聚合，保持界面与底层服务职责清晰隔离。 */
+/** 全应用交互回调集合。 */
 data class RingAppActions(
     val onSendChatMessage: (String) -> Unit,
     val onClearChat: () -> Unit,
+    val onDeleteFeedItems: (Set<String>) -> Unit,
     val onClearFeed: () -> Unit,
     val onStartMuseDirectCall: () -> Unit,
     val onWakeupToIsland: () -> Unit,

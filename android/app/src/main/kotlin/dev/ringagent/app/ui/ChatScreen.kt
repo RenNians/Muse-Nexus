@@ -2,17 +2,12 @@ package dev.ringagent.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,16 +26,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -54,7 +47,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -65,7 +57,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.ChatRole
 import dev.ringagent.app.ChatUiMessage
-import dev.ringagent.call.LiquidColors
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.bouncyClick
@@ -74,20 +65,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val QUICK_PROMPTS = listOf(
-    "念念，在干嘛呢？",
-    "帮我看看手机电量",
-    "帮我定明早 8 点闹钟",
-    "给我打个电话叫醒我",
-)
-
 /**
- * 微信 / Telegram 风格「对话」主页面。
+ * 简洁克制的「对话」主页面（参考 Apple Messages / Telegram 层次结构）。
  *
- * 设计要点：
- * - 单层清爽毛玻璃顶栏：念念头像 + 在线呼吸灯 + 一键语音通话 + 灵动岛演示入口，零多余配置堆砌；
- * - 中部自适应消息气泡流：直接走 Muse 官方加密通道与云端真·念念双向聊天，不夺舍；
- * - 底部悬浮毛玻璃输入栏：支持快捷话术胶囊、文字直发与一键语音通话。
+ * - 贴顶清爽顶栏 + 极细 0.5dp 分割线；
+ * - 干掉所有多余默认消息模板，保留纯净的消息流与紧凑底部输入栏；
+ * - 顶栏电话图标默认进入全屏实时语音通话，最小化或关闭全屏后再自动转入灵动岛。
  */
 @Composable
 fun ChatScreen(
@@ -102,9 +85,8 @@ fun ChatScreen(
 
     val museOnline = ui.museUi.connectedVmId != null
     val bridgeOnline = ui.connectionState == ConnectionState.CONNECTED_AUTHED
-    val displayName = ui.museUi.museName?.ifBlank { "念念" } ?: "念念"
+    val displayName = ui.museUi.museName?.ifBlank { "Muse" } ?: "Muse"
 
-    // 新消息到来或流式更新时平滑滚动到底部
     LaunchedEffect(ui.chatMessages.size, ui.chatMessages.lastOrNull()?.text?.length) {
         if (ui.chatMessages.isNotEmpty()) {
             listState.animateScrollToItem(ui.chatMessages.lastIndex)
@@ -114,55 +96,54 @@ fun ChatScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
             .imePadding(),
     ) {
-        // 1. 顶部清爽通讯栏（替代旧版丑陋的原生 ActionBar）
-        ChatTopHeader(
+        // 1. 贴顶 Apple 风格清爽导航栏
+        ChatTopNavigationBar(
             name = displayName,
             museOnline = museOnline,
             bridgeOnline = bridgeOnline,
             isPaired = ui.museUi.isPaired,
             callActive = ui.museCallActive,
             onCallClick = actions.onStartMuseDirectCall,
-            onIslandWakeClick = actions.onWakeupToIsland,
-            onStatusClick = onJumpToConnectionSettings,
+            onHeaderClick = onJumpToConnectionSettings,
         )
 
-        // 若尚未配对，给出一张精致轻量的引导提示条，点一下直达配对页
+        // 未配对时的克制横幅提示
         if (!ui.museUi.isPaired) {
             LiquidGlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
                     .bouncyClick(onClick = onJumpToConnectionSettings),
-                cornerRadius = 18.dp,
+                cornerRadius = 12.dp,
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "尚未绑定云端真·念念",
+                            text = "尚未连接云端 Muse 设备",
                             color = theme.textPrimary,
-                            fontSize = 13.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "点此进入「设置 → 连接与配对」完成一次性蓝牙配对",
+                            text = "前往「设置 → 连接与配对」完成一次官方蓝牙配对",
                             color = theme.textSecondary,
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                         )
                     }
-                    Text(
-                        text = "去配对",
-                        color = theme.accentPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = null,
+                        tint = theme.accentPrimary,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -174,8 +155,8 @@ fun ChatScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(ui.chatMessages, key = { it.id }) { msg ->
                 ChatBubbleRow(
@@ -185,36 +166,7 @@ fun ChatScreen(
             }
         }
 
-        // 3. 快捷话题建议胶囊
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            QUICK_PROMPTS.forEach { prompt ->
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(theme.glassSurface.copy(alpha = (theme.appearance.glassOpacity * 0.85f).coerceIn(0.32f, 0.85f)))
-                        .border(1.dp, theme.glassBorderTop, CircleShape)
-                        .bouncyClick(enabled = !ui.isSendingChat) {
-                            actions.onSendChatMessage(prompt)
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = prompt,
-                        color = theme.textSecondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-
-        // 4. 底部毛玻璃输入栏
+        // 3. 简洁底部输入栏（已彻底移除多余快捷模板）
         ChatComposerBar(
             value = draftText,
             isSending = ui.isSendingChat,
@@ -226,165 +178,133 @@ fun ChatScreen(
                     actions.onSendChatMessage(content)
                 }
             },
-            onVoiceCall = actions.onStartMuseDirectCall,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = bottomBarInset + 10.dp),
+                .padding(bottom = bottomBarInset),
         )
     }
 }
 
 @Composable
-private fun ChatTopHeader(
+private fun ChatTopNavigationBar(
     name: String,
     museOnline: Boolean,
     bridgeOnline: Boolean,
     isPaired: Boolean,
     callActive: Boolean,
     onCallClick: () -> Unit,
-    onIslandWakeClick: () -> Unit,
-    onStatusClick: () -> Unit,
+    onHeaderClick: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
-    val pulse = rememberInfiniteTransition(label = "onlineDot")
-    val dotAlpha by pulse.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "dotAlpha",
-    )
-
     val statusText = when {
-        callActive -> "正在语音通话中 · 点右侧回到通话"
-        museOnline && bridgeOnline -> "云端官方通道 + 桥接双在线"
-        museOnline -> "已直连云端真·$name（官方加密）"
-        isPaired -> "已配对 · 正在连接云端..."
-        else -> "未配对 · 点击前往配置"
+        callActive -> "语音通话中"
+        museOnline && bridgeOnline -> "在线 · 官方通道与桥接"
+        museOnline -> "在线 · 官方加密通道"
+        isPaired -> "已配对 · 连接中"
+        else -> "未配对"
     }
     val dotColor = when {
         callActive || museOnline -> theme.accentEmerald
         isPaired -> theme.accentAmber
         else -> theme.textMuted
     }
+    val barBgAlpha = if (theme.appearance.hasWallpaper) {
+        (theme.appearance.glassOpacity + 0.06f).coerceIn(0.45f, 0.92f)
+    } else {
+        0.96f
+    }
 
-    LiquidGlassCard(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        cornerRadius = 24.dp,
+            .background(theme.navBarBg.copy(alpha = barBgAlpha))
+            .statusBarsPadding(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 11.dp),
+                .height(56.dp)
+                .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            // 念念渐变头像 + 在线状态灯
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(44.dp)
-                    .bouncyClick(onClick = onStatusClick),
+                    .weight(1f)
+                    .clickable(onClick = onHeaderClick),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .size(36.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(LiquidColors.AccentIndigo, LiquidColors.AccentSky)
-                            )
-                        ),
+                        .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = name.take(1).ifBlank { "念" },
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = name.take(1).ifBlank { "M" },
+                        color = theme.accentPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(theme.canvasElevated)
-                        .padding(2.dp)
-                        .clip(CircleShape)
-                        .background(dotColor.copy(alpha = if (museOnline || callActive) dotAlpha else 1f)),
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onStatusClick),
-            ) {
-                Text(
-                    text = name,
-                    color = theme.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = statusText,
-                    color = theme.textSecondary,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // 顶部灵动岛快捷语音唤起按钮
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(theme.accentSky.copy(alpha = if (theme.isDark) 0.16f else 0.14f))
-                    .border(1.dp, theme.accentSky.copy(alpha = 0.35f), CircleShape)
-                    .bouncyClick(onClick = onIslandWakeClick),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Layers,
-                    contentDescription = "灵动岛呼叫",
-                    tint = theme.accentSky,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
-
-            // 一键拨打真·念念语音电话按钮
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            if (callActive) {
-                                listOf(LiquidColors.AccentEmerald, Color(0xFF059669))
-                            } else {
-                                listOf(LiquidColors.AccentBlue, LiquidColors.AccentIndigo)
-                            }
+                Column {
+                    Text(
+                        text = name,
+                        color = theme.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
                         )
+                        Text(
+                            text = statusText,
+                            color = theme.textSecondary,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // 单一清晰通话入口：默认拉起全屏语音通话
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (callActive) theme.accentEmerald.copy(alpha = 0.16f)
+                        else theme.accentPrimary.copy(alpha = if (theme.isDark) 0.16f else 0.10f)
                     )
                     .bouncyClick(onClick = onCallClick),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = if (callActive) Icons.Rounded.GraphicEq else Icons.Rounded.Call,
-                    contentDescription = "拨打语音电话",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp),
+                    contentDescription = "发起语音通话",
+                    tint = if (callActive) theme.accentEmerald else theme.accentPrimary,
+                    modifier = Modifier.size(19.dp),
                 )
             }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(theme.divider),
+        )
     }
 }
 
@@ -399,15 +319,17 @@ private fun ChatBubbleRow(
 
     AnimatedVisibility(
         visible = appeared,
-        enter = fadeIn(tween(220)) + slideInVertically(
-            initialOffsetY = { it / 4 },
-            animationSpec = tween(240, easing = FastOutSlowInEasing),
+        enter = fadeIn(tween(180)) + slideInVertically(
+            initialOffsetY = { it / 6 },
+            animationSpec = tween(200, easing = FastOutSlowInEasing),
         ),
     ) {
         when (message.role) {
             ChatRole.SYSTEM -> {
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -415,9 +337,13 @@ private fun ChatBubbleRow(
                         color = theme.textMuted,
                         fontSize = 11.5.sp,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(theme.glassSurface.copy(alpha = 0.45f))
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                theme.glassSurface.copy(
+                                    alpha = if (theme.appearance.hasWallpaper) 0.62f else 0.85f
+                                )
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
             }
@@ -428,20 +354,16 @@ private fun ChatBubbleRow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .widthIn(max = 286.dp)
-                            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(theme.bubbleUserStart, theme.bubbleUserEnd)
-                                )
-                            )
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .widthIn(max = 280.dp)
+                            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 5.dp))
+                            .background(theme.bubbleUserStart)
+                            .padding(horizontal = 13.dp, vertical = 9.dp),
                     ) {
                         Text(
                             text = message.text,
                             color = theme.bubbleUserText,
                             fontSize = 14.5.sp,
-                            lineHeight = 21.sp,
+                            lineHeight = 20.sp,
                         )
                     }
                     Spacer(Modifier.height(3.dp))
@@ -449,7 +371,7 @@ private fun ChatBubbleRow(
                         text = formatShortTime(message.timestampMs),
                         color = theme.textMuted,
                         fontSize = 10.5.sp,
-                        modifier = Modifier.padding(end = 4.dp),
+                        modifier = Modifier.padding(end = 2.dp),
                     )
                 }
             }
@@ -462,85 +384,70 @@ private fun ChatBubbleRow(
                     Box(
                         modifier = Modifier
                             .padding(top = 2.dp)
-                            .size(32.dp)
+                            .size(30.dp)
                             .clip(CircleShape)
-                            .background(
-                                Brush.linearGradient(listOf(LiquidColors.AccentIndigo, LiquidColors.AccentSky))
-                            ),
+                            .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = assistantName.take(1).ifBlank { "念" },
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = assistantName.take(1).ifBlank { "M" },
+                            color = theme.accentPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.widthIn(max = 282.dp)) {
+                    Column(modifier = Modifier.widthIn(max = 278.dp)) {
                         val bubbleShape = RoundedCornerShape(
-                            topStart = 6.dp,
-                            topEnd = 20.dp,
-                            bottomStart = 20.dp,
-                            bottomEnd = 20.dp,
+                            topStart = 16.dp,
+                            topEnd = 16.dp,
+                            bottomStart = 5.dp,
+                            bottomEnd = 16.dp,
                         )
+                        val bubbleAlpha = if (theme.appearance.hasWallpaper) {
+                            (theme.appearance.glassOpacity + 0.08f).coerceIn(0.42f, 0.94f)
+                        } else {
+                            1f
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(bubbleShape)
-                                .background(
-                                    theme.bubbleAssistantBg.copy(
-                                        alpha = (theme.appearance.glassOpacity + 0.14f).coerceIn(0.45f, 0.94f)
-                                    )
-                                )
-                                .border(1.dp, theme.glassBorderTop, bubbleShape)
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .background(theme.bubbleAssistantBg.copy(alpha = bubbleAlpha))
+                                .border(0.6.dp, theme.divider, bubbleShape)
+                                .padding(horizontal = 13.dp, vertical = 9.dp),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (message.streaming && message.text.isBlank()) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = theme.accentSky,
-                                        )
-                                        Text(
-                                            text = "念念正在思考回复...",
-                                            color = theme.textSecondary,
-                                            fontSize = 13.sp,
-                                        )
-                                    }
-                                } else {
+                            if (message.streaming && message.text.isBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = theme.accentPrimary,
+                                    )
                                     Text(
-                                        text = message.text,
-                                        color = theme.textPrimary,
-                                        fontSize = 14.5.sp,
-                                        lineHeight = 21.sp,
+                                        text = "正在等待云端回复...",
+                                        color = theme.textSecondary,
+                                        fontSize = 13.sp,
                                     )
                                 }
+                            } else {
+                                Text(
+                                    text = message.text,
+                                    color = theme.textPrimary,
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 20.sp,
+                                )
                             }
                         }
                         Spacer(Modifier.height(3.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(start = 4.dp),
-                        ) {
-                            Text(
-                                text = formatShortTime(message.timestampMs),
-                                color = theme.textMuted,
-                                fontSize = 10.5.sp,
-                            )
-                            if (!message.badge.isNullOrBlank()) {
-                                Text(
-                                    text = "· ${message.badge}",
-                                    color = theme.accentSky,
-                                    fontSize = 10.5.sp,
-                                )
-                            }
-                        }
+                        Text(
+                            text = formatShortTime(message.timestampMs),
+                            color = theme.textMuted,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.padding(start = 2.dp),
+                        )
                     }
                 }
             }
@@ -554,92 +461,86 @@ private fun ChatComposerBar(
     isSending: Boolean,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
-    onVoiceCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val theme = LocalRingTheme.current
-    val shape = RoundedCornerShape(26.dp)
+    val barBgAlpha = if (theme.appearance.hasWallpaper) {
+        (theme.appearance.glassOpacity + 0.08f).coerceIn(0.48f, 0.94f)
+    } else {
+        0.96f
+    }
 
-    Row(
+    Column(
         modifier = modifier
-            .clip(shape)
-            .background(theme.inputBg.copy(alpha = (theme.appearance.glassOpacity + 0.16f).coerceIn(0.55f, 0.94f)))
-            .border(1.dp, theme.glassBorderTop, shape)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .background(theme.navBarBg.copy(alpha = barBgAlpha)),
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(theme.accentPrimary.copy(alpha = 0.14f))
-                .bouncyClick(onClick = onVoiceCall),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Mic,
-                contentDescription = "语音通话",
-                tint = theme.accentPrimary,
-                modifier = Modifier.size(19.dp),
-            )
-        }
-
-        Box(
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(theme.divider),
+        )
+        Row(
             modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-            contentAlignment = Alignment.CenterStart,
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (value.isEmpty()) {
-                Text(
-                    text = "给云端真·念念发消息...",
-                    color = theme.textMuted,
-                    fontSize = 14.5.sp,
+            val inputShape = RoundedCornerShape(18.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(inputShape)
+                    .background(theme.inputBg.copy(alpha = if (theme.appearance.hasWallpaper) 0.78f else 1f))
+                    .border(0.6.dp, theme.divider, inputShape)
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = "输入消息...",
+                        color = theme.textMuted,
+                        fontSize = 14.5.sp,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    textStyle = TextStyle(
+                        color = theme.textPrimary,
+                        fontSize = 14.5.sp,
+                        lineHeight = 20.sp,
+                    ),
+                    cursorBrush = SolidColor(theme.accentPrimary),
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                textStyle = TextStyle(
-                    color = theme.textPrimary,
-                    fontSize = 14.5.sp,
-                    lineHeight = 20.sp,
-                ),
-                cursorBrush = SolidColor(theme.accentPrimary),
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
 
-        val canSend = value.isNotBlank() && !isSending
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(
-                    if (canSend) {
-                        Brush.linearGradient(listOf(LiquidColors.AccentBlue, LiquidColors.AccentIndigo))
-                    } else {
-                        Brush.linearGradient(listOf(theme.divider, theme.divider))
-                    }
-                )
-                .bouncyClick(enabled = canSend, onClick = onSend),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (isSending) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = Color.White,
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Send,
-                    contentDescription = "发送",
-                    tint = if (canSend) Color.White else theme.textMuted,
-                    modifier = Modifier.size(17.dp),
-                )
+            val canSend = value.isNotBlank() && !isSending
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(if (canSend) theme.accentPrimary else theme.divider)
+                    .bouncyClick(enabled = canSend, onClick = onSend),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSending) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowUpward,
+                        contentDescription = "发送",
+                        tint = if (canSend) Color.White else theme.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }

@@ -11,8 +11,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -51,10 +51,10 @@ class MainActivity : ComponentActivity() {
     ) { /* 权限授权结果由系统自动生效 */ }
 
     private val pickWallpaperLauncher = registerForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
+        ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            kotlinx.coroutines.MainScope().launch {
+            lifecycleScope.launch {
                 AppearanceStore.importWallpaperFromUri(this@MainActivity, uri)
             }
         }
@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val appearance by AppearanceStore.state.collectAsState()
+            val wallpaperFeedback by AppearanceStore.wallpaperFeedback.collectAsState()
             val scope = rememberCoroutineScope()
 
             // 根据深色/浅色主题动态切换系统透明状态栏与导航栏图标颜色
@@ -205,6 +206,7 @@ class MainActivity : ComponentActivity() {
 
                 val uiState = RingAppUiState(
                     appearance = appearance,
+                    wallpaperFeedback = wallpaperFeedback,
                     connectionState = connectionState,
                     museCallActive = museCallActive,
                     museUi = museUi,
@@ -256,7 +258,6 @@ class MainActivity : ComponentActivity() {
                                 text = "",
                                 timestampMs = now + 1,
                                 streaming = true,
-                                badge = "云端念念",
                             )
                         )
                         isSendingChat = true
@@ -276,29 +277,28 @@ class MainActivity : ComponentActivity() {
                                     id = replyId,
                                     text = reply,
                                     streaming = false,
-                                    badge = "云端念念",
                                 )
-                                // 如果等待回复期间用户切去了后台，则在顶部灵动岛 2.0 丝滑弹出消息胶囊
+                                // 如果等待回复期间用户切去了后台，则在顶部灵动岛弹出消息胶囊
                                 if (!isInForeground) {
                                     DynamicIslandController.showAlert(
-                                        title = "${museUi.museName ?: "念念"}回复了你",
+                                        title = "${museUi.museName ?: "Muse"} 回复了消息",
                                         message = reply,
-                                        accentHex = 0xFF38BDF8L,
+                                        accentHex = 0xFF0A84FFL,
                                         actionLabel = "打开对话",
                                     )
                                 }
                             }.onFailure { err ->
                                 RingChatAndFeedStore.updateMessage(
                                     id = replyId,
-                                    text = err.message ?: "发送失败，请检查网络或 Muse 配对状态",
+                                    text = err.message ?: "发送失败，请检查网络或配对状态",
                                     streaming = false,
-                                    badge = "未送达",
                                 )
                             }
                             isSendingChat = false
                         }
                     },
                     onClearChat = { RingChatAndFeedStore.clearChat() },
+                    onDeleteFeedItems = { ids -> RingChatAndFeedStore.deleteFeedItems(ids) },
                     onClearFeed = { RingChatAndFeedStore.clearFeed() },
                     onStartMuseDirectCall = {
                         ContextCompat.startForegroundService(
@@ -321,9 +321,7 @@ class MainActivity : ComponentActivity() {
                         AppearanceStore.update(this, transform)
                     },
                     onPickWallpaper = {
-                        pickWallpaperLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
+                        pickWallpaperLauncher.launch("image/*")
                     },
                     onClearWallpaper = { AppearanceStore.clearWallpaper(this) },
                     onCompleteOnboarding = { AppearanceStore.markOnboardingCompleted(this, true) },

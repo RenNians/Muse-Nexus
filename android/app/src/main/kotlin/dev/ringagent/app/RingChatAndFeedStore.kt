@@ -7,18 +7,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * 聊天消息发送方角色。
- */
+/** 聊天消息角色。 */
 enum class ChatRole {
     USER,
     ASSISTANT,
     SYSTEM,
 }
 
-/**
- * 对话流中的消息实体（包含普通聊天消息与通话/文件事件卡片）。
- */
+/** 对话流中的消息实体。 */
 data class ChatUiMessage(
     val id: String,
     val role: ChatRole,
@@ -28,9 +24,7 @@ data class ChatUiMessage(
     val badge: String? = null,
 )
 
-/**
- * 「动态」页面事件分类。
- */
+/** 「动态」事件分类。 */
 enum class FeedCategory(val label: String) {
     CALL("通话"),
     FILE("文件"),
@@ -38,22 +32,19 @@ enum class FeedCategory(val label: String) {
     SKILL("技能"),
 }
 
-/**
- * 「动态」页面真实活动记录条目。
- */
+/** 「动态」真实活动记录条目。 */
 data class ActivityFeedItem(
     val id: String,
     val category: FeedCategory,
     val title: String,
     val detail: String,
     val timestampMs: Long = System.currentTimeMillis(),
-    val accentHex: Long = 0xFF38BDF8L,
+    val accentHex: Long = 0xFF007AFFL,
 )
 
 /**
- * 对话气泡流与动态时间线本地持久化仓库。
- *
- * 保持极简轻量：仅保存最近 120 条对话与 80 条动态，App 重启后聊天上下文和管家记录依然完整可见。
+ * 对话消息与动态时间线本地持久化仓库。
+ * 支持单条/多选批量删除动态，全部文案保持官方开源中性规范。
  */
 object RingChatAndFeedStore {
 
@@ -61,7 +52,7 @@ object RingChatAndFeedStore {
     private const val KEY_CHAT_JSON = "chat_messages_v1"
     private const val KEY_FEED_JSON = "activity_feed_v1"
     private const val MAX_CHAT_ITEMS = 120
-    private const val MAX_FEED_ITEMS = 80
+    private const val MAX_FEED_ITEMS = 100
 
     private val _messages = MutableStateFlow<List<ChatUiMessage>>(emptyList())
     val messages: StateFlow<List<ChatUiMessage>> = _messages.asStateFlow()
@@ -81,10 +72,9 @@ object RingChatAndFeedStore {
         if (loadedChat.isEmpty()) {
             _messages.value = listOf(
                 ChatUiMessage(
-                    id = "welcome_1",
-                    role = ChatRole.ASSISTANT,
-                    text = "念安，灵响已经准备好啦。下面直接发消息会通过官方加密通道直达云端念念，点右上角电话图标可以随时和我实时语音通话。",
-                    badge = "云端直连",
+                    id = "welcome_v2",
+                    role = ChatRole.SYSTEM,
+                    text = "端到端加密通道已就绪，消息直连云端 Muse 实例",
                 )
             )
         } else {
@@ -122,7 +112,7 @@ object RingChatAndFeedStore {
             ChatUiMessage(
                 id = "cleared_${System.currentTimeMillis()}",
                 role = ChatRole.SYSTEM,
-                text = "已清空本地对话显示（云端念念完整记忆不受影响）",
+                text = "已清空本机对话记录，云端会话记忆不受影响",
             )
         )
         _messages.value = reset
@@ -134,10 +124,10 @@ object RingChatAndFeedStore {
         title: String,
         detail: String,
         accentHex: Long = when (category) {
-            FeedCategory.CALL -> 0xFF34D399L
-            FeedCategory.FILE -> 0xFF38BDF8L
-            FeedCategory.NOTIF -> 0xFFFBBF24L
-            FeedCategory.SKILL -> 0xFF818CF8L
+            FeedCategory.CALL -> 0xFF34C759L
+            FeedCategory.FILE -> 0xFF007AFFL
+            FeedCategory.NOTIF -> 0xFFFF9500L
+            FeedCategory.SKILL -> 0xFF5E5CE6L
         },
     ) {
         val entry = ActivityFeedItem(
@@ -148,6 +138,14 @@ object RingChatAndFeedStore {
             accentHex = accentHex,
         )
         val next = (listOf(entry) + _feed.value).take(MAX_FEED_ITEMS)
+        _feed.value = next
+        saveFeed(next)
+    }
+
+    /** 批量删除选中的动态记录（支持单删、多选、全选与反选删除）。 */
+    fun deleteFeedItems(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val next = _feed.value.filterNot { it.id in ids }
         _feed.value = next
         saveFeed(next)
     }
@@ -236,7 +234,7 @@ object RingChatAndFeedStore {
                             title = obj.optString("title", ""),
                             detail = obj.optString("detail", ""),
                             timestampMs = obj.optLong("ts", System.currentTimeMillis()),
-                            accentHex = obj.optLong("accent", 0xFF38BDF8L),
+                            accentHex = obj.optLong("accent", 0xFF007AFFL),
                         )
                     )
                 }

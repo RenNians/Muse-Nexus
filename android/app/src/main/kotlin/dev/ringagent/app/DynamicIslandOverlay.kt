@@ -11,9 +11,8 @@ import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -25,7 +24,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,7 +43,6 @@ import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -66,9 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
@@ -116,12 +111,12 @@ private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
 }
 
 /**
- * 顶部全局灵动岛 2.0 悬浮窗宿主。
+ * 顶部全局灵动岛悬浮窗宿主（v2.1 根因修复版）。
  *
- * 相比初版的关键进化：
- * 1. 使用固定宽度的居中透明动画舞台 + 内部物理弹簧形变（宽/高/圆角同步回弹），彻底消除跳变感；
- * 2. 所有状态均支持「点一下丝滑展开完整信息，再点或上滑手势收起」；
- * 3. 实时响应 [AppearanceStore] 中的顶部偏移量，一加等挖孔/流体云机型可精准错位摆放。
+ * 核心修复：
+ * 1. 默认 y 定位自动避开系统状态栏高度（statusBarHeightPx + offsetDp），彻底消除状态栏吞噬上半截触摸；
+ * 2. 未展开胶囊尺寸大幅收紧（112~164dp × 28~30dp），全区域单一点击热区，点任意像素立即展开；
+ * 3. 消除多套尺寸动画冲突，改为单一 SizeTransform（临界平滑弹簧 dampingRatio=0.86f），展开收起丝滑零抽搐。
  */
 class DynamicIslandOverlay(
     private val context: Context,
@@ -148,8 +143,7 @@ class DynamicIslandOverlay(
         observeJob = scope.launch {
             DynamicIslandController.state.collect { state ->
                 if (state is DynamicIslandState.Hidden) {
-                    // 给退出缩放淡出动效留出 180ms，再彻底卸载悬浮窗释放触摸区域
-                    delay(180L)
+                    delay(170L)
                     if (DynamicIslandController.state.value is DynamicIslandState.Hidden) {
                         detachOverlay()
                     }
@@ -174,11 +168,24 @@ class DynamicIslandOverlay(
         scope.cancel()
     }
 
+    /** 读取系统状态栏真实像素高度，保证默认悬浮位置处于状态栏正下方、不被系统拦截点击。 */
+    private fun resolveStatusBarHeightPx(): Int {
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val fallback = (36 * context.resources.displayMetrics.density).toInt()
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId).coerceAtLeast(fallback / 2) else fallback
+    }
+
+    private fun computeTargetY(offsetDp: Float): Int {
+        val basePx = resolveStatusBarHeightPx()
+        val deltaPx = (offsetDp * context.resources.displayMetrics.density).toInt()
+        return (basePx + deltaPx).coerceAtLeast(0)
+    }
+
     private fun updateTopOffset(offsetDp: Float) {
         mainHandler.post {
             val view = overlayView ?: return@post
             val params = overlayParams ?: return@post
-            val nextY = (offsetDp * context.resources.displayMetrics.density).toInt()
+            val nextY = computeTargetY(offsetDp)
             if (params.y != nextY) {
                 params.y = nextY
                 runCatching { windowManager?.updateViewLayout(view, params) }
@@ -234,9 +241,9 @@ class DynamicIslandOverlay(
                                 if (id == "demo-file") {
                                     DynamicIslandController.showAlert(
                                         title = "演示下载已完成",
-                                        message = "真实文件会在满足体积和 Wi-Fi 条件时自动保存，超限时像刚才这样等你一键确认。",
-                                        accentHex = 0xFF34D399L,
-                                        sourceLabel = "互动演示",
+                                        message = "符合体积与 Wi-Fi 策略的文件会自动保存，超限时将弹出此确认卡片。",
+                                        accentHex = 0xFF30D158L,
+                                        sourceLabel = "交互演示",
                                         startExpanded = true,
                                     )
                                 } else {
@@ -263,7 +270,7 @@ class DynamicIslandOverlay(
                 }
             }
 
-            val topMarginPx = (AppearanceStore.state.value.islandTopOffsetDp * context.resources.displayMetrics.density).toInt()
+            val topMarginPx = computeTargetY(AppearanceStore.state.value.islandTopOffsetDp)
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -287,7 +294,7 @@ class DynamicIslandOverlay(
                 overlayView = view
                 overlayParams = params
                 lifecycleOwner = owner
-                Log.i(TAG, "Dynamic Island 2.0 overlay attached at y=$topMarginPx")
+                Log.i(TAG, "Dynamic Island v2.1 attached below status bar at y=$topMarginPx")
             }.onFailure { err ->
                 owner.onDetach()
                 Log.e(TAG, "Failed to attach Dynamic Island overlay: ${err.message}", err)
@@ -324,12 +331,10 @@ private fun DynamicIslandSurface(
     onOpenAppChat: () -> Unit,
     onQuickCall: () -> Unit,
 ) {
-    // 初次挂载时触发入场弹性放大动画
     var mounted by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { mounted = true }
 
     val visible = mounted && state !is DynamicIslandState.Hidden
-
     val isExpanded = when (state) {
         is DynamicIslandState.CallActive -> state.expanded
         is DynamicIslandState.Alert -> state.expanded
@@ -338,108 +343,71 @@ private fun DynamicIslandSurface(
         is DynamicIslandState.Hidden -> false
     }
 
-    val targetWidth by animateDpAsState(
-        targetValue = when (state) {
-            is DynamicIslandState.Hidden -> 112.dp
-            is DynamicIslandState.Standby -> if (state.expanded) 316.dp else 148.dp
-            is DynamicIslandState.CallActive -> if (state.expanded) 340.dp else 224.dp
-            is DynamicIslandState.Alert -> if (state.expanded) 340.dp else 264.dp
-            is DynamicIslandState.FilePrompt -> if (state.expanded) 340.dp else 258.dp
-        },
-        animationSpec = spring(
-            dampingRatio = 0.68f,
-            stiffness = 380f,
-        ),
-        label = "islandWidth",
-    )
-
-    val targetCorner by animateDpAsState(
-        targetValue = if (isExpanded) 28.dp else 999.dp,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = 380f,
-        ),
+    val cornerRadius by animateDpAsState(
+        targetValue = if (isExpanded) 20.dp else 15.dp,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
         label = "islandCorner",
     )
 
-    // 固定居中透明舞台，防止 WindowManager 随内容宽窄闪烁跳动
+    // 仅包裹实际可见尺寸，不占满全宽以免遮挡两侧点击
     Box(
-        modifier = Modifier
-            .width(356.dp)
-            .padding(vertical = 4.dp),
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
         AnimatedVisibility(
             visible = visible,
-            enter = fadeIn(tween(180)) + scaleIn(
-                initialScale = 0.78f,
-                animationSpec = spring(dampingRatio = 0.62f, stiffness = 420f),
+            enter = fadeIn(tween(150)) + scaleIn(
+                initialScale = 0.88f,
+                animationSpec = tween(200, easing = FastOutSlowInEasing),
             ),
-            exit = fadeOut(tween(150)) + scaleOut(
-                targetScale = 0.80f,
-                animationSpec = tween(150, easing = FastOutSlowInEasing),
+            exit = fadeOut(tween(130)) + scaleOut(
+                targetScale = 0.90f,
+                animationSpec = tween(140, easing = FastOutSlowInEasing),
             ),
         ) {
-            val shape = RoundedCornerShape(targetCorner)
-            var dragAccumulator = 0f
+            val shape = RoundedCornerShape(cornerRadius)
+            // 未展开状态整块表面全部可点击，确保手指点任何像素都能 100% 灵敏展开
+            val wholeClickModifier = if (!isExpanded) {
+                Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onToggleExpand,
+                )
+            } else {
+                Modifier
+            }
 
             Box(
                 modifier = Modifier
-                    .width(targetWidth)
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = 0.72f,
-                            stiffness = 400f,
-                        )
-                    )
                     .shadow(
-                        elevation = if (isExpanded) 18.dp else 10.dp,
+                        elevation = if (isExpanded) 14.dp else 6.dp,
                         shape = shape,
-                        ambientColor = Color.Black.copy(alpha = 0.55f),
-                        spotColor = Color.Black.copy(alpha = 0.65f),
+                        ambientColor = Color.Black.copy(alpha = 0.45f),
+                        spotColor = Color.Black.copy(alpha = 0.55f),
                     )
                     .clip(shape)
                     .background(LiquidColors.IslandBlack.copy(alpha = 0.96f))
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.10f),
-                                Color.Transparent,
-                            )
-                        )
-                    )
                     .border(
-                        width = 1.dp,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = if (isExpanded) 0.28f else 0.20f),
-                                Color.White.copy(alpha = 0.06f),
-                            )
-                        ),
+                        width = 0.6.dp,
+                        color = Color.White.copy(alpha = if (isExpanded) 0.16f else 0.12f),
                         shape = shape,
                     )
-                    .pointerInput(state) {
-                        detectVerticalDragGestures(
-                            onDragEnd = { dragAccumulator = 0f },
-                            onVerticalDrag = { _, dragAmount ->
-                                dragAccumulator += dragAmount
-                                // 上滑超过 24dp：展开态先收起，紧凑态直接关闭短时卡片
-                                if (dragAccumulator < -42f) {
-                                    dragAccumulator = 0f
-                                    if (isExpanded) {
-                                        onToggleExpand()
-                                    } else {
-                                        onDismissTransient()
-                                    }
-                                }
-                            },
-                        )
-                    },
+                    .then(wholeClickModifier),
             ) {
+                // 单一尺寸变换源（SizeTransform），彻底避免多层尺寸动画打架导致的抽搐与闪烁
                 AnimatedContent(
                     targetState = state,
+                    contentAlignment = Alignment.TopCenter,
                     transitionSpec = {
-                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                        (fadeIn(tween(170, delayMillis = 55)) togetherWith fadeOut(tween(80)))
+                            .using(
+                                SizeTransform(clip = true) { _, _ ->
+                                    spring(
+                                        dampingRatio = 0.86f,
+                                        stiffness = 440f,
+                                    )
+                                }
+                            )
                     },
                     contentKey = {
                         when (it) {
@@ -450,7 +418,7 @@ private fun DynamicIslandSurface(
                             is DynamicIslandState.FilePrompt -> "file_${it.transferId}_${it.expanded}"
                         }
                     },
-                    label = "islandMorph",
+                    label = "islandSingleMorph",
                 ) { current ->
                     when (current) {
                         is DynamicIslandState.Hidden -> Unit
@@ -463,10 +431,7 @@ private fun DynamicIslandSurface(
                                     onOpenChat = onOpenAppChat,
                                 )
                             } else {
-                                CompactStandbyIsland(
-                                    standby = current,
-                                    onClick = onToggleExpand,
-                                )
+                                CompactStandbyIsland(standby = current)
                             }
                         }
                         is DynamicIslandState.CallActive -> {
@@ -479,10 +444,7 @@ private fun DynamicIslandSurface(
                                     onHangup = onHangup,
                                 )
                             } else {
-                                CompactCallIsland(
-                                    call = current,
-                                    onClick = onToggleExpand,
-                                )
+                                CompactCallIsland(call = current)
                             }
                         }
                         is DynamicIslandState.Alert -> {
@@ -494,10 +456,7 @@ private fun DynamicIslandSurface(
                                     onDismiss = onDismissTransient,
                                 )
                             } else {
-                                CompactAlertIsland(
-                                    alert = current,
-                                    onClick = onToggleExpand,
-                                )
+                                CompactAlertIsland(alert = current)
                             }
                         }
                         is DynamicIslandState.FilePrompt -> {
@@ -510,10 +469,7 @@ private fun DynamicIslandSurface(
                                     onDismiss = onDismissTransient,
                                 )
                             } else {
-                                CompactFileIsland(
-                                    prompt = current,
-                                    onClick = onToggleExpand,
-                                )
+                                CompactFileIsland(prompt = current)
                             }
                         }
                     }
@@ -523,47 +479,30 @@ private fun DynamicIslandSurface(
     }
 }
 
+/** 紧凑待机小药丸：112dp × 28dp，极简克制。 */
 @Composable
-private fun CompactStandbyIsland(
-    standby: DynamicIslandState.Standby,
-    onClick: () -> Unit,
-) {
+private fun CompactStandbyIsland(standby: DynamicIslandState.Standby) {
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(34.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 14.dp),
+            .width(112.dp)
+            .height(28.dp)
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.Center,
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
-            )
-            Text(
-                text = "灵响 · 念念",
-                color = LiquidColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        }
-        Icon(
-            imageVector = Icons.Rounded.ExpandMore,
-            contentDescription = "展开",
-            tint = LiquidColors.TextSecondary,
-            modifier = Modifier.size(16.dp),
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = "RingAgent",
+            color = LiquidColors.TextPrimary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
         )
     }
 }
@@ -577,9 +516,9 @@ private fun ExpandedStandbyIsland(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .width(308.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -588,31 +527,17 @@ private fun ExpandedStandbyIsland(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(listOf(LiquidColors.AccentIndigo, LiquidColors.AccentSky))
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("念", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
+                        .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
+                )
                 Column {
-                    Text(
-                        text = "灵响快捷灵动岛",
-                        color = LiquidColors.TextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = standby.statusText,
-                        color = LiquidColors.TextSecondary,
-                        fontSize = 11.sp,
-                    )
+                    Text("RingAgent", color = LiquidColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(standby.statusText, color = LiquidColors.TextSecondary, fontSize = 11.sp)
                 }
             }
             IslandClosePill(onClick = onCollapse)
@@ -624,28 +549,28 @@ private fun ExpandedStandbyIsland(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(36.dp)
-                    .clip(CircleShape)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(LiquidColors.AccentBlue)
                     .bouncyClick(onClick = onQuickCall),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
-                Icon(Icons.Rounded.Call, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Call, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("呼叫念念", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("语音通话", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(36.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
                     .bouncyClick(onClick = onOpenChat),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
-                Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("打开对话", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
@@ -653,11 +578,9 @@ private fun ExpandedStandbyIsland(
     }
 }
 
+/** 紧凑通话胶囊：156dp × 30dp，短小精致。 */
 @Composable
-private fun CompactCallIsland(
-    call: DynamicIslandState.CallActive,
-    onClick: () -> Unit,
-) {
+private fun CompactCallIsland(call: DynamicIslandState.CallActive) {
     var elapsedMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(call.connectedAtMs) {
         while (true) {
@@ -668,38 +591,27 @@ private fun CompactCallIsland(
 
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 14.dp),
+            .width(156.dp)
+            .height(30.dp)
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
+                    .size(7.dp)
                     .clip(CircleShape)
                     .background(if (call.isMuted) LiquidColors.AccentAmber else LiquidColors.AccentEmerald),
             )
             Text(
-                text = call.callerName,
-                color = LiquidColors.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-            Text(
                 text = formatCallDuration(elapsedMs),
-                color = LiquidColors.TextSecondary,
+                color = LiquidColors.TextPrimary,
                 fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
         }
@@ -708,10 +620,10 @@ private fun CompactCallIsland(
             level = if (call.isMuted) 0f else call.audioLevel,
             speaking = call.speaking,
             barColor = if (call.speaking) LiquidColors.AccentEmerald else LiquidColors.AccentSky,
-            barCount = 5,
-            barWidth = 2.6.dp,
+            barCount = 4,
+            barWidth = 2.2.dp,
             minBarHeight = 4.dp,
-            maxBarHeight = 16.dp,
+            maxBarHeight = 13.dp,
         )
     }
 }
@@ -734,9 +646,9 @@ private fun ExpandedCallIsland(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(11.dp),
+            .width(320.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -745,36 +657,32 @@ private fun ExpandedCallIsland(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(LiquidColors.AccentIndigo, LiquidColors.AccentSky)
-                            )
-                        ),
+                        .background(LiquidColors.AccentBlue),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = call.callerName.take(1).ifBlank { "念" },
+                        text = call.callerName.take(1).ifBlank { "M" },
                         color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
                 Column {
                     Text(
-                        text = if (call.isDemo) "${call.callerName} · 通话演示" else "${call.callerName} · 实时通话",
+                        text = if (call.isDemo) "${call.callerName} · 通话演示" else "${call.callerName} · 语音通话",
                         color = LiquidColors.TextPrimary,
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
                         text = formatCallDuration(elapsedMs) +
-                            if (call.isMuted) " · 已静音" else if (call.speaking) " · 正在回复" else " · 聆听中",
+                            if (call.isMuted) " · 已静音" else if (call.speaking) " · 回复中" else " · 聆听中",
                         color = LiquidColors.TextSecondary,
                         fontSize = 11.sp,
                     )
@@ -789,10 +697,10 @@ private fun ExpandedCallIsland(
                     level = if (call.isMuted) 0f else call.audioLevel,
                     speaking = call.speaking,
                     barColor = if (call.speaking) LiquidColors.AccentEmerald else LiquidColors.AccentSky,
-                    barCount = 5,
-                    barWidth = 3.dp,
+                    barCount = 4,
+                    barWidth = 2.4.dp,
                     minBarHeight = 4.dp,
-                    maxBarHeight = 18.dp,
+                    maxBarHeight = 14.dp,
                 )
                 IslandClosePill(onClick = onCollapse)
             }
@@ -802,16 +710,16 @@ private fun ExpandedCallIsland(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Color.White.copy(alpha = 0.07f))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
                 Text(
                     text = call.subtitle,
                     color = LiquidColors.TextPrimary.copy(alpha = 0.92f),
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
-                    maxLines = 4,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -824,24 +732,24 @@ private fun ExpandedCallIsland(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(36.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
                     .bouncyClick(onClick = onReturnToCall),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
-                Icon(Icons.Rounded.OpenInFull, contentDescription = "回到全屏", tint = Color.White, modifier = Modifier.size(15.dp))
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(if (call.isDemo) "结束演示" else "全屏", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Icon(Icons.Rounded.OpenInFull, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(if (call.isDemo) "结束演示" else "全屏", color = Color.White, fontSize = 12.sp)
             }
 
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(36.dp)
-                    .clip(CircleShape)
-                    .background(if (call.isMuted) LiquidColors.AccentAmber else Color.White.copy(alpha = 0.14f))
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (call.isMuted) LiquidColors.AccentAmber else Color.White.copy(alpha = 0.12f))
                     .bouncyClick(onClick = onToggleMute),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
@@ -849,88 +757,67 @@ private fun ExpandedCallIsland(
                 val tint = if (call.isMuted) LiquidColors.CanvasDeep else Color.White
                 Icon(
                     imageVector = if (call.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = "静音",
+                    contentDescription = null,
                     tint = tint,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(14.dp),
                 )
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(
-                    text = if (call.isMuted) "取消静音" else "静音",
-                    color = tint,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+                Spacer(Modifier.width(5.dp))
+                Text(if (call.isMuted) "取消静音" else "静音", color = tint, fontSize = 12.sp)
             }
 
             Box(
                 modifier = Modifier
-                    .width(56.dp)
-                    .height(36.dp)
-                    .clip(CircleShape)
+                    .width(50.dp)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(LiquidColors.AccentRed)
                     .bouncyClick(onClick = onHangup),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.CallEnd, contentDescription = "挂断", tint = Color.White, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.CallEnd, contentDescription = "挂断", tint = Color.White, modifier = Modifier.size(17.dp))
             }
         }
     }
 }
 
-/** 消息/提醒紧凑胶囊：单击丝滑弹簧展开阅读全文。 */
+/** 紧凑提醒胶囊：164dp × 30dp，短小耐看，整块点击展开。 */
 @Composable
-private fun CompactAlertIsland(
-    alert: DynamicIslandState.Alert,
-    onClick: () -> Unit,
-) {
+private fun CompactAlertIsland(alert: DynamicIslandState.Alert) {
     val accent = Color(alert.accentHex)
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(40.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 12.dp),
+            .width(164.dp)
+            .height(30.dp)
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(24.dp)
+                .size(18.dp)
                 .clip(CircleShape)
-                .background(accent.copy(alpha = 0.24f)),
+                .background(accent.copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = Icons.Rounded.NotificationsActive,
                 contentDescription = null,
                 tint = accent,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(11.dp),
             )
         }
         Text(
             text = alert.title,
             color = LiquidColors.TextPrimary,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        Text(
-            text = "点击展开",
-            color = accent,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
     }
 }
 
-/** 消息/提醒展开卡片：展示完整正文与直达对话/收起操作。 */
 @Composable
 private fun ExpandedAlertIsland(
     alert: DynamicIslandState.Alert,
@@ -941,43 +828,34 @@ private fun ExpandedAlertIsland(
     val accent = Color(alert.accentHex)
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .width(320.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
                     .background(accent.copy(alpha = 0.22f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.NotificationsActive,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(18.dp),
-                )
+                Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = alert.title,
                     color = LiquidColors.TextPrimary,
-                    fontSize = 14.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = "${alert.sourceLabel} · 上滑或点此收起",
-                    color = LiquidColors.TextSecondary,
-                    fontSize = 11.sp,
-                )
+                Text(alert.sourceLabel, color = LiquidColors.TextSecondary, fontSize = 11.sp)
             }
             IslandClosePill(onClick = onDismiss)
         }
@@ -985,16 +863,15 @@ private fun ExpandedAlertIsland(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .background(Color.White.copy(alpha = 0.07f))
-                .clickable(onClick = onCollapse)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 11.dp, vertical = 9.dp),
         ) {
             Text(
                 text = alert.message,
                 color = LiquidColors.TextPrimary.copy(alpha = 0.94f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
             )
         }
 
@@ -1005,77 +882,59 @@ private fun ExpandedAlertIsland(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(34.dp)
-                    .clip(CircleShape)
+                    .height(33.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Color.White.copy(alpha = 0.12f))
                     .bouncyClick(onClick = onCollapse),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("收起胶囊", color = LiquidColors.TextPrimary, fontSize = 12.sp)
+                Text("收起", color = LiquidColors.TextPrimary, fontSize = 12.sp)
             }
             if (!alert.actionLabel.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(34.dp)
-                        .clip(CircleShape)
+                        .height(33.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(accent)
                         .bouncyClick(onClick = onOpenChat),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = alert.actionLabel,
-                        color = LiquidColors.CanvasDeep,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Text(alert.actionLabel, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
     }
 }
 
+/** 紧凑文件胶囊：164dp × 30dp。 */
 @Composable
-private fun CompactFileIsland(
-    prompt: DynamicIslandState.FilePrompt,
-    onClick: () -> Unit,
-) {
+private fun CompactFileIsland(prompt: DynamicIslandState.FilePrompt) {
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(40.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 12.dp),
+            .width(164.dp)
+            .height(30.dp)
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(24.dp)
+                .size(18.dp)
                 .clip(CircleShape)
-                .background(LiquidColors.AccentSky.copy(alpha = 0.24f)),
+                .background(LiquidColors.AccentSky.copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Description, contentDescription = null, tint = LiquidColors.AccentSky, modifier = Modifier.size(14.dp))
+            Icon(Icons.Rounded.Description, contentDescription = null, tint = LiquidColors.AccentSky, modifier = Modifier.size(11.dp))
         }
         Text(
             text = prompt.fileName,
             color = LiquidColors.TextPrimary,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = if (prompt.requiresConfirmation) "点此确认" else prompt.sizeLabel,
-            color = LiquidColors.AccentSky,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
         )
     }
 }
@@ -1090,29 +949,29 @@ private fun ExpandedFileIsland(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .width(320.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
                     .background(LiquidColors.AccentSky.copy(alpha = 0.22f))
                     .clickable(onClick = onCollapse),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.Description, contentDescription = null, tint = LiquidColors.AccentSky, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Description, contentDescription = null, tint = LiquidColors.AccentSky, modifier = Modifier.size(15.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = prompt.fileName,
                     color = LiquidColors.TextPrimary,
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1120,7 +979,7 @@ private fun ExpandedFileIsland(
                 Text(
                     text = "${prompt.sizeLabel} · ${prompt.statusText}",
                     color = LiquidColors.TextSecondary,
-                    fontSize = 11.5.sp,
+                    fontSize = 11.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1133,8 +992,8 @@ private fun ExpandedFileIsland(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(34.dp)
-                        .clip(CircleShape)
+                        .height(33.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(Color.White.copy(alpha = 0.12f))
                         .bouncyClick(onClick = onReject),
                     contentAlignment = Alignment.Center,
@@ -1144,13 +1003,13 @@ private fun ExpandedFileIsland(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(34.dp)
-                        .clip(CircleShape)
+                        .height(33.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(LiquidColors.AccentBlue)
                         .bouncyClick(onClick = onConfirm),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("确认下载", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("确认下载", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -1161,7 +1020,7 @@ private fun ExpandedFileIsland(
 private fun IslandClosePill(onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(26.dp)
+            .size(24.dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = 0.10f))
             .bouncyClick(onClick = onClick),
@@ -1171,7 +1030,7 @@ private fun IslandClosePill(onClick: () -> Unit) {
             imageVector = Icons.Rounded.Close,
             contentDescription = "关闭",
             tint = LiquidColors.TextSecondary,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(13.dp),
         )
     }
 }
