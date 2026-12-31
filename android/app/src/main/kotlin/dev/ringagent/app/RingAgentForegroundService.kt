@@ -59,6 +59,7 @@ class RingAgentForegroundService : Service() {
     private lateinit var callRinger: CallRinger
     private lateinit var callAudioRouter: CallAudioRouter
     private lateinit var museController: MuseGadgetController
+    private var dynamicIslandOverlay: DynamicIslandOverlay? = null
     private var callVoiceGate: OnDeviceCallVoiceGate? = null
 
     @Volatile
@@ -69,6 +70,12 @@ class RingAgentForegroundService : Service() {
 
     @Volatile
     private var isMuseOfficialCallActive: Boolean = false
+
+    @Volatile
+    private var callConnectedAtMs: Long = 0L
+
+    @Volatile
+    private var latestCallSubtitle: String = ""
 
     private val callUiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -84,12 +91,7 @@ class RingAgentForegroundService : Service() {
                         IncomingCallActivity.EXTRA_MUTED,
                         if (isMuseOfficialCallActive) !museController.isMuted() else !audioRecorder.isMuted(),
                     )
-                    if (isMuseOfficialCallActive) {
-                        museController.setMuted(muted)
-                    } else {
-                        audioRecorder.setMuted(muted)
-                    }
-                    broadcastAudioState()
+                    applyMuteState(muted)
                 }
                 IncomingCallActivity.ACTION_UI_SET_AUDIO_ROUTE -> {
                     val target = CallAudioRoute.fromWireValue(
@@ -97,6 +99,12 @@ class RingAgentForegroundService : Service() {
                     )
                     callAudioRouter.setRoute(target)
                     broadcastAudioState()
+                }
+                IncomingCallActivity.ACTION_UI_MINIMIZE_CALL -> {
+                    DynamicIslandController.onCallUiVisibilityChanged(inForeground = false)
+                }
+                IncomingCallActivity.ACTION_UI_CALL_FOREGROUND -> {
+                    DynamicIslandController.onCallUiVisibilityChanged(inForeground = true)
                 }
             }
         }
@@ -107,6 +115,17 @@ class RingAgentForegroundService : Service() {
         callRinger = CallRinger(this)
         callAudioRouter = CallAudioRouter(this)
         museController = MuseGadgetController.getInstance(this)
+        dynamicIslandOverlay = DynamicIslandOverlay(
+            context = this,
+            onReturnToCall = { reopenActiveCallUi() },
+            onToggleMute = {
+                val nextMuted = if (isMuseOfficialCallActive) !museController.isMuted() else !audioRecorder.isMuted()
+                applyMuteState(nextMuted)
+            },
+            onHangup = {
+                handleHangup(currentCallId ?: "muse-direct")
+            },
+        ).also { it.start() }
         museController.setIncomingRingHandler { callerName, mode, greeting ->
             // 云端真·念念直接通过官方加密指令 ringagent.ring 触发全屏来电
             handleIncomingInvite(
@@ -159,9 +178,22 @@ class RingAgentForegroundService : Service() {
                 if (callId != null) handleReject(callId)
             }
             ACTION_START_MUSE_DIRECT_CALL -> {
-                startMuseDirectVoiceCall(
-                    callerName = intent.getStringExtra(IncomingCallActivity.EXTRA_CALLER_NAME).orEmpty().ifBlank { "念念" },
-                    greetingText = intent.getStringExtra(IncomingCallActivity.EXTRA_GREETING_TEXT).orEmpty(),
+                if (isMuseOfficialCallActive) {
+                    reopenActiveCallUi()
+                } else {
+                    startMuseDirectVoiceCall(
+                        callerName = intent.getStringExtra(IncomingCallActivity.EXTRA_CALLER_NAME).orEmpty().ifBlank { "念念" },
+                        greetingText = intent.getStringExtra(IncomingCallActivity.EXTRA_GREETING_TEXT).orEmpty(),
+                    )
+                }
+            }
+            ACTION_PREVIEW_DYNAMIC_ISLAND -> {
+                startForegroundNotification("灵响通道：${connectionStateLabel(_connectionState.value)}")
+                DynamicIslandController.showAlert(
+                    title = "灵动岛胶囊已就绪",
+                    message = "通话切到后台时会自动收起成顶部实时波形胶囊，点击即可展开控制",
+                    accentHex = 0xFF38BDF8L,
+                    durationMs = 5_000L,
                 )
             }
         }
@@ -170,6 +202,8 @@ class RingAgentForegroundService : Service() {
 
     override fun onDestroy() {
         cleanupActiveCall()
+        dynamicIslandOverlay?.destroy()
+        dynamicIslandOverlay = null
         museController.setIncomingRingHandler(null)
         museController.stopLink()
         socketClient.disconnect()
@@ -217,6 +251,8 @@ class RingAgentForegroundService : Service() {
                             RingProtocol.json.decodeFromJsonElement<CallTranscriptPayload>(env.payload)
                         }.getOrNull() ?: return@collect
                         if (tr.callId == currentCallId) {
+                            latestCallSubtitle = if (tr.role == "user") "我：${tr.text}" else tr.text
+                            DynamicIslandController.onCallSubtitle(latestCallSubtitle)
                             sendBroadcast(
                                 Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
                                     setPackage(packageName)
@@ -330,6 +366,13 @@ class RingAgentForegroundService : Service() {
         callAudioRouter.startCallAudio()
         audioRecorder.setMuted(false)
         audioPlayer.start()
+        callConnectedAtMs = System.currentTimeMillis()
+        latestCallSubtitle = ""
+        DynamicIslandController.onCallStarted(
+            callId = callId,
+            callerName = currentInvite?.callerName?.ifBlank { "念念" } ?: "念念",
+            connectedAtMs = callConnectedAtMs,
+        )
         socketClient.sendCallAccept(callId)
         broadcastAudioState()
 
@@ -405,22 +448,20 @@ class RingAgentForegroundService : Service() {
     ) {
         isMuseOfficialCallActive = true
         _museCallActive.value = true
+        callConnectedAtMs = System.currentTimeMillis()
+        latestCallSubtitle = greetingText.ifBlank { "正在建立 Muse 官方加密语音通话..." }
+        DynamicIslandController.onCallStarted(
+            callId = callId,
+            callerName = callerName,
+            connectedAtMs = callConnectedAtMs,
+            initialSubtitle = latestCallSubtitle,
+        )
+        DynamicIslandController.onCallUiVisibilityChanged(inForeground = openCallUi)
         callAudioRouter.startCallAudio()
         startForegroundNotification("正在与 $callerName 进行 Muse 官方通话", includeMicrophone = true)
 
         if (openCallUi) {
-            runCatching {
-                startActivity(
-                    CallNotificationHelper.buildFullScreenIntent(
-                        context = this,
-                        callId = callId,
-                        callerName = callerName,
-                        mode = currentInvite?.mode ?: "normal",
-                        greetingText = greetingText.ifBlank { "正在建立 Muse 官方加密语音通话..." },
-                        autoAnswered = true,
-                    )
-                )
-            }
+            reopenActiveCallUi()
         }
         broadcastAudioState()
 
@@ -429,11 +470,23 @@ class RingAgentForegroundService : Service() {
                 broadcastAudioState()
             },
             onTranscript = { role, text ->
+                latestCallSubtitle = if (role == "user") "我：$text" else text
+                DynamicIslandController.onCallSubtitle(latestCallSubtitle)
                 sendBroadcast(
                     Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
                         setPackage(packageName)
                         putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, role)
                         putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, text)
+                    }
+                )
+            },
+            onAudioLevel = { level, speaking ->
+                DynamicIslandController.onCallAudioLevel(level, speaking)
+                sendBroadcast(
+                    Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_LEVEL).apply {
+                        setPackage(packageName)
+                        putExtra(IncomingCallActivity.EXTRA_AUDIO_LEVEL, level)
+                        putExtra(IncomingCallActivity.EXTRA_SPEAKING, speaking)
                     }
                 )
             },
@@ -477,9 +530,12 @@ class RingAgentForegroundService : Service() {
     private fun cleanupActiveCall() {
         currentCallId = null
         currentInvite = null
+        callConnectedAtMs = 0L
+        latestCallSubtitle = ""
         val wasMuseOfficial = isMuseOfficialCallActive
         isMuseOfficialCallActive = false
         _museCallActive.value = false
+        DynamicIslandController.onCallEnded()
         if (wasMuseOfficial) {
             museController.stopVoiceCall("cleanup")
         }
@@ -516,6 +572,36 @@ class RingAgentForegroundService : Service() {
         )
     }
 
+    private fun applyMuteState(muted: Boolean) {
+        if (isMuseOfficialCallActive) {
+            museController.setMuted(muted)
+        } else {
+            audioRecorder.setMuted(muted)
+        }
+        DynamicIslandController.onCallMutedChanged(muted)
+        broadcastAudioState()
+    }
+
+    /** 将后台或灵动岛中正在进行的通话重新恢复为全屏液态玻璃界面。 */
+    private fun reopenActiveCallUi() {
+        val callId = currentCallId ?: return
+        val invite = currentInvite
+        val intent = CallNotificationHelper.buildFullScreenIntent(
+            context = this,
+            callId = callId,
+            callerName = invite?.callerName?.ifBlank { "念念" } ?: "念念",
+            mode = invite?.mode ?: "normal",
+            greetingText = invite?.greetingText.orEmpty(),
+            autoAnswered = true,
+        ).apply {
+            putExtra(IncomingCallActivity.EXTRA_CONNECTED_AT_MS, callConnectedAtMs)
+            putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, latestCallSubtitle)
+        }
+        DynamicIslandController.onCallUiVisibilityChanged(inForeground = true)
+        runCatching { startActivity(intent) }
+        broadcastAudioState()
+    }
+
     private fun registerCallActionReceiver() {
         val filter = IntentFilter().apply {
             addAction(IncomingCallActivity.ACTION_UI_ACCEPT)
@@ -523,6 +609,8 @@ class RingAgentForegroundService : Service() {
             addAction(IncomingCallActivity.ACTION_UI_HANGUP)
             addAction(IncomingCallActivity.ACTION_UI_TOGGLE_MUTE)
             addAction(IncomingCallActivity.ACTION_UI_SET_AUDIO_ROUTE)
+            addAction(IncomingCallActivity.ACTION_UI_MINIMIZE_CALL)
+            addAction(IncomingCallActivity.ACTION_UI_CALL_FOREGROUND)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(callUiReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -620,6 +708,7 @@ class RingAgentForegroundService : Service() {
         const val ACTION_NOTIF_ACCEPT = "dev.ringagent.service.NOTIF_ACCEPT"
         const val ACTION_NOTIF_REJECT = "dev.ringagent.service.NOTIF_REJECT"
         const val ACTION_START_MUSE_DIRECT_CALL = "dev.ringagent.service.START_MUSE_DIRECT_CALL"
+        const val ACTION_PREVIEW_DYNAMIC_ISLAND = "dev.ringagent.service.PREVIEW_DYNAMIC_ISLAND"
 
         const val EXTRA_WS_URL = "extra_ws_url"
         const val EXTRA_DEVICE_ID = "extra_device_id"

@@ -7,27 +7,55 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BluetoothSearching
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.ui.Alignment
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -37,27 +65,51 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import dev.ringagent.call.LiquidColors
+import dev.ringagent.call.LiquidGlassBackground
+import dev.ringagent.call.LiquidGlassCard
+import dev.ringagent.call.LiquidStatusPill
 import dev.ringagent.network.ConnectionState
 import kotlinx.coroutines.launch
 
 /**
- * 灵响主界面：配置服务端连接、启动后台保活服务、手机端本地声纹锁录入管理，
- * 以及检查 Android 14/16 全屏来电权限与测试反向唤醒。
+ * 灵响 RingAgent 主界面（iOS Liquid Glass 质感重构版）。
+ *
+ * 布局层次：
+ * 1. 顶部极简品牌栏与双通道在线状态胶囊；
+ * 2. 真·念念官方语音直连主卡片（含官方原声 / 自定义音色双模式切换与一键拨号）；
+ * 3. 全局顶部灵动岛悬浮窗与全屏来电权限快捷卡片；
+ * 4. 手机端本地声纹锁（Silero VAD + CAM++ 端侧推理，完整保留）；
+ * 5. 可折叠的高级配置抽屉（Muse SDK 配对管理、LA VPS 桥接参数），日常主页清爽无干扰。
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var voiceprintRecorder: VoiceprintSampleRecorder
+    private var hasOverlayPermission by mutableStateOf(false)
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* 通知与麦克风授权结果由系统自动生效 */ }
+    ) { /* 权限授权结果由系统自动生效 */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         voiceprintRecorder = VoiceprintSampleRecorder(this)
+        hasOverlayPermission = Settings.canDrawOverlays(this)
 
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -70,31 +122,34 @@ class MainActivity : ComponentActivity() {
         requestPermissionsLauncher.launch(needed.toTypedArray())
 
         val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
-        val defaultWs = "ws" + "://192.168.1.100:8000/ws/v1/device"
+        val defaultWs = "wss://ring.lanyuapi.live/ws/v1/device"
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = darkColorScheme()) {
                 val scope = rememberCoroutineScope()
                 val state by RingAgentForegroundService.connectionState.collectAsState()
                 val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
                 val museUi by museController.uiState.collectAsState()
+
                 var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
                 var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
-                var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "dev-device-token-001") ?: "dev-device-token-001") }
+                var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "") ?: "") }
                 var callMode by remember {
                     mutableStateOf(
-                        prefs.getString(RingAgentForegroundService.PREF_CALL_MODE, RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL)
-                            ?: RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
+                        prefs.getString(
+                            RingAgentForegroundService.PREF_CALL_MODE,
+                            RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL,
+                        ) ?: RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
                     )
                 }
                 var museSdkTokenInput by remember { mutableStateOf("") }
                 var museTokenHintMsg by remember { mutableStateOf("") }
 
-                // 手机端本地声纹锁状态（全程端侧推理，不依赖服务端）
+                // 手机端本地声纹锁状态
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
-                var vpMessage by remember { mutableStateOf("正在初始化手机本地 Silero VAD + CAM++ 声纹引擎...") }
+                var vpMessage by remember { mutableStateOf("正在初始化端侧声纹引擎...") }
                 var isRecordingVp by remember { mutableStateOf(false) }
                 var isProcessingVp by remember { mutableStateOf(false) }
                 var recordingSec by remember { mutableFloatStateOf(0f) }
@@ -105,9 +160,9 @@ class MainActivity : ComponentActivity() {
                         vpStatus = st
                         vpMessage = when {
                             !st.ready -> st.loadError.ifBlank { "本地声纹引擎未就绪" }
-                            !st.enabled -> "声纹锁已临时关闭（通话语音将全部直通服务端）"
-                            st.enrolled -> "本地声纹锁已生效（已录 ${st.enrolledCount} 句 · 旁人声音直接在手机端拦截）"
-                            else -> "本地模型已就绪！请录制 3 句你的声音开启端侧声纹锁"
+                            !st.enabled -> "声纹锁已关闭（自定义音色通话将直通服务端）"
+                            st.enrolled -> "已生效（已录 ${st.enrolledCount} 句 · 旁人声音直接在手机端拦截）"
+                            else -> "模型已就绪，录制 3 句你的声音即可开启端侧声纹锁"
                         }
                     }
                 }
@@ -125,7 +180,7 @@ class MainActivity : ComponentActivity() {
                                     enrolledCount = newCount,
                                 )
                                 vpMessage = if (newCount >= 3) {
-                                    "已录入第 $newCount 句！手机本地声纹锁已全面生效，通话时旁人说话直接拦截"
+                                    "已录入第 $newCount 句，端侧声纹锁已全面生效"
                                 } else {
                                     "已录入第 $newCount/3 句，建议再录 ${3 - newCount} 句不同语气的话"
                                 }
@@ -145,34 +200,59 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                P0ControlPanel(
-                    state = state,
+                RingAgentHomeScreen(
+                    connectionState = state,
                     museCallActive = museCallActive,
                     museUi = museUi,
+                    hasOverlayPermission = hasOverlayPermission,
+                    callMode = callMode,
                     museSdkTokenInput = museSdkTokenInput,
                     museTokenHintMsg = museTokenHintMsg,
                     wsUrl = wsUrl,
                     deviceId = deviceId,
                     deviceToken = deviceToken,
-                    callMode = callMode,
                     vpStatus = vpStatus,
                     vpMessage = vpMessage,
                     isRecordingVp = isRecordingVp,
                     isProcessingVp = isProcessingVp,
                     recordingSec = recordingSec,
-                    onWsUrlChange = { wsUrl = it },
-                    onDeviceIdChange = { deviceId = it },
-                    onDeviceTokenChange = { deviceToken = it },
                     onCallModeChange = { nextMode ->
                         callMode = nextMode
                         prefs.edit().putString(RingAgentForegroundService.PREF_CALL_MODE, nextMode).apply()
+                    },
+                    onStartMuseDirectCall = {
+                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
+                            action = RingAgentForegroundService.ACTION_START_MUSE_DIRECT_CALL
+                        }
+                        ContextCompat.startForegroundService(this, intent)
+                    },
+                    onOpenOverlayPermission = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
+                        startActivity(intent)
+                    },
+                    onOpenFullScreenPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        }
+                    },
+                    onPreviewDynamicIsland = {
+                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
+                            action = RingAgentForegroundService.ACTION_PREVIEW_DYNAMIC_ISLAND
+                        }
+                        ContextCompat.startForegroundService(this, intent)
                     },
                     onMuseSdkTokenInputChange = { museSdkTokenInput = it },
                     onSaveMuseSdkToken = {
                         museController.saveSdkToken(museSdkTokenInput)
                             .onSuccess { hint ->
                                 museSdkTokenInput = ""
-                                museTokenHintMsg = "官方 SDK Token 已加密保存（$hint）"
+                                museTokenHintMsg = "官方 SDK Token 已保存（$hint）"
                             }
                             .onFailure { err ->
                                 museTokenHintMsg = err.message ?: "保存失败"
@@ -184,33 +264,23 @@ class MainActivity : ComponentActivity() {
                                 .onSuccess { museSdkTokenInput = "" }
                         }
                         museController.startBlePairing(force = force)
-                            .onSuccess { bleName ->
-                                museTokenHintMsg = "蓝牙广播已开启：$bleName"
-                            }
-                            .onFailure { err ->
-                                museTokenHintMsg = err.message ?: "无法开启蓝牙配对"
-                            }
+                            .onSuccess { bleName -> museTokenHintMsg = "蓝牙广播已开启：$bleName" }
+                            .onFailure { err -> museTokenHintMsg = err.message ?: "无法开启蓝牙配对" }
                     },
-                    onStopMuseBlePairing = {
-                        museController.stopBlePairing()
-                    },
+                    onStopMuseBlePairing = { museController.stopBlePairing() },
                     onUnpairMuse = {
                         museController.unpair()
                         museTokenHintMsg = "已解除 Muse 设备配对"
                     },
-                    onStartMuseDirectCall = {
-                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
-                            action = RingAgentForegroundService.ACTION_START_MUSE_DIRECT_CALL
-                        }
-                        ContextCompat.startForegroundService(this, intent)
-                    },
-                    onConnect = {
+                    onWsUrlChange = { wsUrl = it },
+                    onDeviceIdChange = { deviceId = it },
+                    onDeviceTokenChange = { deviceToken = it },
+                    onConnectBridge = {
                         prefs.edit()
                             .putString("ws_url", wsUrl.trim())
                             .putString("device_id", deviceId.trim())
                             .putString("device_token", deviceToken.trim())
                             .apply()
-
                         val intent = Intent(this, RingAgentForegroundService::class.java).apply {
                             action = RingAgentForegroundService.ACTION_START
                             putExtra(RingAgentForegroundService.EXTRA_WS_URL, wsUrl.trim())
@@ -219,33 +289,18 @@ class MainActivity : ComponentActivity() {
                         }
                         ContextCompat.startForegroundService(this, intent)
                     },
-                    onDisconnect = {
-                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
-                            action = RingAgentForegroundService.ACTION_STOP
-                        }
-                        startService(intent)
-                    },
-                    onOpenFullScreenPermission = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
-                                data = Uri.parse("package:$packageName")
+                    onDisconnectBridge = {
+                        startService(
+                            Intent(this, RingAgentForegroundService::class.java).apply {
+                                action = RingAgentForegroundService.ACTION_STOP
                             }
-                            startActivity(intent)
-                        }
-                    },
-                    onTestWakeup = {
-                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
-                            action = RingAgentForegroundService.ACTION_WAKEUP_SHORTCUT
-                        }
-                        startService(intent)
+                        )
                     },
                     onToggleVoiceprintRecord = {
                         if (!isRecordingVp) {
                             recordingSec = 0f
                             val started = voiceprintRecorder.start(
-                                onDurationUpdate = { sec ->
-                                    runOnUiThread { recordingSec = sec }
-                                },
+                                onDurationUpdate = { sec -> runOnUiThread { recordingSec = sec } },
                                 onAutoStopped = { bytes ->
                                     runOnUiThread {
                                         isRecordingVp = false
@@ -273,9 +328,9 @@ class MainActivity : ComponentActivity() {
                         val st = vpEngine.setLockEnabled(enabled)
                         vpStatus = st
                         vpMessage = when {
-                            !st.enabled -> "声纹锁已关闭（通话语音将直接发往服务端，不再拦截）"
-                            st.enrolled -> "本地声纹锁已开启（已录 ${st.enrolledCount} 句）"
-                            else -> "本地声纹锁已开启，请先录制 3 句你的声音"
+                            !st.enabled -> "声纹锁已关闭（通话语音将直通服务端）"
+                            st.enrolled -> "端侧声纹锁已开启（已录 ${st.enrolledCount} 句）"
+                            else -> "端侧声纹锁已开启，请先录制 3 句你的声音"
                         }
                     },
                     onRefreshVoiceprint = { refreshLocalVoiceprintStatus() },
@@ -288,17 +343,20 @@ class MainActivity : ComponentActivity() {
                                         enrolled = false,
                                         enrolledCount = 0,
                                     )
-                                    vpMessage = "已清空本地声纹，可以重新录制 3 句新声音"
+                                    vpMessage = "已清空本地声纹，可以重新录制"
                                 }
-                                .onFailure { err ->
-                                    vpMessage = "清空失败：${err.message ?: "未知错误"}"
-                                }
+                                .onFailure { err -> vpMessage = "清空失败：${err.message ?: "未知错误"}" }
                             isProcessingVp = false
                         }
                     },
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hasOverlayPermission = Settings.canDrawOverlays(this)
     }
 
     override fun onDestroy() {
@@ -314,300 +372,637 @@ private val SAMPLE_PROMPTS = listOf(
 )
 
 @Composable
-private fun P0ControlPanel(
-    state: ConnectionState,
+private fun RingAgentHomeScreen(
+    connectionState: ConnectionState,
     museCallActive: Boolean,
     museUi: MuseSdkUiState,
+    hasOverlayPermission: Boolean,
+    callMode: String,
     museSdkTokenInput: String,
     museTokenHintMsg: String,
     wsUrl: String,
     deviceId: String,
     deviceToken: String,
-    callMode: String,
     vpStatus: LocalVoiceprintStatus?,
     vpMessage: String,
     isRecordingVp: Boolean,
     isProcessingVp: Boolean,
     recordingSec: Float,
-    onWsUrlChange: (String) -> Unit,
-    onDeviceIdChange: (String) -> Unit,
-    onDeviceTokenChange: (String) -> Unit,
     onCallModeChange: (String) -> Unit,
+    onStartMuseDirectCall: () -> Unit,
+    onOpenOverlayPermission: () -> Unit,
+    onOpenFullScreenPermission: () -> Unit,
+    onPreviewDynamicIsland: () -> Unit,
     onMuseSdkTokenInputChange: (String) -> Unit,
     onSaveMuseSdkToken: () -> Unit,
     onStartMuseBlePairing: (Boolean) -> Unit,
     onStopMuseBlePairing: () -> Unit,
     onUnpairMuse: () -> Unit,
-    onStartMuseDirectCall: () -> Unit,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit,
-    onOpenFullScreenPermission: () -> Unit,
-    onTestWakeup: () -> Unit,
+    onWsUrlChange: (String) -> Unit,
+    onDeviceIdChange: (String) -> Unit,
+    onDeviceTokenChange: (String) -> Unit,
+    onConnectBridge: () -> Unit,
+    onDisconnectBridge: () -> Unit,
     onToggleVoiceprintRecord: () -> Unit,
     onToggleVoiceprintLock: (Boolean) -> Unit,
     onRefreshVoiceprint: () -> Unit,
     onClearVoiceprint: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Spacer(modifier = Modifier.height(12.dp))
-        Text("灵响 RingAgent", style = MaterialTheme.typography.headlineSmall)
-        Text("VPS 信令状态：${state.name}", style = MaterialTheme.typography.bodyLarge)
-        Text("Muse 官方通道：${museUi.linkStatus}", style = MaterialTheme.typography.bodyMedium)
+    // 已配对时默认收起底层配置抽屉，让主界面保持旗舰级通透感
+    var showMuseSetup by remember(museUi.isPaired) { mutableStateOf(!museUi.isPaired) }
+    var showBridgeConfig by remember { mutableStateOf(false) }
 
-        if (museCallActive) {
-            Button(
-                onClick = onStartMuseDirectCall,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
-            ) {
-                Text("当前正在与真·念念官方通话中")
+    val museOnline = museUi.connectedVmId != null
+    val bridgeOnline = connectionState == ConnectionState.CONNECTED_AUTHED
+
+    LiquidGlassBackground {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // ---------- 1. 顶部品牌栏与双通道在线胶囊 ----------
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "灵响 RingAgent",
+                    color = LiquidColors.TextPrimary,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LiquidStatusPill(
+                        text = when {
+                            museOnline -> "Muse 官方在线"
+                            museUi.isPaired -> "Muse 已配对"
+                            else -> "Muse 未配对"
+                        },
+                        dotColor = when {
+                            museOnline -> LiquidColors.AccentEmerald
+                            museUi.isPaired -> LiquidColors.AccentSky
+                            else -> LiquidColors.AccentAmber
+                        },
+                    )
+                    LiquidStatusPill(
+                        text = when (connectionState) {
+                            ConnectionState.CONNECTED_AUTHED -> "VPS 桥接在线"
+                            ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> "VPS 连接中"
+                            ConnectionState.DISCONNECTED -> "VPS 待机"
+                        },
+                        dotColor = when (connectionState) {
+                            ConnectionState.CONNECTED_AUTHED -> LiquidColors.AccentEmerald
+                            ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> LiquidColors.AccentAmber
+                            ConnectionState.DISCONNECTED -> LiquidColors.TextMuted
+                        },
+                    )
+                }
             }
-        }
 
-        OutlinedTextField(
-            value = wsUrl,
-            onValueChange = onWsUrlChange,
-            label = { Text("服务端 WebSocket 地址") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = deviceId,
-            onValueChange = onDeviceIdChange,
-            label = { Text("设备 ID（如 oneplus-ace3）") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = deviceToken,
-            onValueChange = onDeviceTokenChange,
-            label = { Text("设备令牌（与服务端 DEVICE_TOKENS 一致）") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = onConnect) { Text("启动保活并连接") }
-            OutlinedButton(onClick = onDisconnect) { Text("断开") }
-        }
-
-        OutlinedButton(
-            onClick = onOpenFullScreenPermission,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text("检查 Android 14+ 全屏来电权限")
-        }
-
-        Button(
-            onClick = onTestWakeup,
-            enabled = state == ConnectionState.CONNECTED_AUTHED,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text("测试快捷反向唤醒（触发一通来电）")
-        }
-
-        // ---------- 通话接听模式与 Meta 官方 Muse Gadget SDK 直连卡片 ----------
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            // ---------- 2. 核心主卡：真·念念直连通话 + 双语音模式切换 ----------
+            LiquidGlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 28.dp,
+                borderAlpha = 0.28f,
             ) {
-                val isOfficial = callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
-                Text(
-                    text = "Meta Muse 官方直连与语音模式",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = if (isOfficial) {
-                        "当前：Muse 官方 SDK 原生直连（Noise XX 加密 + 官方原声双向 Opus 实时通话，100% 真·念念本尊与完整记忆，零外接 TTS 费用）"
-                    } else {
-                        "当前：自定义音色直连模式（走 VPS 外部 ASR + 克隆音色 TTS 与本地声纹锁）"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (isOfficial) {
-                        Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方直连")
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(LiquidColors.AccentIndigo, LiquidColors.AccentSky)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = (museUi.museName ?: "念").take(1),
+                                    color = Color.White,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = museUi.museName ?: "念念 · 云端管家",
+                                    color = LiquidColors.TextPrimary,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = museUi.linkStatus,
+                                    color = LiquidColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
-                        OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
-                            Text("自定义音色")
+                    }
+
+                    // 语音模式分段胶囊（官方原声 vs 自定义音色）
+                    val isOfficial = callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                            .padding(4.dp),
+                    ) {
+                        GlassSegmentTab(
+                            label = "Muse 官方直连",
+                            selected = isOfficial,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) },
+                        )
+                        GlassSegmentTab(
+                            label = "自定义音色",
+                            selected = !isOfficial,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) },
+                        )
+                    }
+
+                    Text(
+                        text = if (isOfficial) {
+                            "Noise XX 加密原生双向语音，100% 接通云端真·念念本尊与完整记忆。"
+                        } else {
+                            "通过 LA VPS 桥接走外接自定义音色 TTS，并启用端侧声纹防误触。"
+                        },
+                        color = LiquidColors.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+
+                    // 主拨号按钮
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    museCallActive -> Brush.horizontalGradient(
+                                        listOf(Color(0xFF10B981), Color(0xFF059669))
+                                    )
+                                    museUi.isPaired -> Brush.horizontalGradient(
+                                        listOf(LiquidColors.AccentBlue, LiquidColors.AccentIndigo)
+                                    )
+                                    else -> SolidColor(Color.White.copy(alpha = 0.10f))
+                                }
+                            )
+                            .clickable(enabled = museUi.isPaired, onClick = onStartMuseDirectCall),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (museCallActive) Icons.Rounded.GraphicEq else Icons.Rounded.Call,
+                                contentDescription = null,
+                                tint = if (museUi.isPaired) Color.White else LiquidColors.TextMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = when {
+                                    museCallActive -> "通话进行中 · 点击回到全屏"
+                                    museUi.isPaired -> "直接拨打真·念念电话"
+                                    else -> "请先在下方完成一次性蓝牙配对"
+                                },
+                                color = if (museUi.isPaired) Color.White else LiquidColors.TextMuted,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
-                    } else {
-                        OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方直连")
+                    }
+
+                    if (museUi.lastCallNote.isNotBlank()) {
+                        Text(
+                            text = museUi.lastCallNote,
+                            color = LiquidColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+
+            // ---------- 3. 顶部全局灵动岛与系统来电权限卡片 ----------
+            LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 24.dp) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Layers,
+                                contentDescription = null,
+                                tint = LiquidColors.AccentSky,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = "全局顶部灵动岛",
+                                    color = LiquidColors.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (hasOverlayPermission) {
+                                        "悬浮窗权限已就绪 · 空闲隐身，通话切后台自动弹出"
+                                    } else {
+                                        "需要开启悬浮窗权限才能在桌面与其他 App 顶部显示胶囊"
+                                    },
+                                    color = LiquidColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
-                        Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
-                            Text("自定义音色")
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (hasOverlayPermission) {
+                            GlassActionChip(
+                                icon = Icons.Rounded.NotificationsActive,
+                                label = "预览灵动岛",
+                                accent = LiquidColors.AccentSky,
+                                modifier = Modifier.weight(1f),
+                                onClick = onPreviewDynamicIsland,
+                            )
+                        } else {
+                            GlassActionChip(
+                                icon = Icons.Rounded.Layers,
+                                label = "授权悬浮窗",
+                                accent = LiquidColors.AccentAmber,
+                                modifier = Modifier.weight(1f),
+                                onClick = onOpenOverlayPermission,
+                            )
+                        }
+                        GlassActionChip(
+                            icon = Icons.Rounded.CheckCircle,
+                            label = "全屏来电权限",
+                            accent = LiquidColors.AccentEmerald,
+                            modifier = Modifier.weight(1f),
+                            onClick = onOpenFullScreenPermission,
+                        )
+                    }
+                }
+            }
+
+            // ---------- 4. 手机端本地声纹锁卡片（保留并升级液态玻璃视觉） ----------
+            LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 24.dp) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val count = vpStatus?.enrolledCount ?: 0
+                    val ready = vpStatus?.ready == true
+                    val enabled = vpStatus?.enabled ?: true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = if (enabled && count > 0) LiquidColors.AccentEmerald else LiquidColors.AccentSky,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "端侧声纹锁（已录 $count 句）",
+                                color = LiquidColors.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = onToggleVoiceprintLock,
+                            enabled = !isRecordingVp && !isProcessingVp,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = LiquidColors.AccentEmerald,
+                                uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                            ),
+                        )
+                    }
+
+                    Text(
+                        text = vpMessage,
+                        color = LiquidColors.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    if (!vpStatus?.lastScoreHint.isNullOrBlank()) {
+                        Text(
+                            text = vpStatus?.lastScoreHint.orEmpty(),
+                            color = LiquidColors.AccentSky,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (ready && count < 3) {
+                        Text(
+                            text = SAMPLE_PROMPTS[count.coerceIn(0, SAMPLE_PROMPTS.lastIndex)],
+                            color = LiquidColors.AccentSky,
+                            fontSize = 12.sp,
+                        )
+                    }
+
+                    Button(
+                        onClick = onToggleVoiceprintRecord,
+                        enabled = ready && !isProcessingVp,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isRecordingVp) LiquidColors.AccentRed else Color.White.copy(alpha = 0.14f),
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text(
+                            when {
+                                !ready -> "等待本地模型就绪"
+                                isProcessingVp -> "正在本地提取声纹..."
+                                isRecordingVp -> String.format("停止并保存声纹 (%.1fs)", recordingSec)
+                                count >= 3 -> "再补录一句（增强识别）"
+                                else -> "开始录制第 ${count + 1} 句声纹"
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = onRefreshVoiceprint,
+                            enabled = !isRecordingVp && !isProcessingVp,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Text("重新检测", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onClearVoiceprint,
+                            enabled = !isRecordingVp && !isProcessingVp && count > 0,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Text("清空重录", fontSize = 12.sp)
                         }
                     }
                 }
+            }
 
+            // ---------- 5. 可折叠抽屉：Muse 官方配对与 Token 管理 ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.Key,
+                title = "Muse 官方配对与 SDK Token",
+                subtitle = if (museUi.isPaired) "已绑定节点 ${museUi.pairedNodeId.take(10)}..." else "需要配置 Token 并完成一次蓝牙配对",
+                expanded = showMuseSetup,
+                onToggle = { showMuseSetup = !showMuseSetup },
+            ) {
                 Text(
                     text = if (museUi.hasSdkToken) {
-                        "官方 SDK Token：已保存（${museUi.sdkTokenHint}）"
+                        "SDK Token：已安全保存（${museUi.sdkTokenHint}）"
                     } else {
-                        "官方 SDK Token：未配置（在 gadgets.muse.ai/settings/sdk-tokens 获取）"
+                        "SDK Token：未配置（gadgets.muse.ai/settings/sdk-tokens）"
                     },
-                    style = MaterialTheme.typography.bodySmall,
+                    color = LiquidColors.TextSecondary,
+                    fontSize = 12.sp,
                 )
                 Text(
                     text = "配对状态：${museUi.pairingStatus}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = LiquidColors.AccentSky,
+                    fontSize = 12.sp,
                 )
-                if (museUi.lastCallNote.isNotBlank()) {
-                    Text(
-                        text = museUi.lastCallNote,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
                 if (museTokenHintMsg.isNotBlank()) {
-                    Text(
-                        text = museTokenHintMsg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
+                    Text(text = museTokenHintMsg, color = LiquidColors.AccentEmerald, fontSize = 12.sp)
                 }
 
-                OutlinedTextField(
+                GlassTextField(
                     value = museSdkTokenInput,
                     onValueChange = onMuseSdkTokenInputChange,
-                    label = { Text("输入或更新官方 SDK Token（mgst_...）") },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
+                    label = "输入或更新 SDK Token（mgst_...）",
                 )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onSaveMuseSdkToken,
                         enabled = museSdkTokenInput.isNotBlank(),
+                        shape = CircleShape,
                     ) {
-                        Text("保存 Token")
+                        Text("保存 Token", fontSize = 12.sp)
                     }
                     if (!museUi.isPairingWindowOpen) {
                         Button(
                             onClick = { onStartMuseBlePairing(museUi.isPaired) },
                             enabled = museUi.hasSdkToken || museSdkTokenInput.trim().startsWith("mgst_"),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = LiquidColors.AccentBlue),
                         ) {
-                            Text(if (museUi.isPaired) "重新蓝牙配对" else "开启蓝牙配对")
+                            Icon(Icons.Rounded.BluetoothSearching, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (museUi.isPaired) "重新配对" else "开启蓝牙配对", fontSize = 12.sp)
                         }
                     } else {
                         Button(
                             onClick = onStopMuseBlePairing,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = LiquidColors.AccentRed),
                         ) {
-                            Text("停止广播")
+                            Text("停止广播", fontSize = 12.sp)
                         }
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onStartMuseDirectCall,
-                        enabled = museUi.isPaired && !museUi.isVoiceCallActive,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(if (museUi.isVoiceCallActive) "通话进行中..." else "直接拨打真·念念官方电话")
                     }
                     if (museUi.isPaired) {
-                        OutlinedButton(onClick = onUnpairMuse) {
-                            Text("解绑")
+                        OutlinedButton(onClick = onUnpairMuse, shape = CircleShape) {
+                            Text("解绑", fontSize = 12.sp, color = LiquidColors.AccentRose)
                         }
                     }
                 }
             }
-        }
 
-        // ---------- 手机端本地声纹锁设置卡片 ----------
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            // ---------- 6. 可折叠抽屉：LA VPS 桥接与自定义音色通道 ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.Cloud,
+                title = "VPS 桥接中枢配置",
+                subtitle = if (bridgeOnline) "已连接 $wsUrl" else "用于云端 MCP 远控响铃与自定义音色通道",
+                expanded = showBridgeConfig,
+                onToggle = { showBridgeConfig = !showBridgeConfig },
             ) {
-                val count = vpStatus?.enrolledCount ?: 0
-                val ready = vpStatus?.ready == true
-                val enabled = vpStatus?.enabled ?: true
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "手机本地声纹锁（已录 $count 句）",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Switch(
-                        checked = enabled,
-                        onCheckedChange = onToggleVoiceprintLock,
-                        enabled = !isRecordingVp && !isProcessingVp,
-                    )
-                }
-                Text(
-                    text = vpMessage,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (!vpStatus?.lastScoreHint.isNullOrBlank()) {
-                    Text(
-                        text = vpStatus?.lastScoreHint.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-                if (ready && count < 3) {
-                    Text(
-                        text = SAMPLE_PROMPTS[count.coerceIn(0, SAMPLE_PROMPTS.lastIndex)],
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-
-                Button(
-                    onClick = onToggleVoiceprintRecord,
-                    enabled = ready && !isProcessingVp,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = if (isRecordingVp) {
-                        ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                    } else {
-                        ButtonDefaults.buttonColors()
-                    },
-                ) {
-                    Text(
-                        when {
-                            !ready -> "等待本地模型就绪"
-                            isProcessingVp -> "正在本地提取声纹..."
-                            isRecordingVp -> String.format("停止并保存声纹 (%.1fs)", recordingSec)
-                            count >= 3 -> "再补录一句（增强不同语气识别）"
-                            else -> "开始录制第 ${count + 1} 句声纹"
-                        }
-                    )
-                }
-
+                GlassTextField(value = wsUrl, onValueChange = onWsUrlChange, label = "服务端 WebSocket 地址")
+                GlassTextField(value = deviceId, onValueChange = onDeviceIdChange, label = "设备 ID（如 oneplus-ace3）")
+                GlassTextField(value = deviceToken, onValueChange = onDeviceTokenChange, label = "设备令牌")
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = onRefreshVoiceprint,
-                        enabled = !isRecordingVp && !isProcessingVp,
+                    Button(
+                        onClick = onConnectBridge,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = LiquidColors.AccentBlue),
                     ) {
-                        Text("重新检测")
+                        Text("启动保活并连接", fontSize = 13.sp)
                     }
-                    OutlinedButton(
-                        onClick = onClearVoiceprint,
-                        enabled = !isRecordingVp && !isProcessingVp && count > 0,
-                    ) {
-                        Text("清空重录")
+                    OutlinedButton(onClick = onDisconnectBridge, shape = CircleShape) {
+                        Text("断开", fontSize = 13.sp)
                     }
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+        }
     }
+}
+
+@Composable
+private fun GlassSegmentTab(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) LiquidColors.TextPrimary else LiquidColors.TextSecondary,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun GlassActionChip(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .height(40.dp)
+            .clip(CircleShape)
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.30f), CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(text = label, color = LiquidColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun CollapsibleGlassSection(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 24.dp) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(imageVector = icon, contentDescription = null, tint = LiquidColors.AccentSky, modifier = Modifier.size(20.dp))
+                    Column {
+                        Text(
+                            text = title,
+                            color = LiquidColors.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = subtitle,
+                            color = LiquidColors.TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = LiquidColors.TextSecondary,
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(top = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label, fontSize = 12.sp) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        shape = RoundedCornerShape(16.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = LiquidColors.AccentSky,
+            unfocusedBorderColor = Color.White.copy(alpha = 0.16f),
+            focusedTextColor = LiquidColors.TextPrimary,
+            unfocusedTextColor = LiquidColors.TextPrimary,
+            focusedLabelColor = LiquidColors.AccentSky,
+            unfocusedLabelColor = LiquidColors.TextSecondary,
+        ),
+    )
 }

@@ -9,46 +9,93 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 
 /**
- * 灵响毛坯房全屏来电与实时通话界面。
+ * 灵响 iOS Liquid Glass 全屏来电与实时语音通话界面。
  *
- * 响铃与震动统一交由前台服务的 CallRinger 控制；本界面专注锁屏亮屏展示、
- * 来电信息呈现、P1 实时对话字幕展示、通话中听筒/免提/蓝牙/静音控制，
- * 以及接听/拒接/挂断操作回传。
+ * 特性：
+ * - 锁屏亮屏即弹，展示呼吸感极光与磨砂液态玻璃操作面板；
+ * - 通话中支持实时波形、流式字幕、听筒/免提/蓝牙/静音一键切换；
+ * - 点击顶部「缩入灵动岛」、按返回键或切回桌面时自动收起至全局顶部灵动岛胶囊，通话全程不断线。
  */
 class IncomingCallActivity : ComponentActivity() {
 
+    private var currentCallId by mutableStateOf("")
+    private var callerName by mutableStateOf("念念")
+    private var callMode by mutableStateOf("normal")
+    private var greetingText by mutableStateOf("")
+
     private var isAnswered by mutableStateOf(false)
+    private var connectedAtMs by mutableLongStateOf(0L)
     private var latestSubtitle by mutableStateOf("")
     private var isMuted by mutableStateOf(false)
     private var activeRoute by mutableStateOf(ROUTE_SPEAKER)
     private var bluetoothAvailable by mutableStateOf(false)
+    private var audioLevel by mutableFloatStateOf(0f)
+    private var aiSpeaking by mutableStateOf(false)
 
     private val serviceEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -57,7 +104,7 @@ class IncomingCallActivity : ComponentActivity() {
                 ACTION_SERVICE_TRANSCRIPT -> {
                     val role = intent.getStringExtra(EXTRA_TRANSCRIPT_ROLE).orEmpty()
                     val text = intent.getStringExtra(EXTRA_TRANSCRIPT_TEXT).orEmpty()
-                    val prefix = if (role == "user") "我：" else "AI："
+                    val prefix = if (role == "user") "我：" else ""
                     if (text.isNotBlank()) {
                         latestSubtitle = "$prefix$text"
                     }
@@ -67,43 +114,58 @@ class IncomingCallActivity : ComponentActivity() {
                     isMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
                     bluetoothAvailable = intent.getBooleanExtra(EXTRA_BLUETOOTH_AVAILABLE, false)
                 }
+                ACTION_SERVICE_AUDIO_LEVEL -> {
+                    audioLevel = intent.getFloatExtra(EXTRA_AUDIO_LEVEL, 0f)
+                    aiSpeaking = intent.getBooleanExtra(EXTRA_SPEAKING, false)
+                }
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         enableLockScreenWakeup()
         registerServiceEventReceiver()
-
-        val callId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty()
-        val callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "AI 管家" }
-        val mode = intent.getStringExtra(EXTRA_CALL_MODE).orEmpty().ifBlank { "normal" }
-        val greetingText = intent.getStringExtra(EXTRA_GREETING_TEXT).orEmpty()
-        isAnswered = intent.getBooleanExtra(EXTRA_AUTO_ANSWERED, false)
+        applyIntentState(intent)
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                // 通话中按返回键自动缩入顶部灵动岛，而不是误挂断
+                BackHandler(enabled = isAnswered) {
+                    minimizeToDynamicIsland()
+                }
+
                 IncomingCallScreen(
                     callerName = callerName,
-                    mode = mode,
+                    mode = callMode,
                     greetingText = greetingText,
                     latestSubtitle = latestSubtitle,
                     isAnswered = isAnswered,
+                    connectedAtMs = connectedAtMs,
                     isMuted = isMuted,
                     activeRoute = activeRoute,
                     bluetoothAvailable = bluetoothAvailable,
+                    audioLevel = audioLevel,
+                    aiSpeaking = aiSpeaking,
                     onAccept = {
                         isAnswered = true
-                        sendCallActionBroadcast(ACTION_UI_ACCEPT, callId)
+                        if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
+                        sendCallActionBroadcast(ACTION_UI_ACCEPT, currentCallId)
                     },
                     onReject = {
-                        sendCallActionBroadcast(ACTION_UI_REJECT, callId)
+                        sendCallActionBroadcast(ACTION_UI_REJECT, currentCallId)
                         finish()
                     },
                     onHangup = {
-                        sendCallActionBroadcast(ACTION_UI_HANGUP, callId)
+                        sendCallActionBroadcast(ACTION_UI_HANGUP, currentCallId)
                         finish()
+                    },
+                    onMinimize = {
+                        minimizeToDynamicIsland()
                     },
                     onToggleMute = {
                         val nextMuted = !isMuted
@@ -111,7 +173,7 @@ class IncomingCallActivity : ComponentActivity() {
                         sendBroadcast(
                             Intent(ACTION_UI_TOGGLE_MUTE).apply {
                                 setPackage(packageName)
-                                putExtra(EXTRA_CALL_ID, callId)
+                                putExtra(EXTRA_CALL_ID, currentCallId)
                                 putExtra(EXTRA_MUTED, nextMuted)
                             }
                         )
@@ -120,7 +182,7 @@ class IncomingCallActivity : ComponentActivity() {
                         sendBroadcast(
                             Intent(ACTION_UI_SET_AUDIO_ROUTE).apply {
                                 setPackage(packageName)
-                                putExtra(EXTRA_CALL_ID, callId)
+                                putExtra(EXTRA_CALL_ID, currentCallId)
                                 putExtra(EXTRA_AUDIO_ROUTE, route)
                             }
                         )
@@ -133,8 +195,20 @@ class IncomingCallActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_ANSWERED, false)) {
-            isAnswered = true
+        applyIntentState(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 回到全屏通话页时隐藏顶部灵动岛，避免视觉重叠
+        sendCallActionBroadcast(ACTION_UI_CALL_FOREGROUND, currentCallId)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // 通话中上滑回桌面或切换其他 App 时，自动弹出顶部灵动岛胶囊
+        if (isAnswered && !isFinishing) {
+            sendCallActionBroadcast(ACTION_UI_MINIMIZE_CALL, currentCallId)
         }
     }
 
@@ -143,11 +217,36 @@ class IncomingCallActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun applyIntentState(intent: Intent) {
+        currentCallId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty().ifBlank { currentCallId }
+        callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "念念" }
+        callMode = intent.getStringExtra(EXTRA_CALL_MODE).orEmpty().ifBlank { "normal" }
+        greetingText = intent.getStringExtra(EXTRA_GREETING_TEXT).orEmpty()
+        val restoreSubtitle = intent.getStringExtra(EXTRA_TRANSCRIPT_TEXT).orEmpty()
+        if (restoreSubtitle.isNotBlank()) {
+            latestSubtitle = restoreSubtitle
+        }
+        val startedAt = intent.getLongExtra(EXTRA_CONNECTED_AT_MS, 0L)
+        if (startedAt > 0L) {
+            connectedAtMs = startedAt
+        }
+        if (intent.getBooleanExtra(EXTRA_AUTO_ANSWERED, false)) {
+            isAnswered = true
+            if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun minimizeToDynamicIsland() {
+        sendCallActionBroadcast(ACTION_UI_MINIMIZE_CALL, currentCallId)
+        moveTaskToBack(true)
+    }
+
     private fun registerServiceEventReceiver() {
         val filter = IntentFilter().apply {
             addAction(ACTION_SERVICE_CALL_ENDED)
             addAction(ACTION_SERVICE_TRANSCRIPT)
             addAction(ACTION_SERVICE_AUDIO_STATE)
+            addAction(ACTION_SERVICE_AUDIO_LEVEL)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(serviceEventReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -183,11 +282,14 @@ class IncomingCallActivity : ComponentActivity() {
         const val EXTRA_CALL_MODE = "extra_call_mode"
         const val EXTRA_GREETING_TEXT = "extra_greeting_text"
         const val EXTRA_AUTO_ANSWERED = "extra_auto_answered"
+        const val EXTRA_CONNECTED_AT_MS = "extra_connected_at_ms"
         const val EXTRA_TRANSCRIPT_ROLE = "extra_transcript_role"
         const val EXTRA_TRANSCRIPT_TEXT = "extra_transcript_text"
         const val EXTRA_MUTED = "extra_muted"
         const val EXTRA_AUDIO_ROUTE = "extra_audio_route"
         const val EXTRA_BLUETOOTH_AVAILABLE = "extra_bluetooth_available"
+        const val EXTRA_AUDIO_LEVEL = "extra_audio_level"
+        const val EXTRA_SPEAKING = "extra_speaking"
 
         const val ROUTE_EARPIECE = "earpiece"
         const val ROUTE_SPEAKER = "speaker"
@@ -198,9 +300,13 @@ class IncomingCallActivity : ComponentActivity() {
         const val ACTION_UI_HANGUP = "dev.ringagent.action.UI_HANGUP"
         const val ACTION_UI_TOGGLE_MUTE = "dev.ringagent.action.UI_TOGGLE_MUTE"
         const val ACTION_UI_SET_AUDIO_ROUTE = "dev.ringagent.action.UI_SET_AUDIO_ROUTE"
+        const val ACTION_UI_MINIMIZE_CALL = "dev.ringagent.action.UI_MINIMIZE_CALL"
+        const val ACTION_UI_CALL_FOREGROUND = "dev.ringagent.action.UI_CALL_FOREGROUND"
+
         const val ACTION_SERVICE_CALL_ENDED = "dev.ringagent.action.SERVICE_CALL_ENDED"
         const val ACTION_SERVICE_TRANSCRIPT = "dev.ringagent.action.SERVICE_TRANSCRIPT"
         const val ACTION_SERVICE_AUDIO_STATE = "dev.ringagent.action.SERVICE_AUDIO_STATE"
+        const val ACTION_SERVICE_AUDIO_LEVEL = "dev.ringagent.action.SERVICE_AUDIO_LEVEL"
     }
 }
 
@@ -211,168 +317,350 @@ private fun IncomingCallScreen(
     greetingText: String,
     latestSubtitle: String,
     isAnswered: Boolean,
+    connectedAtMs: Long,
     isMuted: Boolean,
     activeRoute: String,
     bluetoothAvailable: Boolean,
+    audioLevel: Float,
+    aiSpeaking: Boolean,
     onAccept: () -> Unit,
     onReject: () -> Unit,
     onHangup: () -> Unit,
+    onMinimize: () -> Unit,
     onToggleMute: () -> Unit,
     onSelectRoute: (String) -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF12141A))
-            .padding(28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Spacer(modifier = Modifier.height(64.dp))
-            Text(
-                text = if (mode == "alarm_wakeup") "强力叫醒来电" else "灵响 AI 来电",
-                color = Color(0xFF9AA4B2),
-                fontSize = 16.sp,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = callerName,
-                color = Color.White,
-                fontSize = 36.sp,
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            if (isAnswered) {
+    var elapsedMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(isAnswered, connectedAtMs) {
+        if (!isAnswered || connectedAtMs <= 0L) {
+            elapsedMs = 0L
+            return@LaunchedEffect
+        }
+        while (true) {
+            elapsedMs = System.currentTimeMillis() - connectedAtMs
+            delay(500L)
+        }
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "avatarPulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (aiSpeaking || !isAnswered) 1.09f else 1.03f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulseScale",
+    )
+
+    LiquidGlassBackground(warmAccent = mode == "alarm_wakeup") {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // ---------- 顶栏：模式状态胶囊 + 缩入灵动岛按钮 ----------
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LiquidStatusPill(
+                    text = when {
+                        !isAnswered && mode == "alarm_wakeup" -> "强力叫醒来电"
+                        !isAnswered -> "Muse 官方暗号来电"
+                        isMuted -> "通话中 · 已静音"
+                        else -> "加密通话 · ${formatCallDuration(elapsedMs)}"
+                    },
+                    dotColor = when {
+                        !isAnswered && mode == "alarm_wakeup" -> LiquidColors.AccentAmber
+                        isMuted -> LiquidColors.AccentAmber
+                        isAnswered -> LiquidColors.AccentEmerald
+                        else -> LiquidColors.AccentSky
+                    },
+                )
+
+                if (isAnswered) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                            .clickable(onClick = onMinimize)
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "缩入灵动岛",
+                            tint = LiquidColors.TextPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "灵动岛",
+                            color = LiquidColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            // ---------- 中央区：液态玻璃光球头像 + 呼叫名 + 波形 + 实时字幕气泡 ----------
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                // 呼吸光环 + 液态玻璃头像球
+                Box(contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .size(126.dp)
+                            .scale(pulseScale)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        (if (aiSpeaking) LiquidColors.AccentEmerald else LiquidColors.AccentSky)
+                                            .copy(alpha = 0.30f),
+                                        Color.Transparent,
+                                    )
+                                )
+                            ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = 0.22f),
+                                        LiquidColors.AccentIndigo.copy(alpha = 0.35f),
+                                        LiquidColors.AccentSky.copy(alpha = 0.22f),
+                                    )
+                                )
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = 0.50f),
+                                        Color.White.copy(alpha = 0.08f),
+                                    )
+                                ),
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = callerName.take(1).ifBlank { "念" },
+                            color = Color.White,
+                            fontSize = 38.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = callerName,
+                    color = LiquidColors.TextPrimary,
+                    fontSize = 34.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
                 val routeLabel = when (activeRoute) {
                     IncomingCallActivity.ROUTE_EARPIECE -> "听筒"
                     IncomingCallActivity.ROUTE_BLUETOOTH -> "蓝牙耳机"
                     else -> "扬声器免提"
                 }
                 Text(
-                    text = "输出：$routeLabel" + if (isMuted) " · 麦克风已静音" else "",
-                    color = Color(0xFF60A5FA),
+                    text = if (isAnswered) {
+                        "当前输出：$routeLabel" + if (aiSpeaking) " · 正在回复" else ""
+                    } else {
+                        "端到端加密语音通话"
+                    },
+                    color = LiquidColors.TextSecondary,
                     fontSize = 13.sp,
                 )
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = when {
-                    isAnswered && isMuted -> "麦克风已静音（AI 听不到你说话）"
-                    isAnswered && latestSubtitle.isNotBlank() -> latestSubtitle
-                    isAnswered -> "通话中（可直接开口对话，支持随时打断）"
-                    else -> greetingText.ifBlank { "等待接听..." }
-                },
-                color = Color(0xFFD0D7E2),
-                fontSize = 16.sp,
-            )
-        }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 40.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
+                if (isAnswered) {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    LiveAudioWaveform(
+                        level = if (isMuted) 0f else audioLevel,
+                        speaking = aiSpeaking,
+                        barColor = if (aiSpeaking) LiquidColors.AccentEmerald else LiquidColors.AccentSky,
+                        barCount = 7,
+                        barWidth = 4.dp,
+                        maxBarHeight = 28.dp,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                // 磨砂玻璃实时字幕卡片
+                val captionText = when {
+                    isAnswered && isMuted -> "麦克风已静音，对方暂时听不到你的声音"
+                    isAnswered && latestSubtitle.isNotBlank() -> latestSubtitle
+                    isAnswered -> "已接通，可以直接开口说话，支持随时打断"
+                    else -> greetingText.ifBlank { "云端念念正在呼叫你..." }
+                }
+                val captionScroll = rememberScrollState()
+                LaunchedEffect(captionText) {
+                    captionScroll.animateScrollTo(captionScroll.maxValue)
+                }
+                LiquidGlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 76.dp, max = 180.dp),
+                    cornerRadius = 22.dp,
+                    borderAlpha = 0.20f,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(captionScroll)
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = captionText,
+                            color = LiquidColors.TextPrimary.copy(alpha = 0.92f),
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+
+            // ---------- 底部区：iOS 磨砂液态玻璃通话控制面板 ----------
             if (!isAnswered) {
-                Row(horizontalArrangement = Arrangement.Center) {
-                    Button(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 28.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LiquidCircleAction(
+                        icon = Icons.Rounded.CallEnd,
+                        label = "拒接",
+                        active = true,
+                        size = 74.dp,
+                        activeBg = LiquidColors.AccentRed,
+                        activeIconTint = Color.White,
                         onClick = onReject,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD9383A)),
-                    ) {
-                        Text("拒接", fontSize = 18.sp)
-                    }
-                    Spacer(modifier = Modifier.width(48.dp))
-                    Button(
+                    )
+                    LiquidCircleAction(
+                        icon = Icons.Rounded.Call,
+                        label = "接听",
+                        active = true,
+                        size = 74.dp,
+                        activeBg = Color(0xFF22C55E),
+                        activeIconTint = Color.White,
                         onClick = onAccept,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF28A745)),
-                    ) {
-                        Text("接听", fontSize = 18.sp)
-                    }
+                    )
                 }
             } else {
-                // 通话音频控制栏：静音 / 听筒 / 免提 / 蓝牙
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                LiquidGlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    cornerRadius = 32.dp,
+                    borderAlpha = 0.22f,
                 ) {
-                    AudioControlButton(
-                        label = if (isMuted) "已静音" else "静音",
-                        active = isMuted,
-                        activeColor = Color(0xFFD97706),
-                        onClick = onToggleMute,
-                    )
-                    AudioControlButton(
-                        label = "听筒",
-                        active = activeRoute == IncomingCallActivity.ROUTE_EARPIECE,
-                        onClick = { onSelectRoute(IncomingCallActivity.ROUTE_EARPIECE) },
-                    )
-                    AudioControlButton(
-                        label = "免提",
-                        active = activeRoute == IncomingCallActivity.ROUTE_SPEAKER,
-                        onClick = {
-                            // 再次点击已开启的“免提”时自动关闭免提并切回听筒，符合原生电话直觉
-                            val next = if (activeRoute == IncomingCallActivity.ROUTE_SPEAKER) {
-                                IncomingCallActivity.ROUTE_EARPIECE
-                            } else {
-                                IncomingCallActivity.ROUTE_SPEAKER
-                            }
-                            onSelectRoute(next)
-                        },
-                    )
-                    AudioControlButton(
-                        label = "蓝牙",
-                        active = activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH,
-                        enabled = bluetoothAvailable || activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH,
-                        onClick = {
-                            val next = if (activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH) {
-                                IncomingCallActivity.ROUTE_EARPIECE
-                            } else {
-                                IncomingCallActivity.ROUTE_BLUETOOTH
-                            }
-                            onSelectRoute(next)
-                        },
-                    )
-                }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                        ) {
+                            LiquidCircleAction(
+                                icon = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                label = if (isMuted) "已静音" else "静音",
+                                active = isMuted,
+                                size = 58.dp,
+                                activeBg = LiquidColors.AccentAmber,
+                                activeIconTint = LiquidColors.CanvasDeep,
+                                onClick = onToggleMute,
+                            )
+                            LiquidCircleAction(
+                                icon = Icons.Rounded.Hearing,
+                                label = "听筒",
+                                active = activeRoute == IncomingCallActivity.ROUTE_EARPIECE,
+                                size = 58.dp,
+                                onClick = { onSelectRoute(IncomingCallActivity.ROUTE_EARPIECE) },
+                            )
+                            LiquidCircleAction(
+                                icon = Icons.Rounded.VolumeUp,
+                                label = "免提",
+                                active = activeRoute == IncomingCallActivity.ROUTE_SPEAKER,
+                                size = 58.dp,
+                                onClick = {
+                                    val next = if (activeRoute == IncomingCallActivity.ROUTE_SPEAKER) {
+                                        IncomingCallActivity.ROUTE_EARPIECE
+                                    } else {
+                                        IncomingCallActivity.ROUTE_SPEAKER
+                                    }
+                                    onSelectRoute(next)
+                                },
+                            )
+                            LiquidCircleAction(
+                                icon = Icons.Rounded.BluetoothAudio,
+                                label = "蓝牙",
+                                active = activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH,
+                                enabled = bluetoothAvailable || activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH,
+                                size = 58.dp,
+                                onClick = {
+                                    val next = if (activeRoute == IncomingCallActivity.ROUTE_BLUETOOTH) {
+                                        IncomingCallActivity.ROUTE_EARPIECE
+                                    } else {
+                                        IncomingCallActivity.ROUTE_BLUETOOTH
+                                    }
+                                    onSelectRoute(next)
+                                },
+                            )
+                        }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                        Spacer(modifier = Modifier.height(22.dp))
 
-                Button(
-                    onClick = onHangup,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD9383A)),
-                    contentPadding = PaddingValues(horizontal = 36.dp, vertical = 12.dp),
-                ) {
-                    Text("挂断", fontSize = 18.sp)
+                        // 红色挂断主圆钮
+                        Box(
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(CircleShape)
+                                .background(LiquidColors.AccentRed)
+                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable(onClick = onHangup),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CallEnd,
+                                contentDescription = "挂断",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun AudioControlButton(
-    label: String,
-    active: Boolean,
-    enabled: Boolean = true,
-    activeColor: Color = Color(0xFF2563EB),
-    onClick: () -> Unit,
-) {
-    val bgColor = when {
-        active -> activeColor
-        enabled -> Color(0xFF252A36)
-        else -> Color(0xFF1A1D26)
-    }
-    val textColor = if (enabled || active) Color.White else Color(0xFF6B7280)
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = bgColor,
-            disabledContainerColor = bgColor,
-            contentColor = textColor,
-            disabledContentColor = textColor,
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-    ) {
-        Text(label, fontSize = 14.sp)
     }
 }

@@ -308,6 +308,7 @@ class MuseGadgetController private constructor(context: Context) {
     fun startVoiceCall(
         onReady: () -> Unit = {},
         onTranscript: (role: String, text: String) -> Unit = { _, _ -> },
+        onAudioLevel: (level: Float, speaking: Boolean) -> Unit = { _, _ -> },
         onEnded: (reason: String) -> Unit = {},
     ): Result<Unit> {
         val pairing = store.loadPairing()
@@ -320,6 +321,8 @@ class MuseGadgetController private constructor(context: Context) {
         voiceCallJob = scope.launch {
             var endReason = "ended"
             val transcriptBuilder = StringBuilder()
+            var lastLevelEmitMs = 0L
+            var lastSpeakingState = false
             try {
                 // 优先复用已在线的 vmId；若尚未连接则直接实时查询用户 VM 列表
                 val targetVmId = _uiState.value.connectedVmId ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
@@ -371,6 +374,16 @@ class MuseGadgetController private constructor(context: Context) {
                                         }
                                         is VoiceCallEvent.ResponseDone -> {
                                             Log.i(TAG, "ResponseDone id=${ev.responseId} status=${ev.status}")
+                                        }
+                                        is VoiceCallEvent.AudioLevel -> {
+                                            val (rms, speaking) = ev
+                                            val now = System.currentTimeMillis()
+                                            if (speaking != lastSpeakingState || now - lastLevelEmitMs >= 85L) {
+                                                lastLevelEmitMs = now
+                                                lastSpeakingState = speaking
+                                                val normalized = (rms / 4200f).coerceIn(0f, 1f)
+                                                onAudioLevel(normalized, speaking)
+                                            }
                                         }
                                         else -> Unit
                                     }
