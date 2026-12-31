@@ -463,6 +463,13 @@ private fun P0ControlPanel(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                if (museUi.lastCallNote.isNotBlank()) {
+                    Text(
+                        text = museUi.lastCallNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (museTokenHintMsg.isNotBlank()) {
                     Text(
                         text = museTokenHintMsg,

@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.MediaRecorder
 import android.os.BatteryManager
 import android.os.Build
+import android.util.Log
 import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.ble.AndroidBlePairingServer
@@ -52,6 +54,7 @@ data class MuseSdkUiState(
     val connectedVmId: String? = null,
     val museName: String? = null,
     val isVoiceCallActive: Boolean = false,
+    val lastCallNote: String = "",
 )
 
 /**
@@ -320,27 +323,38 @@ class MuseGadgetController private constructor(context: Context) {
             try {
                 // 优先复用已在线的 vmId；若尚未连接则直接实时查询用户 VM 列表
                 val targetVmId = _uiState.value.connectedVmId ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                Log.i(TAG, "Starting Muse official voice call, vmId=$targetVmId")
                 onTranscript("assistant", "正在建立 Muse 官方加密语音通道...")
 
                 endReason = store.withCallSession(targetVmId) { link ->
-                    AndroidMic24kCapture().use { mic ->
-                        AndroidPcm24kTrack(usage = AudioAttributes.USAGE_VOICE_COMMUNICATION).use { speaker ->
+                    // 与 CallAudioRouter(MODE_IN_COMMUNICATION) 统一使用通话语音源，
+                    // 并增大 AudioTrack 缓冲帧数（32 帧 ≈ 1.28s）避免 ColorOS/蓝牙下缓冲区瞬间满溢中断
+                    AndroidMic24kCapture(
+                        audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    ).use { mic ->
+                        AndroidPcm24kTrack(
+                            queueFrames = 32,
+                            usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        ).use { speaker ->
                             val wrappedMic = MuteableVoicePcmSource(mic) { micMuted.get() }
                             val call = RealtimeVoiceCall(
                                 session = link,
                                 deviceId = link.device.nodeId,
                                 threadId = null,
                                 screen = true,
+                                idleTimeoutSec = 120.0,
                                 overallTimeoutSec = 600.0,
                                 overallGraceSec = 30.0,
                                 timezone = TimeZone.getDefault().id,
                                 onEvent = { ev ->
                                     when (ev) {
                                         is VoiceCallEvent.Ready -> {
+                                            Log.i(TAG, "Muse voice call READY")
                                             onReady()
                                             onTranscript("assistant", "已接通真·念念官方语音，可以直接开口说话")
                                         }
                                         is VoiceCallEvent.ResponseStarted -> {
+                                            Log.d(TAG, "ResponseStarted id=${ev.responseId}")
                                             transcriptBuilder.clear()
                                         }
                                         is VoiceCallEvent.TranscriptDelta -> {
@@ -349,10 +363,14 @@ class MuseGadgetController private constructor(context: Context) {
                                         }
                                         is VoiceCallEvent.TranscriptDone -> {
                                             val full = ev.text.ifBlank { transcriptBuilder.toString() }
+                                            Log.i(TAG, "TranscriptDone len=${full.length}")
                                             if (full.isNotBlank()) {
                                                 onTranscript("assistant", full)
                                             }
                                             transcriptBuilder.clear()
+                                        }
+                                        is VoiceCallEvent.ResponseDone -> {
+                                            Log.i(TAG, "ResponseDone id=${ev.responseId} status=${ev.status}")
                                         }
                                         else -> Unit
                                     }
@@ -360,7 +378,9 @@ class MuseGadgetController private constructor(context: Context) {
                             )
                             activeVoiceCall = call
                             try {
-                                call.run(wrappedMic, speaker)
+                                call.run(wrappedMic, speaker).also { r ->
+                                    Log.i(TAG, "RealtimeVoiceCall.run finished normally, reason=$r, droppedBytes=${speaker.droppedBytes}")
+                                }
                             } finally {
                                 activeVoiceCall = null
                             }
@@ -369,13 +389,19 @@ class MuseGadgetController private constructor(context: Context) {
                 }
             } catch (ce: CancellationException) {
                 endReason = "user_hangup"
+                Log.i(TAG, "Muse voice call cancelled by user")
                 throw ce
             } catch (err: Throwable) {
-                endReason = "通话异常：${err.message ?: err.javaClass.simpleName}"
+                endReason = "通话异常(${err.javaClass.simpleName})：${err.message ?: "未知错误"}"
+                Log.e(TAG, "Muse voice call failed: $endReason", err)
                 onTranscript("assistant", endReason)
             } finally {
                 activeVoiceCall = null
-                _uiState.value = _uiState.value.copy(isVoiceCallActive = false)
+                Log.i(TAG, "Muse voice call ended, reason=$endReason")
+                _uiState.value = _uiState.value.copy(
+                    isVoiceCallActive = false,
+                    lastCallNote = "上次官方通话结束原因：$endReason",
+                )
                 onEnded(endReason)
             }
         }
@@ -492,6 +518,8 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     companion object {
+        private const val TAG = "MuseGadget"
+
         @Volatile
         private var instance: MuseGadgetController? = null
 
