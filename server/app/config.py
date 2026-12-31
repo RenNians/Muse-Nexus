@@ -22,8 +22,12 @@ class Settings(BaseSettings):
     )
 
     app_name: str = Field(default="RingAgent Bridge", description="服务显示名称")
-    app_host: str = Field(default="0.0.0.0", description="监听地址")
+    app_host: str = Field(default="127.0.0.1", description="监听地址（公网部署默认仅监听本机回环，经由反向代理或 Cloudflare Tunnel 暴露）")
     app_port: int = Field(default=8000, ge=1, le=65535, description="监听端口")
+    enable_api_docs: bool = Field(
+        default=False,
+        description="是否开启 /docs 与 /openapi.json（公网生产环境默认关闭以缩小攻击面）",
+    )
 
     webhook_secret: str = Field(
         default="dev-webhook-secret-change-me",

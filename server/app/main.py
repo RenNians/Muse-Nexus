@@ -46,7 +46,20 @@ def create_app(
         title=resolved_settings.app_name,
         version="0.5.0-p2",
         description="灵响 RingAgent：开源 AI 主动来电与生活管家实时通讯桥接服务",
+        docs_url="/docs" if resolved_settings.enable_api_docs else None,
+        redoc_url="/redoc" if resolved_settings.enable_api_docs else None,
+        openapi_url="/openapi.json" if resolved_settings.enable_api_docs else None,
     )
+
+    weak_keys: list[str] = []
+    if "change-me" in resolved_settings.webhook_secret:
+        weak_keys.append("WEBHOOK_SECRET")
+    if "change-me" in resolved_settings.mcp_bearer_token:
+        weak_keys.append("MCP_BEARER_TOKEN")
+    if "dev-device-token" in resolved_settings.device_tokens:
+        weak_keys.append("DEVICE_TOKENS")
+    if weak_keys:
+        print(f"[RingAgent][安全提醒] 检测到默认弱密钥未修改：{', '.join(weak_keys)}，公网暴露前务必替换为强随机值！")
 
     app.state.settings = resolved_settings
     app.state.signaling_manager = SignalingManager(

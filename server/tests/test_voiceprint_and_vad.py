@@ -227,12 +227,17 @@ def test_phone_call_enrollment_mode_and_http_routes() -> None:
     app = create_app(settings=settings, voice_adapter=adapter)
     client = TestClient(app)
 
-    st = client.get("/api/v1/voiceprint/status")
+    # 公网安全红线：未携带鉴权凭据必须被 401 拦截
+    assert client.get("/api/v1/voiceprint/status").status_code == 401
+    assert client.delete("/api/v1/voiceprint").status_code == 401
+
+    auth_headers = {"X-Device-Token": settings.device_tokens}
+    st = client.get("/api/v1/voiceprint/status", headers=auth_headers)
     assert st.status_code == 200
     assert st.json()["voiceprint_ready"] is True
     assert st.json()["voiceprint_enrolled"] is False
 
-    start_resp = client.post("/api/v1/voiceprint/enroll/start?samples=2&reset=true")
+    start_resp = client.post("/api/v1/voiceprint/enroll/start?samples=2&reset=true", headers=auth_headers)
     assert start_resp.status_code == 200
     assert adapter.enrollment_controller.active is True
 
@@ -300,13 +305,14 @@ def test_voiceprint_pcm_upload_endpoint() -> None:
     )
     app = create_app(settings=settings, voice_adapter=adapter)
     client = TestClient(app)
+    auth_headers = {"Authorization": f"Bearer {settings.mcp_bearer_token}"}
 
     # 过短音频应返回 400
     too_short = _make_tone_pcm(amplitude=3000, duration_ms=300)
     bad = client.post(
         "/api/v1/voiceprint/enroll/pcm",
         content=too_short,
-        headers={"Content-Type": "application/octet-stream"},
+        headers={**auth_headers, "Content-Type": "application/octet-stream"},
     )
     assert bad.status_code == 400
 
@@ -315,12 +321,12 @@ def test_voiceprint_pcm_upload_endpoint() -> None:
     ok = client.post(
         "/api/v1/voiceprint/enroll/pcm",
         content=valid_pcm,
-        headers={"Content-Type": "application/octet-stream"},
+        headers={**auth_headers, "Content-Type": "application/octet-stream"},
     )
     assert ok.status_code == 200
     assert ok.json()["enrolled_count"] == 1
 
     # 清空接口应归零
-    cleared = client.delete("/api/v1/voiceprint")
+    cleared = client.delete("/api/v1/voiceprint", headers=auth_headers)
     assert cleared.status_code == 200
     assert verifier.enrolled_count == 0

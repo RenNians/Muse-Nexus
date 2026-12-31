@@ -5,16 +5,40 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from app.adapters.voice.pipeline.adapter import PipelineVoiceAdapter
+from app.config import Settings
+from app.gateway.security import verify_device_token
 
 router = APIRouter(prefix="/api/v1/voiceprint", tags=["voiceprint"])
 
 
+def _verify_voiceprint_auth(request: Request) -> None:
+    """强制鉴权声纹管理路由：仅允许携带有效 MCP Bearer Token 或合法 X-Device-Token 访问。"""
+    settings: Settings = request.app.state.settings
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+        expected = settings.mcp_bearer_token.strip()
+        if expected and hmac.compare_digest(token, expected):
+            return
+
+    device_token = request.headers.get("X-Device-Token", "").strip()
+    if device_token and verify_device_token(device_token, settings.allowed_token_set()):
+        return
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="声纹管理接口需要有效的 Bearer Token 或 X-Device-Token 鉴权",
+    )
+
+
 def _get_pipeline_adapter(request: Request) -> PipelineVoiceAdapter:
+    _verify_voiceprint_auth(request)
     adapter = getattr(request.app.state, "voice_adapter", None)
     if not isinstance(adapter, PipelineVoiceAdapter):
         raise HTTPException(

@@ -43,15 +43,11 @@ def _verify_request_hmac(request: Request, raw_body: bytes) -> None:
 
 @router.get("/health", tags=["system"])
 async def health_check(request: Request) -> dict[str, Any]:
-    """健康检查端点，供 Docker / Cloudflare Tunnel / 监控探活使用。"""
+    """健康检查端点，供 Docker / Cloudflare Tunnel / 监控探活使用（不向未鉴权公网泄露内部运行细节）。"""
     settings = _get_settings(request)
-    manager = _get_manager(request)
-    devices = await manager.list_devices()
     return {
         "status": "ok",
         "service": settings.app_name,
-        "voice_adapter": settings.voice_adapter,
-        "online_devices": len(devices),
     }
 
 

@@ -8,9 +8,25 @@ services:
     env_file:
       - ./server/.env
     ports:
-      - "8000:8000"
+      # 默认仅绑定本机回环端口，通过反向代理或下方 cloudflared 隧道暴露 HTTPS/WSS
+      - "127.0.0.1:${RINGAGENT_PORT:-8765}:8000"
+    volumes:
+      - ./server/data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1', 8000, timeout=3); c.request('GET', '/health'); r=c.getresponse(); exit(0 if r.status==200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # 可选：适合没有公网 IP 的家庭主机/内网服务器，一键内置 Cloudflare Tunnel 暴露公网 HTTPS/WSS
+  # 启动方式：CF_TUNNEL_TOKEN=你的隧道令牌 docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ringagent-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:?请设置 CF_TUNNEL_TOKEN 环境变量}
+    depends_on:
+      - bridge-server
