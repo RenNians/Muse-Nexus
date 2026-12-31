@@ -439,13 +439,13 @@ private fun ChatBubbleRow(
                 ) {
                     Text(
                         text = message.text,
-                        color = theme.textMuted,
+                        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
                         fontSize = 11.5.sp,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(
                                 theme.glassSurface.copy(
-                                    alpha = if (theme.appearance.hasWallpaper) 0.62f else 0.85f
+                                    alpha = if (theme.appearance.hasWallpaper) 0.78f else 0.90f
                                 )
                             )
                             .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -494,9 +494,16 @@ private fun ChatBubbleRow(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = formatShortTime(message.timestampMs),
-                        color = theme.textMuted,
+                        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
                         fontSize = 10.5.sp,
-                        modifier = Modifier.padding(end = 2.dp),
+                        modifier = if (theme.appearance.hasWallpaper) {
+                            Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(theme.glassSurface.copy(alpha = 0.70f))
+                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                        } else {
+                            Modifier.padding(end = 2.dp)
+                        },
                     )
                 }
             }
@@ -565,15 +572,26 @@ private fun ChatBubbleRow(
                             }
                         }
 
-                        // 底部时间 + 官方原声语音朗读按钮
+                        // 底部时间 + 官方原声语音朗读按钮（壁纸模式下加柔底确保高对比可读）
                         Row(
-                            modifier = Modifier.padding(top = 4.dp, start = 2.dp),
+                            modifier = Modifier
+                                .padding(top = 4.dp, start = 2.dp)
+                                .then(
+                                    if (theme.appearance.hasWallpaper) {
+                                        Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(theme.glassSurface.copy(alpha = 0.72f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
                                 text = formatShortTime(message.timestampMs),
-                                color = theme.textMuted,
+                                color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
                                 fontSize = 10.5.sp,
                             )
                             if (!message.streaming && message.text.isNotBlank()) {

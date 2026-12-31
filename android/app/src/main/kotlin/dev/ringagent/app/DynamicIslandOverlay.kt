@@ -11,7 +11,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -114,12 +115,14 @@ private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
 }
 
 /**
- * 顶部全局灵动岛悬浮窗宿主（v2.1 根因修复版）。
+ * 顶部全局灵动岛悬浮窗宿主（v3.0 零 relayoutWindow 120fps 果冻弹跳根因修复版）。
  *
- * 核心修复：
- * 1. 默认 y 定位自动避开系统状态栏高度（statusBarHeightPx + offsetDp），彻底消除状态栏吞噬上半截触摸；
- * 2. 未展开胶囊尺寸大幅收紧（112~164dp × 28~30dp），全区域单一点击热区，点任意像素立即展开；
- * 3. 消除多套尺寸动画冲突，改为单一 SizeTransform（临界平滑弹簧 dampingRatio=0.86f），展开收起丝滑零抽搐。
+ * 根因修复要点：
+ * 1. 废弃 WRAP_CONTENT 悬浮窗（先前 Compose 动画每帧改宽高都会触发 WMS 同步 relayoutWindow IPC，
+ *    导致真机 120fps 掉成 8fps 超级慢动作）；改为「紧凑/展开」两档固定透明画布，
+ *    展开前单次瞬扩画布，动画全程在固定 Surface 内纯 GPU 120fps 丝滑完成，收起落稳后再单次缩回；
+ * 2. 展开/收起采用高刚度低阻尼果冻弹簧（stiffness=1350f, dampingRatio=0.46f），一戳即刻 DuangDuang 弹开；
+ * 3. 提供 [refreshAttachmentIfNeeded]，在用户刚授予悬浮窗权限或零 VPS 开启常驻胶囊时瞬间挂载。
  */
 class DynamicIslandOverlay(
     private val context: Context,
@@ -137,21 +140,41 @@ class DynamicIslandOverlay(
 
     private var observeJob: Job? = null
     private var appearanceJob: Job? = null
+    private var shrinkWindowJob: Job? = null
     private var overlayView: ComposeView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var windowExpanded: Boolean = false
 
     fun start() {
         if (observeJob != null) return
         observeJob = scope.launch {
             DynamicIslandController.state.collect { state ->
                 if (state is DynamicIslandState.Hidden) {
+                    shrinkWindowJob?.cancel()
                     delay(170L)
                     if (DynamicIslandController.state.value is DynamicIslandState.Hidden) {
                         detachOverlay()
                     }
                 } else {
-                    ensureOverlayAttached()
+                    val wantExpanded = isStateExpanded(state)
+                    if (overlayView == null) {
+                        ensureOverlayAttached(initialExpanded = wantExpanded)
+                    } else if (wantExpanded) {
+                        // 展开前立刻把透明画布一次性撑开，确保内部果冻弹簧 120fps 纯 GPU 零掉帧
+                        shrinkWindowJob?.cancel()
+                        applyWindowBounds(expanded = true)
+                    } else {
+                        // 收起时先让内部果冻回弹动画丝滑播完，再一次性缩回紧凑窗口以透传两侧触摸
+                        shrinkWindowJob?.cancel()
+                        shrinkWindowJob = scope.launch {
+                            delay(240L)
+                            val latest = DynamicIslandController.state.value
+                            if (latest !is DynamicIslandState.Hidden && !isStateExpanded(latest)) {
+                                applyWindowBounds(expanded = false)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -162,16 +185,36 @@ class DynamicIslandOverlay(
         }
     }
 
+    /** 权限刚放行或开关刚开启时主动复检挂载，避免状态未变更导致悬浮窗迟迟不出现。 */
+    fun refreshAttachmentIfNeeded() {
+        val current = DynamicIslandController.state.value
+        if (current !is DynamicIslandState.Hidden && overlayView == null) {
+            ensureOverlayAttached(initialExpanded = isStateExpanded(current))
+        }
+    }
+
     fun destroy() {
         observeJob?.cancel()
         observeJob = null
         appearanceJob?.cancel()
         appearanceJob = null
+        shrinkWindowJob?.cancel()
+        shrinkWindowJob = null
         detachOverlay()
         scope.cancel()
     }
 
-    /** 读取系统状态栏真实像素高度，保证默认悬浮位置处于状态栏正下方、不被系统拦截点击。 */
+    private fun isStateExpanded(state: DynamicIslandState): Boolean = when (state) {
+        is DynamicIslandState.CallActive -> state.expanded
+        is DynamicIslandState.Alert -> state.expanded
+        is DynamicIslandState.FilePrompt -> state.expanded
+        is DynamicIslandState.Standby -> state.expanded
+        is DynamicIslandState.Hidden -> false
+    }
+
+    private fun dpToPx(dp: Int): Int = (dp * context.resources.displayMetrics.density).toInt()
+
+    /** 读取系统状态栏真实像素高度，保证默认悬浮位置紧贴挖孔下沿、又不被系统状态栏拦截点击。 */
     private fun resolveStatusBarHeightPx(): Int {
         val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
         val fallback = (36 * context.resources.displayMetrics.density).toInt()
@@ -179,10 +222,30 @@ class DynamicIslandOverlay(
     }
 
     private fun computeTargetY(offsetDp: Float): Int {
-        // 基准设为状态栏高度的 68%（既紧贴挖孔下沿不显偏低，又确保整块胶囊稳妥可点击不被状态栏吞噬）
-        val basePx = (resolveStatusBarHeightPx() * 0.68f).toInt()
+        // 基准设为状态栏高度的 52%（紧贴前摄挖孔下沿，外观更精致且全区域稳妥可点）
+        val basePx = (resolveStatusBarHeightPx() * 0.52f).toInt()
         val deltaPx = (offsetDp * context.resources.displayMetrics.density).toInt()
         return (basePx + deltaPx).coerceAtLeast(4)
+    }
+
+    private fun applyWindowBounds(expanded: Boolean) {
+        val action = Runnable {
+            val view = overlayView ?: return@Runnable
+            val params = overlayParams ?: return@Runnable
+            val targetW = dpToPx(if (expanded) EXPANDED_WIN_WIDTH_DP else COMPACT_WIN_WIDTH_DP)
+            val targetH = dpToPx(if (expanded) EXPANDED_WIN_HEIGHT_DP else COMPACT_WIN_HEIGHT_DP)
+            if (params.width != targetW || params.height != targetH) {
+                params.width = targetW
+                params.height = targetH
+                windowExpanded = expanded
+                runCatching { windowManager?.updateViewLayout(view, params) }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
     }
 
     private fun updateTopOffset(offsetDp: Float) {
@@ -197,7 +260,7 @@ class DynamicIslandOverlay(
         }
     }
 
-    private fun ensureOverlayAttached() {
+    private fun ensureOverlayAttached(initialExpanded: Boolean = false) {
         mainHandler.post {
             if (overlayView != null) return@post
             if (!Settings.canDrawOverlays(context)) {
@@ -218,7 +281,15 @@ class DynamicIslandOverlay(
                         val state by DynamicIslandController.state.collectAsState()
                         DynamicIslandSurface(
                             state = state,
-                            onToggleExpand = { DynamicIslandController.toggleExpanded() },
+                            onToggleExpand = {
+                                val nextExpand = !isStateExpanded(DynamicIslandController.state.value)
+                                if (nextExpand) {
+                                    // 点击同一帧立即预扩窗口，消除任何等待帧延迟
+                                    shrinkWindowJob?.cancel()
+                                    applyWindowBounds(expanded = true)
+                                }
+                                DynamicIslandController.toggleExpanded()
+                            },
                             onReturnToCall = {
                                 if ((state as? DynamicIslandState.CallActive)?.isDemo == true) {
                                     DynamicIslandController.dismissTransient()
@@ -243,6 +314,8 @@ class DynamicIslandOverlay(
                             onDismissTransient = { DynamicIslandController.dismissTransient() },
                             onConfirmFile = { id ->
                                 if (id == "demo-file") {
+                                    shrinkWindowJob?.cancel()
+                                    applyWindowBounds(expanded = true)
                                     DynamicIslandController.showAlert(
                                         title = "演示下载已完成",
                                         message = "符合体积与 Wi-Fi 策略的文件会自动保存，超限时将弹出此确认卡片。",
@@ -275,9 +348,11 @@ class DynamicIslandOverlay(
             }
 
             val topMarginPx = computeTargetY(AppearanceStore.state.value.islandTopOffsetDp)
+            val initW = dpToPx(if (initialExpanded) EXPANDED_WIN_WIDTH_DP else COMPACT_WIN_WIDTH_DP)
+            val initH = dpToPx(if (initialExpanded) EXPANDED_WIN_HEIGHT_DP else COMPACT_WIN_HEIGHT_DP)
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                initW,
+                initH,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -298,7 +373,8 @@ class DynamicIslandOverlay(
                 overlayView = view
                 overlayParams = params
                 lifecycleOwner = owner
-                Log.i(TAG, "Dynamic Island v2.1 attached below status bar at y=$topMarginPx")
+                windowExpanded = initialExpanded
+                Log.i(TAG, "Dynamic Island v3.0 attached at y=$topMarginPx size=${initW}x${initH}")
             }.onFailure { err ->
                 owner.onDetach()
                 Log.e(TAG, "Failed to attach Dynamic Island overlay: ${err.message}", err)
@@ -311,6 +387,7 @@ class DynamicIslandOverlay(
             val view = overlayView ?: return@post
             overlayView = null
             overlayParams = null
+            windowExpanded = false
             runCatching { windowManager?.removeViewImmediate(view) }
             runCatching { lifecycleOwner?.onDetach() }
             lifecycleOwner = null
@@ -319,6 +396,10 @@ class DynamicIslandOverlay(
 
     companion object {
         private const val TAG = "DynamicIsland"
+        private const val COMPACT_WIN_WIDTH_DP = 192
+        private const val COMPACT_WIN_HEIGHT_DP = 46
+        private const val EXPANDED_WIN_WIDTH_DP = 356
+        private const val EXPANDED_WIN_HEIGHT_DP = 256
     }
 }
 
@@ -347,64 +428,100 @@ private fun DynamicIslandSurface(
         is DynamicIslandState.Hidden -> false
     }
 
-    val cornerRadius by animateDpAsState(
-        targetValue = if (isExpanded) 20.dp else 15.dp,
+    // 目标宽度由固定透明画布内的纯 GPU 弹簧驱动，零 relayoutWindow 阻塞
+    val targetWidth = when (state) {
+        is DynamicIslandState.Standby -> if (state.expanded) 308.dp else 112.dp
+        is DynamicIslandState.CallActive -> if (state.expanded) 320.dp else 156.dp
+        is DynamicIslandState.Alert -> if (state.expanded) 320.dp else 164.dp
+        is DynamicIslandState.FilePrompt -> if (state.expanded) 320.dp else 164.dp
+        is DynamicIslandState.Hidden -> 112.dp
+    }
+
+    val animatedWidth by animateDpAsState(
+        targetValue = targetWidth,
         animationSpec = spring(
-            dampingRatio = 0.58f,
-            stiffness = 780f,
+            dampingRatio = 0.56f,
+            stiffness = 1350f,
+        ),
+        label = "islandWidth",
+    )
+
+    val cornerRadius by animateDpAsState(
+        targetValue = if (isExpanded) 22.dp else 15.dp,
+        animationSpec = spring(
+            dampingRatio = 0.62f,
+            stiffness = 1200f,
         ),
         label = "islandCorner",
     )
 
-    // 果冻 DuangDuang 弹跳微形变：每次展开/收起时触发一次极速 Q 弹过冲
+    // 高刚度低阻尼果冻 DuangDuang 弹跳微形变（纯 GPU graphicsLayer 渲染，120fps 瞬间弹开回弹）
     val jellyScaleX = remember { Animatable(1f) }
     val jellyScaleY = remember { Animatable(1f) }
+    var initializedExpand by remember { mutableStateOf(false) }
     LaunchedEffect(isExpanded) {
+        if (!initializedExpand) {
+            initializedExpand = true
+            return@LaunchedEffect
+        }
         if (isExpanded) {
-            jellyScaleX.snapTo(0.92f)
-            jellyScaleY.snapTo(0.86f)
+            jellyScaleX.snapTo(0.86f)
+            jellyScaleY.snapTo(0.78f)
             launch {
                 jellyScaleX.animateTo(
                     targetValue = 1f,
-                    animationSpec = spring(dampingRatio = 0.48f, stiffness = 820f),
+                    animationSpec = spring(dampingRatio = 0.44f, stiffness = 1280f),
                 )
             }
             jellyScaleY.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.45f, stiffness = 760f),
+                animationSpec = spring(dampingRatio = 0.42f, stiffness = 1180f),
             )
         } else {
-            jellyScaleX.snapTo(1.06f)
-            jellyScaleY.snapTo(0.93f)
+            jellyScaleX.snapTo(1.07f)
+            jellyScaleY.snapTo(0.88f)
             launch {
                 jellyScaleX.animateTo(
                     targetValue = 1f,
-                    animationSpec = spring(dampingRatio = 0.52f, stiffness = 860f),
+                    animationSpec = spring(dampingRatio = 0.48f, stiffness = 1380f),
                 )
             }
             jellyScaleY.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.54f, stiffness = 860f),
+                animationSpec = spring(dampingRatio = 0.50f, stiffness = 1380f),
             )
         }
     }
 
-    // 预留少量四周弹性溢出空间，防止果冻放大过冲时被裁切
+    // 填满固定尺寸的透明 Window Surface，顶部水平居中；展开态点击卡片外透明区域立刻收起
     Box(
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (isExpanded) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onToggleExpand,
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .padding(top = 4.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
         AnimatedVisibility(
             visible = visible,
-            enter = fadeIn(tween(110)) + scaleIn(
+            enter = fadeIn(tween(90)) + scaleIn(
                 initialScale = 0.72f,
                 transformOrigin = TransformOrigin(0.5f, 0f),
-                animationSpec = spring(dampingRatio = 0.52f, stiffness = 820f),
+                animationSpec = spring(dampingRatio = 0.50f, stiffness = 1200f),
             ),
-            exit = fadeOut(tween(100)) + scaleOut(
+            exit = fadeOut(tween(80)) + scaleOut(
                 targetScale = 0.78f,
                 transformOrigin = TransformOrigin(0.5f, 0f),
-                animationSpec = tween(110, easing = FastOutSlowInEasing),
+                animationSpec = tween(90, easing = FastOutSlowInEasing),
             ),
         ) {
             val shape = RoundedCornerShape(cornerRadius)
@@ -415,45 +532,50 @@ private fun DynamicIslandSurface(
                     onClick = onToggleExpand,
                 )
             } else {
-                Modifier
+                // 拦截展开态卡片自身点击，防止穿透到外层透明收起区
+                Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
             }
 
             Box(
                 modifier = Modifier
+                    .width(animatedWidth)
                     .graphicsLayer {
                         scaleX = jellyScaleX.value
                         scaleY = jellyScaleY.value
                         transformOrigin = TransformOrigin(0.5f, 0f)
                     }
                     .shadow(
-                        elevation = if (isExpanded) 14.dp else 6.dp,
+                        elevation = if (isExpanded) 12.dp else 4.dp,
                         shape = shape,
-                        ambientColor = Color.Black.copy(alpha = 0.45f),
-                        spotColor = Color.Black.copy(alpha = 0.55f),
+                        ambientColor = Color.Black.copy(alpha = 0.42f),
+                        spotColor = Color.Black.copy(alpha = 0.52f),
                     )
                     .clip(shape)
                     .background(LiquidColors.IslandBlack.copy(alpha = 0.96f))
                     .border(
                         width = 0.6.dp,
-                        color = Color.White.copy(alpha = if (isExpanded) 0.16f else 0.12f),
+                        color = Color.White.copy(alpha = if (isExpanded) 0.18f else 0.12f),
                         shape = shape,
+                    )
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = 0.56f,
+                            stiffness = 1350f,
+                        ),
+                        alignment = Alignment.TopCenter,
                     )
                     .then(wholeClickModifier),
             ) {
-                // 单源高刚度低阻尼果冻弹簧形变：极速瞬间展开 + 清脆 DuangDuang 回弹
+                // 仅做极速淡入淡出切换，尺寸与果冻弹性完全由外层固定画布内的纯 GPU 弹簧控制
                 AnimatedContent(
                     targetState = state,
                     contentAlignment = Alignment.TopCenter,
                     transitionSpec = {
-                        (fadeIn(tween(90)) togetherWith fadeOut(tween(55)))
-                            .using(
-                                SizeTransform(clip = true) { _, _ ->
-                                    spring(
-                                        dampingRatio = 0.55f,
-                                        stiffness = 780f,
-                                    )
-                                }
-                            )
+                        fadeIn(tween(75)) togetherWith fadeOut(tween(45))
                     },
                     contentKey = {
                         when (it) {
@@ -464,7 +586,7 @@ private fun DynamicIslandSurface(
                             is DynamicIslandState.FilePrompt -> "file_${it.transferId}_${it.expanded}"
                         }
                     },
-                    label = "islandSingleMorph",
+                    label = "islandFastContent",
                 ) { current ->
                     when (current) {
                         is DynamicIslandState.Hidden -> Unit

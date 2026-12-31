@@ -13,11 +13,13 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 /**
  * 聊天框双向语音工具：
@@ -221,5 +223,56 @@ object ChatVoicePlayer {
         runCatching { player?.release() }
         player = null
         _playingMessageId.value = null
+    }
+
+    /**
+     * 在语音通话场景下阻塞播放开场白音频（走 USAGE_VOICE_COMMUNICATION 通话通道，
+     * 跟随 CallAudioRouter 锁定的蓝牙 SCO / 听筒 / 免提），播放完毕后自动释放资源；
+     * 若通话被用户提前挂断导致协程取消，会立即中断播报并释放 MediaPlayer。
+     */
+    suspend fun playCallGreetingBlocking(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        stop()
+        return suspendCancellableCoroutine { cont ->
+            var localPlayer: MediaPlayer? = null
+            fun releaseQuietly() {
+                val p = localPlayer
+                localPlayer = null
+                if (p != null) {
+                    runCatching { if (p.isPlaying) p.stop() }
+                    runCatching { p.release() }
+                }
+            }
+            cont.invokeOnCancellation { releaseQuietly() }
+
+            runCatching {
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    setDataSource(file.absolutePath)
+                    setOnCompletionListener {
+                        releaseQuietly()
+                        if (cont.isActive) cont.resume(true)
+                    }
+                    setOnErrorListener { _, what, extra ->
+                        Log.e(TAG, "Call greeting playback error what=$what extra=$extra")
+                        releaseQuietly()
+                        if (cont.isActive) cont.resume(false)
+                        true
+                    }
+                    prepare()
+                    start()
+                }
+                localPlayer = mp
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to start call greeting playback: ${err.message}", err)
+                releaseQuietly()
+                if (cont.isActive) cont.resume(false)
+            }
+        }
     }
 }

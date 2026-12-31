@@ -84,7 +84,7 @@ import kotlinx.coroutines.delay
 class IncomingCallActivity : ComponentActivity() {
 
     private var currentCallId by mutableStateOf("")
-    private var callerName by mutableStateOf("念念")
+    private var callerName by mutableStateOf("Muse")
     private var callMode by mutableStateOf("normal")
     private var greetingText by mutableStateOf("")
 
@@ -133,61 +133,71 @@ class IncomingCallActivity : ComponentActivity() {
         applyIntentState(intent)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                // 通话中按返回键自动缩入顶部灵动岛，而不是误挂断
-                BackHandler(enabled = isAnswered) {
-                    minimizeToDynamicIsland()
-                }
-
-                IncomingCallScreen(
-                    callerName = callerName,
-                    mode = callMode,
-                    greetingText = greetingText,
-                    latestSubtitle = latestSubtitle,
-                    isAnswered = isAnswered,
-                    connectedAtMs = connectedAtMs,
-                    isMuted = isMuted,
-                    activeRoute = activeRoute,
-                    bluetoothAvailable = bluetoothAvailable,
-                    audioLevel = audioLevel,
-                    aiSpeaking = aiSpeaking,
-                    onAccept = {
-                        isAnswered = true
-                        if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
-                        sendCallActionBroadcast(ACTION_UI_ACCEPT, currentCallId)
-                    },
-                    onReject = {
-                        sendCallActionBroadcast(ACTION_UI_REJECT, currentCallId)
-                        finish()
-                    },
-                    onHangup = {
-                        sendCallActionBroadcast(ACTION_UI_HANGUP, currentCallId)
-                        finish()
-                    },
-                    onMinimize = {
+            // 显式注入深色主题，彻底修复此前未包裹 ProvideRingTheme 导致内部卡片回退成浅色白底白字的配色 Bug
+            ProvideRingTheme(appearance = RingAppearanceConfig(themeMode = RingThemeMode.DARK)) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = LiquidColors.AccentSky,
+                        onPrimary = Color.White,
+                        surface = LiquidColors.CanvasElevated,
+                        onSurface = LiquidColors.TextPrimary,
+                    )
+                ) {
+                    // 通话中按返回键自动缩入顶部灵动岛，而不是误挂断
+                    BackHandler(enabled = isAnswered) {
                         minimizeToDynamicIsland()
-                    },
-                    onToggleMute = {
-                        val nextMuted = !isMuted
-                        isMuted = nextMuted
-                        sendBroadcast(
-                            Intent(ACTION_UI_TOGGLE_MUTE).apply {
-                                setPackage(packageName)
-                                putExtra(EXTRA_CALL_ID, currentCallId)
-                                putExtra(EXTRA_MUTED, nextMuted)
-                            }
-                        )
-                    },
-                    onSelectRoute = { route ->
-                        sendBroadcast(
-                            Intent(ACTION_UI_SET_AUDIO_ROUTE).apply {
-                                setPackage(packageName)
-                                putExtra(EXTRA_CALL_ID, currentCallId)
-                                putExtra(EXTRA_AUDIO_ROUTE, route)
-                            }
-                        )
-                    },
-                )
+                    }
+
+                    IncomingCallScreen(
+                        callerName = callerName,
+                        mode = callMode,
+                        greetingText = greetingText,
+                        latestSubtitle = latestSubtitle,
+                        isAnswered = isAnswered,
+                        connectedAtMs = connectedAtMs,
+                        isMuted = isMuted,
+                        activeRoute = activeRoute,
+                        bluetoothAvailable = bluetoothAvailable,
+                        audioLevel = audioLevel,
+                        aiSpeaking = aiSpeaking,
+                        onAccept = {
+                            isAnswered = true
+                            if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
+                            sendCallActionBroadcast(ACTION_UI_ACCEPT, currentCallId)
+                        },
+                        onReject = {
+                            sendCallActionBroadcast(ACTION_UI_REJECT, currentCallId)
+                            finish()
+                        },
+                        onHangup = {
+                            sendCallActionBroadcast(ACTION_UI_HANGUP, currentCallId)
+                            finish()
+                        },
+                        onMinimize = {
+                            minimizeToDynamicIsland()
+                        },
+                        onToggleMute = {
+                            val nextMuted = !isMuted
+                            isMuted = nextMuted
+                            sendBroadcast(
+                                Intent(ACTION_UI_TOGGLE_MUTE).apply {
+                                    setPackage(packageName)
+                                    putExtra(EXTRA_CALL_ID, currentCallId)
+                                    putExtra(EXTRA_MUTED, nextMuted)
+                                }
+                            )
+                        },
+                        onSelectRoute = { route ->
+                            sendBroadcast(
+                                Intent(ACTION_UI_SET_AUDIO_ROUTE).apply {
+                                    setPackage(packageName)
+                                    putExtra(EXTRA_CALL_ID, currentCallId)
+                                    putExtra(EXTRA_AUDIO_ROUTE, route)
+                                }
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -463,7 +473,7 @@ private fun IncomingCallScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = callerName.take(1).ifBlank { "念" },
+                            text = callerName.take(1).ifBlank { "M" },
                             color = Color.White,
                             fontSize = 38.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -516,7 +526,7 @@ private fun IncomingCallScreen(
                     isAnswered && isMuted -> "麦克风已静音，对方暂时听不到你的声音"
                     isAnswered && latestSubtitle.isNotBlank() -> latestSubtitle
                     isAnswered -> "已接通，可以直接开口说话，支持随时打断"
-                    else -> greetingText.ifBlank { "云端念念正在呼叫你..." }
+                    else -> greetingText.ifBlank { "云端语音通话呼叫中..." }
                 }
                 val captionScroll = rememberScrollState()
                 LaunchedEffect(captionText) {
@@ -526,8 +536,10 @@ private fun IncomingCallScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 76.dp, max = 180.dp),
-                    cornerRadius = 22.dp,
-                    borderAlpha = 0.20f,
+                    cornerRadius = 18.dp,
+                    tintColor = LiquidColors.CanvasElevated,
+                    opacityOverride = 0.86f,
+                    borderAlpha = 0.16f,
                 ) {
                     Box(
                         modifier = Modifier
@@ -580,8 +592,10 @@ private fun IncomingCallScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp),
-                    cornerRadius = 32.dp,
-                    borderAlpha = 0.22f,
+                    cornerRadius = 24.dp,
+                    tintColor = LiquidColors.CanvasElevated,
+                    opacityOverride = 0.86f,
+                    borderAlpha = 0.18f,
                 ) {
                     Column(
                         modifier = Modifier

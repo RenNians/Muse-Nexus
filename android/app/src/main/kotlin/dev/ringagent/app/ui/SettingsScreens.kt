@@ -1,6 +1,7 @@
 package dev.ringagent.app.ui
 
 import android.os.Build
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -177,7 +178,7 @@ fun SettingsHomeScreen(
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = buildString {
-                                append("v0.4.0-beta · ")
+                                append("v0.5.0-beta · ")
                                 append(if (museOnline) "官方通道在线" else if (ui.museUi.isPaired) "已配对" else "未配对")
                                 if (bridgeOnline) append(" · 桥接在线")
                             },
@@ -516,7 +517,7 @@ private fun AppearanceSubContent(
                     onClick = actions.onPickWallpaper,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                    colors = RingPrimaryButtonColors(),
                 ) {
                     Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
@@ -526,6 +527,7 @@ private fun AppearanceSubContent(
                     OutlinedButton(
                         onClick = actions.onClearWallpaper,
                         shape = RoundedCornerShape(10.dp),
+                        border = RingOutlinedButtonBorder(),
                         colors = OutlinedButtonDefaultsColor(),
                     ) {
                         Text("恢复默认", fontSize = 13.sp)
@@ -633,6 +635,7 @@ private fun DynamicIslandSubContent(
                     onClick = actions.onOpenFullScreenPermission,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
                     colors = OutlinedButtonDefaultsColor(),
                 ) {
                     Text("全屏来电权限", fontSize = 12.5.sp)
@@ -764,7 +767,7 @@ private fun ConnectionSubContent(
                     onClick = actions.onSaveMuseSdkToken,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                    colors = RingPrimaryButtonColors(),
                 ) {
                     Text("保存 Token", fontSize = 13.sp)
                 }
@@ -777,6 +780,7 @@ private fun ConnectionSubContent(
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (museUi.isPairingWindowOpen) theme.accentAmber else Color(0xFF5856D6),
+                        contentColor = Color.White,
                     ),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.BluetoothSearching, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -795,6 +799,7 @@ private fun ConnectionSubContent(
                 OutlinedButton(
                     onClick = actions.onUnpairMuse,
                     shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
                     colors = OutlinedButtonDefaultsColor(),
                 ) {
                     Text("解除设备配对", fontSize = 12.5.sp)
@@ -825,6 +830,12 @@ private fun ConnectionSubContent(
                     fontSize = 12.sp,
                 )
             }
+            Text(
+                text = "日常对话、官方语音通话、常驻灵动岛与设备技能均直连官方通道，无需配置此项；仅在使用自定义第三方音色时才需连接自建桥接服务。",
+                color = theme.textSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
             OutlinedTextField(
                 value = ui.wsUrl,
                 onValueChange = actions.onWsUrlChange,
@@ -857,16 +868,17 @@ private fun ConnectionSubContent(
                     onClick = actions.onConnectBridge,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                    colors = RingPrimaryButtonColors(),
                 ) {
-                    Text("连接并保活", fontSize = 13.sp)
+                    Text("连接桥接", fontSize = 13.sp)
                 }
                 OutlinedButton(
                     onClick = actions.onDisconnectBridge,
                     shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
                     colors = OutlinedButtonDefaultsColor(),
                 ) {
-                    Text("断开", fontSize = 13.sp)
+                    Text("断开桥接", fontSize = 13.sp)
                 }
             }
         }
@@ -894,7 +906,7 @@ private fun VoiceAndWakeSubContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(theme.divider.copy(alpha = 0.45f))
+                    .background(if (theme.isDark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA))
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -958,7 +970,7 @@ private fun VoiceAndWakeSubContent(
                     onClick = actions.onStartMuseDirectCall,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                    colors = RingPrimaryButtonColors(),
                 ) {
                     Text("发起语音通话", fontSize = 12.5.sp)
                 }
@@ -966,6 +978,7 @@ private fun VoiceAndWakeSubContent(
                     onClick = actions.onOpenDefaultAssistantSettings,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
                     colors = OutlinedButtonDefaultsColor(),
                 ) {
                     Text("默认数字助理", fontSize = 12.5.sp)
@@ -1011,6 +1024,9 @@ private fun VoiceAndWakeSubContent(
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (ui.isRecordingVp) theme.accentRed else theme.accentPrimary,
+                        contentColor = Color.White,
+                        disabledContainerColor = theme.divider.copy(alpha = 0.55f),
+                        disabledContentColor = theme.textMuted,
                     ),
                 ) {
                     Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -1028,6 +1044,7 @@ private fun VoiceAndWakeSubContent(
                     onClick = actions.onRefreshVoiceprint,
                     enabled = !ui.isRecordingVp && !ui.isProcessingVp,
                     shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
                     colors = OutlinedButtonDefaultsColor(),
                 ) {
                     Text("刷新", fontSize = 12.5.sp)
@@ -1037,6 +1054,7 @@ private fun VoiceAndWakeSubContent(
                         onClick = actions.onClearVoiceprint,
                         enabled = !ui.isRecordingVp && !ui.isProcessingVp,
                         shape = RoundedCornerShape(10.dp),
+                        border = RingOutlinedButtonBorder(),
                         colors = OutlinedButtonDefaultsColor(),
                     ) {
                         Text("清空", fontSize = 12.5.sp)
@@ -1225,7 +1243,7 @@ private fun RootGuardSubContent(
                 onClick = actions.onApplyRootGuard,
                 enabled = rootAvailable && !ui.rootRunning,
                 shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                colors = RingPrimaryButtonColors(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(if (ui.rootRunning) "正在应用规则..." else "一键配置后台保活与权限规则", fontSize = 13.sp)
@@ -1263,6 +1281,7 @@ private fun RootGuardSubContent(
             OutlinedButton(
                 onClick = onReplayOnboarding,
                 shape = RoundedCornerShape(10.dp),
+                border = RingOutlinedButtonBorder(),
                 colors = OutlinedButtonDefaultsColor(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -1477,16 +1496,41 @@ private fun LabeledSlider(
 }
 
 @Composable
-private fun RingSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = Color.White,
-    checkedTrackColor = LocalRingTheme.current.accentEmerald,
-    uncheckedThumbColor = Color.White,
-    uncheckedTrackColor = LocalRingTheme.current.divider,
+private fun RingSwitchColors(): androidx.compose.material3.SwitchColors {
+    val theme = LocalRingTheme.current
+    return SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        checkedTrackColor = theme.accentEmerald,
+        checkedBorderColor = Color.Transparent,
+        uncheckedThumbColor = Color.White,
+        uncheckedTrackColor = if (theme.isDark) Color(0xFF39393D) else Color(0xFFD1D1D6),
+        uncheckedBorderColor = Color.Transparent,
+        disabledCheckedThumbColor = Color.White.copy(alpha = 0.7f),
+        disabledCheckedTrackColor = theme.accentEmerald.copy(alpha = 0.35f),
+        disabledUncheckedThumbColor = Color.White.copy(alpha = 0.7f),
+        disabledUncheckedTrackColor = if (theme.isDark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
+        disabledUncheckedBorderColor = Color.Transparent,
+    )
+}
+
+@Composable
+private fun RingPrimaryButtonColors() = ButtonDefaults.buttonColors(
+    containerColor = LocalRingTheme.current.accentPrimary,
+    contentColor = Color.White,
+    disabledContainerColor = LocalRingTheme.current.divider.copy(alpha = 0.55f),
+    disabledContentColor = LocalRingTheme.current.textMuted,
+)
+
+@Composable
+private fun RingOutlinedButtonBorder(): BorderStroke = BorderStroke(
+    width = 0.8.dp,
+    color = if (LocalRingTheme.current.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8),
 )
 
 @Composable
 private fun OutlinedButtonDefaultsColor() = ButtonDefaults.outlinedButtonColors(
     contentColor = LocalRingTheme.current.textPrimary,
+    disabledContentColor = LocalRingTheme.current.textMuted,
 )
 
 @Composable
@@ -1494,7 +1538,7 @@ private fun RingTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = LocalRingTheme.current.textPrimary,
     unfocusedTextColor = LocalRingTheme.current.textPrimary,
     focusedBorderColor = LocalRingTheme.current.accentPrimary,
-    unfocusedBorderColor = LocalRingTheme.current.divider,
+    unfocusedBorderColor = if (LocalRingTheme.current.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8),
     focusedLabelColor = LocalRingTheme.current.accentPrimary,
     unfocusedLabelColor = LocalRingTheme.current.textSecondary,
     cursorColor = LocalRingTheme.current.accentPrimary,

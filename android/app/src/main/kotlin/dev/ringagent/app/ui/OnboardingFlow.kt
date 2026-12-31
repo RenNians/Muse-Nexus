@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -167,6 +168,7 @@ fun OnboardingFlow(
                 OutlinedButton(
                     onClick = { step -= 1 },
                     shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.8.dp, if (theme.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8)),
                     modifier = Modifier.height(46.dp),
                 ) {
                     Text("上一步", color = theme.textPrimary, fontSize = 14.sp)
@@ -177,7 +179,10 @@ fun OnboardingFlow(
                     if (step < totalSteps - 1) step += 1 else onFinish()
                 },
                 shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = theme.accentPrimary,
+                    contentColor = Color.White,
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .height(46.dp),
@@ -237,14 +242,21 @@ private fun StepWelcomeAndTheme(
                     onClick = actions.onPickWallpaper,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = theme.accentPrimary,
+                        contentColor = Color.White,
+                    ),
                 ) {
                     Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(if (cfg.hasWallpaper) "更换相册壁纸" else "选择自定义壁纸", fontSize = 13.sp)
                 }
                 if (cfg.hasWallpaper) {
-                    OutlinedButton(onClick = actions.onClearWallpaper, shape = RoundedCornerShape(10.dp)) {
+                    OutlinedButton(
+                        onClick = actions.onClearWallpaper,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.8.dp, if (theme.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8)),
+                    ) {
                         Text("恢复默认", color = theme.textPrimary, fontSize = 13.sp)
                     }
                 }
@@ -294,7 +306,10 @@ private fun StepConnectBrain(
                         focusedTextColor = theme.textPrimary,
                         unfocusedTextColor = theme.textPrimary,
                         focusedBorderColor = theme.accentPrimary,
-                        unfocusedBorderColor = theme.divider,
+                        unfocusedBorderColor = if (theme.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8),
+                        focusedLabelColor = theme.accentPrimary,
+                        unfocusedLabelColor = theme.textSecondary,
+                        cursorColor = theme.accentPrimary,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -303,7 +318,10 @@ private fun StepConnectBrain(
                         onClick = actions.onSaveMuseSdkToken,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = theme.accentPrimary,
+                            contentColor = Color.White,
+                        ),
                     ) {
                         Text("保存 Token", fontSize = 13.sp)
                     }
@@ -311,7 +329,10 @@ private fun StepConnectBrain(
                         onClick = { actions.onStartMuseBlePairing(false) },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5856D6)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF5856D6),
+                            contentColor = Color.White,
+                        ),
                     ) {
                         Text("开启蓝牙配对", fontSize = 13.sp)
                     }
@@ -406,6 +427,10 @@ private fun StepTryDynamicIsland(
                 Button(
                     onClick = actions.onOpenOverlayPermission,
                     shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = theme.accentAmber,
+                        contentColor = Color.White,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("请先授予悬浮窗权限")
@@ -415,7 +440,10 @@ private fun StepTryDynamicIsland(
             Button(
                 onClick = actions.onDemoIslandMessage,
                 shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = theme.accentPrimary,
+                    contentColor = Color.White,
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp),
@@ -427,6 +455,7 @@ private fun StepTryDynamicIsland(
             OutlinedButton(
                 onClick = actions.onDemoIslandCall,
                 shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(0.8.dp, if (theme.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(42.dp),

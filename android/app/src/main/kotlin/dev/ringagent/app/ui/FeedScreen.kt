@@ -375,6 +375,8 @@ fun FeedScreen(
             onDismissRequest = { detailItem = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = theme.canvasElevated,
+            contentColor = theme.textPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.45f),
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
         ) {
             Column(

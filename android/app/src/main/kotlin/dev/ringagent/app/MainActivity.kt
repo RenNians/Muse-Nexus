@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -112,8 +113,42 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val ringColorScheme = if (appearance.isDark) {
+                darkColorScheme(
+                    primary = Color(0xFF0A84FF),
+                    onPrimary = Color.White,
+                    secondary = Color(0xFF30D158),
+                    onSecondary = Color.White,
+                    background = Color(0xFF000000),
+                    onBackground = Color(0xFFF5F5F7),
+                    surface = Color(0xFF1C1C1E),
+                    onSurface = Color(0xFFF5F5F7),
+                    surfaceVariant = Color(0xFF2C2C2E),
+                    onSurfaceVariant = Color(0xFF98989F),
+                    outline = Color(0xFF48484A),
+                    error = Color(0xFFFF453A),
+                    onError = Color.White,
+                )
+            } else {
+                lightColorScheme(
+                    primary = Color(0xFF007AFF),
+                    onPrimary = Color.White,
+                    secondary = Color(0xFF34C759),
+                    onSecondary = Color.White,
+                    background = Color(0xFFF2F2F7),
+                    onBackground = Color(0xFF1C1C1E),
+                    surface = Color(0xFFFFFFFF),
+                    onSurface = Color(0xFF1C1C1E),
+                    surfaceVariant = Color(0xFFE5E5EA),
+                    onSurfaceVariant = Color(0xFF6C6C70),
+                    outline = Color(0xFFC6C6C8),
+                    error = Color(0xFFFF3B30),
+                    onError = Color.White,
+                )
+            }
+
             MaterialTheme(
-                colorScheme = if (appearance.isDark) darkColorScheme() else lightColorScheme()
+                colorScheme = ringColorScheme
             ) {
                 val connectionState by RingAgentForegroundService.connectionState.collectAsState()
                 val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
@@ -209,6 +244,13 @@ class MainActivity : ComponentActivity() {
                     museController.refreshState()
                     if (museController.uiState.value.isPaired) {
                         museController.ensureLinkRunning()
+                    }
+                    // 零 VPS 自动拉起核心服务：官方已配对 / 开启灵动岛常驻 / 开启离线唤醒均无需连接 VPS 即可独立工作
+                    if (museController.uiState.value.isPaired ||
+                        AppearanceStore.state.value.islandPersistentIdle ||
+                        wakeWordController.isEnabled()
+                    ) {
+                        ensureCoreServiceRunning()
                     }
                     rootStatus = RootGuardManager.checkRootStatus()
                 }
@@ -446,7 +488,13 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onUpdateAppearance = { transform ->
+                        val prevPersistent = AppearanceStore.state.value.islandPersistentIdle
                         AppearanceStore.update(this, transform)
+                        val updatedPersistent = AppearanceStore.state.value.islandPersistentIdle
+                        // 开启灵动岛常驻胶囊时立刻拉起核心前台服务，完全不依赖 VPS 桥接
+                        if (updatedPersistent && (!prevPersistent || hasOverlayPermission)) {
+                            ensureCoreServiceRunning()
+                        }
                     },
                     onPickWallpaper = {
                         pickWallpaperLauncher.launch("image/*")
@@ -574,9 +622,10 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onDisconnectBridge = {
+                        // 仅断开可选 VPS 桥接，保留官方 Muse 通道与常驻灵动岛
                         startService(
                             Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_STOP
+                                action = RingAgentForegroundService.ACTION_DISCONNECT_BRIDGE
                             }
                         )
                     },
@@ -643,10 +692,29 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        val prevOverlay = hasOverlayPermission
         hasOverlayPermission = Settings.canDrawOverlays(this)
         hasNotificationListenerPermission = NotificationManagerCompat
             .getEnabledListenerPackages(this)
             .contains(packageName)
+        // 若刚授予悬浮窗权限返回，或已开启灵动岛常驻/官方配对，立刻同步核心服务以秒出灵动岛
+        if ((hasOverlayPermission && !prevOverlay) ||
+            AppearanceStore.state.value.islandPersistentIdle ||
+            MuseGadgetController.getInstance(this).uiState.value.isPaired
+        ) {
+            ensureCoreServiceRunning()
+        }
+    }
+
+    private fun ensureCoreServiceRunning() {
+        runCatching {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, RingAgentForegroundService::class.java).apply {
+                    action = RingAgentForegroundService.ACTION_ENSURE_CORE
+                },
+            )
+        }
     }
 
     override fun onPause() {
