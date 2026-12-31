@@ -48,7 +48,7 @@ import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -353,7 +353,7 @@ private fun IncomingCallScreen(
         label = "pulseScale",
     )
 
-    LiquidGlassBackground(warmAccent = mode == "alarm_wakeup") {
+    LiquidGlassBackground(warmAccent = mode == "alarm_wakeup", forceDark = true) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -609,7 +609,7 @@ private fun IncomingCallScreen(
                                 onClick = { onSelectRoute(IncomingCallActivity.ROUTE_EARPIECE) },
                             )
                             LiquidCircleAction(
-                                icon = Icons.Rounded.VolumeUp,
+                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
                                 label = "免提",
                                 active = activeRoute == IncomingCallActivity.ROUTE_SPEAKER,
                                 size = 58.dp,

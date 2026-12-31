@@ -211,11 +211,16 @@ class FileTransferManager(context: Context) {
             }
 
             Log.i(TAG, "Saved file ${req.fileName} -> $savedTarget")
+            RingChatAndFeedStore.recordFeed(
+                category = FeedCategory.FILE,
+                title = "已保存文件：${req.fileName}",
+                detail = "${formatByteSize(req.sizeBytes)} · 已存入 $savedTarget",
+            )
             DynamicIslandController.showAlert(
                 title = "已保存：${req.fileName}",
                 message = req.caption?.takeIf { it.isNotBlank() } ?: "已存入 $savedTarget",
                 accentHex = 0xFF34D399L,
-                durationMs = 5_000L,
+                durationMs = 5_500L,
             )
         }.onFailure { err ->
             Log.e(TAG, "File transfer failed: ${err.message}", err)

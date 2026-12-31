@@ -120,6 +120,8 @@ class RingAgentForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AppearanceStore.init(this)
+        RingChatAndFeedStore.init(this)
         callRinger = CallRinger(this)
         callAudioRouter = CallAudioRouter(this)
         museController = MuseGadgetController.getInstance(this)
@@ -140,6 +142,18 @@ class RingAgentForegroundService : Service() {
             },
             onRejectFile = { transferId ->
                 fileTransferManager.rejectTransfer(transferId)
+            },
+            onOpenAppChat = {
+                runCatching {
+                    startActivity(
+                        Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        }
+                    )
+                }
+            },
+            onQuickCall = {
+                triggerIslandVoiceWakeup("dynamic_island")
             },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
@@ -210,12 +224,11 @@ class RingAgentForegroundService : Service() {
             }
             ACTION_PREVIEW_DYNAMIC_ISLAND -> {
                 startForegroundNotification("灵响通道：${connectionStateLabel(_connectionState.value)}")
-                DynamicIslandController.showAlert(
-                    title = "灵动岛胶囊已就绪",
-                    message = "通话切到后台时会自动收起成顶部实时波形胶囊，点击即可展开控制",
-                    accentHex = 0xFF38BDF8L,
-                    durationMs = 5_000L,
-                )
+                when (intent.getStringExtra(EXTRA_DEMO_KIND)) {
+                    "call" -> DynamicIslandController.showDemoCall()
+                    "file" -> DynamicIslandController.showDemoFile()
+                    else -> DynamicIslandController.showDemoMessage()
+                }
             }
             ACTION_WAKEUP_TO_ISLAND -> {
                 val source = intent.getStringExtra(EXTRA_WAKEUP_SOURCE).orEmpty().ifBlank { "shortcut" }
@@ -634,6 +647,31 @@ class RingAgentForegroundService : Service() {
     }
 
     private fun cleanupActiveCall() {
+        val endedCaller = currentInvite?.callerName?.ifBlank { "念念" } ?: "念念"
+        val endedConnectedAt = callConnectedAtMs
+        val endedSubtitle = latestCallSubtitle
+        if (endedConnectedAt > 0L) {
+            val sec = ((System.currentTimeMillis() - endedConnectedAt) / 1000L).coerceAtLeast(1L)
+            val durationLabel = String.format("%02d:%02d", sec / 60L, sec % 60L)
+            val summary = if (endedSubtitle.isNotBlank()) {
+                "通话时长 $durationLabel · $endedSubtitle"
+            } else {
+                "实时语音通话已结束 · 时长 $durationLabel"
+            }
+            RingChatAndFeedStore.recordFeed(
+                category = FeedCategory.CALL,
+                title = "与 $endedCaller 语音通话（$durationLabel）",
+                detail = summary.take(120),
+            )
+            RingChatAndFeedStore.appendMessage(
+                ChatUiMessage(
+                    id = "call_log_${System.currentTimeMillis()}",
+                    role = ChatRole.SYSTEM,
+                    text = "语音通话已结束 · 时长 $durationLabel",
+                    badge = "通话记录",
+                )
+            )
+        }
         currentCallId = null
         currentInvite = null
         callConnectedAtMs = 0L
@@ -824,6 +862,7 @@ class RingAgentForegroundService : Service() {
         const val ACTION_SYNC_WAKEWORD = "dev.ringagent.service.SYNC_WAKEWORD"
 
         const val EXTRA_WAKEUP_SOURCE = "extra_wakeup_source"
+        const val EXTRA_DEMO_KIND = "extra_demo_kind"
 
         const val EXTRA_WS_URL = "extra_ws_url"
         const val EXTRA_DEVICE_ID = "extra_device_id"

@@ -12,8 +12,8 @@ android {
         applicationId = "dev.ringagent.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.4.0-butler"
+        versionCode = 4
+        versionName = "0.2.0-beta"
     }
 
     buildFeatures {

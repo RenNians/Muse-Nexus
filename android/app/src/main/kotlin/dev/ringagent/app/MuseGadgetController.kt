@@ -11,6 +11,8 @@ import android.util.Log
 import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.ble.AndroidBlePairingServer
+import jp.nuits.muse.protocol.ChatMessage
+import jp.nuits.muse.protocol.ChatReply
 import jp.nuits.muse.protocol.Command
 import jp.nuits.muse.protocol.DeviceDescription
 import jp.nuits.muse.protocol.GadgetService
@@ -23,6 +25,7 @@ import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.ServiceEvent
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
+import jp.nuits.muse.protocol.sendAndWait
 import jp.nuits.muse.protocol.sendChat
 import jp.nuits.muse.protocol.withCallSession
 import kotlinx.coroutines.CancellationException
@@ -442,6 +445,50 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     /**
+     * 通过官方 Noise XX 加密通道向云端真·念念发送文字消息，并流式接收她的真实回复。
+     * 严格遵守「单一云端大脑」原则：绝不走本地模型，100% 与云端念念记忆同步。
+     */
+    suspend fun sendTextChatToMuse(
+        messageText: String,
+        onPartialReply: (String) -> Unit = {},
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmed = messageText.trim()
+        if (trimmed.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("消息内容不能为空"))
+        }
+        val pairing = store.loadPairing()
+            ?: return@withContext Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对，请先在「设置 → 连接与配对」完成配对"))
+
+        runCatching {
+            val targetVmId = _uiState.value.connectedVmId
+                ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+            val result = store.withCallSession(targetVmId) { link ->
+                link.sendAndWait(
+                    message = ChatMessage.Text(text = trimmed),
+                    onEvent = { ev ->
+                        if (ev is ChatReply) {
+                            val partial = ev.text.ifBlank { ev.streamed }
+                            if (partial.isNotBlank()) {
+                                onPartialReply(partial)
+                            }
+                        }
+                    },
+                )
+            }
+            val finalReply = result.reply?.trim().orEmpty().ifBlank {
+                result.replies.joinToString("\n") { it.text }.trim()
+            }
+            if (finalReply.isNotBlank()) {
+                finalReply
+            } else if (result.problem != null) {
+                throw IllegalStateException("云端念念回复异常：${result.problem}")
+            } else {
+                "（已送达云端念念，当前未返回文本回复）"
+            }
+        }
+    }
+
+    /**
      * 将白名单通知或快递取件码通过 Muse 官方加密通道异步转发给云端真·念念。
      * 所有敏感验证码在进入本方法前已由 PrivacyRedactor 拦截。
      */
@@ -454,6 +501,11 @@ class MuseGadgetController private constructor(context: Context) {
                 store.withCallSession(targetVmId) { link ->
                     link.sendChat(messageText)
                 }
+                RingChatAndFeedStore.recordFeed(
+                    category = FeedCategory.NOTIF,
+                    title = "已转发白名单通知给念念",
+                    detail = messageText.take(100),
+                )
                 Log.i(TAG, "Forwarded notification to Muse vm=$targetVmId len=${messageText.length}")
             }.onFailure { err ->
                 Log.w(TAG, "Failed to forward notification to Muse: ${err.message}")
@@ -490,14 +542,20 @@ class MuseGadgetController private constructor(context: Context) {
                 connectedVmId = event.vmId,
                 linkStatus = "正在连接真·念念容器...",
             )
-            is ServiceEvent.Registered -> current.copy(
-                connectedVmId = event.vmId,
-                museName = event.museName ?: "念念",
-                linkStatus = "已直连云端 ${event.museName ?: "念念"}（官方加密通道在线）",
-            )
-            is ServiceEvent.Disconnected -> current.copy(
-                linkStatus = "官方通道已断开（${event.outcome}），自动重连中...",
-            )
+            is ServiceEvent.Registered -> {
+                DynamicIslandController.updateOnlineStatus(true)
+                current.copy(
+                    connectedVmId = event.vmId,
+                    museName = event.museName ?: "念念",
+                    linkStatus = "已直连云端 ${event.museName ?: "念念"}（官方加密通道在线）",
+                )
+            }
+            is ServiceEvent.Disconnected -> {
+                DynamicIslandController.updateOnlineStatus(false)
+                current.copy(
+                    linkStatus = "官方通道已断开（${event.outcome}），自动重连中...",
+                )
+            }
             is ServiceEvent.CommandsOmitted -> current.copy(
                 linkStatus = "在线（部分指令未注册：${event.names.joinToString()}）",
             )

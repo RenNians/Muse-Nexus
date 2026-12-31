@@ -22,23 +22,27 @@
     <application
         android:allowBackup="false"
         android:label="@string/app_name"
+        android:theme="@style/Theme.RingAgent"
         android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:theme="@style/Theme.RingAgent"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- 全屏来电界面：允许锁屏展示并亮屏 -->
+        <!-- 全屏来电界面：允许锁屏展示并亮屏，禁用系统原生标题栏 -->
         <activity
             android:name="dev.ringagent.call.IncomingCallActivity"
             android:exported="false"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
+            android:theme="@style/Theme.RingAgent"
             android:turnScreenOn="true" />
 
         <!-- 透明数字助理与快捷键唤醒入口：直接拉起顶部灵动岛通话，无底部流光浮层 -->

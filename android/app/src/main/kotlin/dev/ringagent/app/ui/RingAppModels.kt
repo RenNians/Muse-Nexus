@@ -1,0 +1,104 @@
+package dev.ringagent.app.ui
+
+import dev.ringagent.app.ActivityFeedItem
+import dev.ringagent.app.ChatUiMessage
+import dev.ringagent.app.FileTransferSettings
+import dev.ringagent.app.LocalVoiceprintStatus
+import dev.ringagent.app.MuseSdkUiState
+import dev.ringagent.app.WhitelistAppPreset
+import dev.ringagent.call.RingAppearanceConfig
+import dev.ringagent.network.ConnectionState
+import dev.ringagent.root.RootStatus
+
+/** 方案 B 微信式底部三标签主导航枚举。 */
+enum class RingMainTab(val title: String) {
+    CHAT("对话"),
+    FEED("动态"),
+    SETTINGS("设置"),
+}
+
+/** 独立设置中心的二级子页面路由。 */
+enum class SettingsRoute(val title: String) {
+    APPEARANCE("外观与毛玻璃"),
+    DYNAMIC_ISLAND("灵动岛 2.0 与体验台"),
+    CONNECTION("连接与配对"),
+    VOICE_AND_WAKE("语音、唤醒与声纹锁"),
+    FILES_AND_NOTIFS("文件传输与通知白名单"),
+    ROOT_GUARD("Root 满血守护与引导"),
+}
+
+/** 全应用只读状态快照，供各页面纯声明式渲染。 */
+data class RingAppUiState(
+    val appearance: RingAppearanceConfig,
+    val connectionState: ConnectionState,
+    val museCallActive: Boolean,
+    val museUi: MuseSdkUiState,
+    val chatMessages: List<ChatUiMessage>,
+    val isSendingChat: Boolean,
+    val feedItems: List<ActivityFeedItem>,
+    val hasOverlayPermission: Boolean,
+    val hasNotificationListenerPermission: Boolean,
+    val callMode: String,
+    val fileSettings: FileTransferSettings,
+    val notifForwardEnabled: Boolean,
+    val notifWhitelist: Set<String>,
+    val notifStats: Pair<Int, Int>,
+    val kwsEnabled: Boolean,
+    val kwsScreenOnOnly: Boolean,
+    val rootStatus: RootStatus?,
+    val rootActionMsg: String,
+    val rootRunning: Boolean,
+    val rootForceUnmute: Boolean,
+    val museSdkTokenInput: String,
+    val museTokenHintMsg: String,
+    val wsUrl: String,
+    val deviceId: String,
+    val deviceToken: String,
+    val vpStatus: LocalVoiceprintStatus?,
+    val vpMessage: String,
+    val isRecordingVp: Boolean,
+    val isProcessingVp: Boolean,
+    val recordingSec: Float,
+)
+
+/** 全应用交互回调聚合，保持界面与底层服务职责清晰隔离。 */
+data class RingAppActions(
+    val onSendChatMessage: (String) -> Unit,
+    val onClearChat: () -> Unit,
+    val onClearFeed: () -> Unit,
+    val onStartMuseDirectCall: () -> Unit,
+    val onWakeupToIsland: () -> Unit,
+    val onUpdateAppearance: ((RingAppearanceConfig) -> RingAppearanceConfig) -> Unit,
+    val onPickWallpaper: () -> Unit,
+    val onClearWallpaper: () -> Unit,
+    val onCompleteOnboarding: () -> Unit,
+    val onDemoIslandMessage: () -> Unit,
+    val onDemoIslandCall: () -> Unit,
+    val onDemoIslandFile: () -> Unit,
+    val onOpenOverlayPermission: () -> Unit,
+    val onOpenFullScreenPermission: () -> Unit,
+    val onOpenNotifListenerSettings: () -> Unit,
+    val onOpenDefaultAssistantSettings: () -> Unit,
+    val onCallModeChange: (String) -> Unit,
+    val onFileSettingsChange: (FileTransferSettings) -> Unit,
+    val onToggleNotifForward: (Boolean) -> Unit,
+    val onToggleNotifPreset: (WhitelistAppPreset, Boolean) -> Unit,
+    val onToggleKws: (Boolean) -> Unit,
+    val onToggleKwsScreenOnOnly: (Boolean) -> Unit,
+    val onApplyRootGuard: () -> Unit,
+    val onToggleRootForceUnmute: (Boolean) -> Unit,
+    val onMuseSdkTokenInputChange: (String) -> Unit,
+    val onSaveMuseSdkToken: () -> Unit,
+    val onStartMuseBlePairing: (Boolean) -> Unit,
+    val onStopMuseBlePairing: () -> Unit,
+    val onUnpairMuse: () -> Unit,
+    val onWsUrlChange: (String) -> Unit,
+    val onDeviceIdChange: (String) -> Unit,
+    val onDeviceTokenChange: (String) -> Unit,
+    val onConnectBridge: () -> Unit,
+    val onDisconnectBridge: () -> Unit,
+    val onToggleVoiceprintRecord: () -> Unit,
+    val onToggleVoiceprintLock: (Boolean) -> Unit,
+    val onRefreshVoiceprint: () -> Unit,
+    val onClearVoiceprint: () -> Unit,
+)

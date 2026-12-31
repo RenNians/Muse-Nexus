@@ -110,6 +110,12 @@ class ButlerSkillExecutor(context: Context) {
             accentHex = hex,
             durationMs = clampedMs,
         )
+        RingChatAndFeedStore.recordFeed(
+            category = FeedCategory.SKILL,
+            title = "灵动岛提醒：${title.ifBlank { "念念提醒" }}",
+            detail = message.ifBlank { "有一条新提醒" },
+            accentHex = hex,
+        )
         return JSONObject()
             .put("status", "shown")
             .put("duration_sec", clampedMs / 1000L)
@@ -135,6 +141,12 @@ class ButlerSkillExecutor(context: Context) {
                 message = message.ifBlank { "念念已帮你设好系统闹钟" },
                 accentHex = 0xFF34D399L,
                 durationMs = 5_000L,
+            )
+            RingChatAndFeedStore.recordFeed(
+                category = FeedCategory.SKILL,
+                title = "已设系统闹钟 $timeLabel",
+                detail = message.ifBlank { "念念提醒闹钟" },
+                accentHex = 0xFF34D399L,
             )
             JSONObject().put("status", "scheduled").put("time", timeLabel).put("message", message)
         }.getOrElse { err ->
@@ -162,6 +174,11 @@ class ButlerSkillExecutor(context: Context) {
                 accentHex = 0xFF38BDF8L,
                 durationMs = 3_500L,
             )
+            RingChatAndFeedStore.recordFeed(
+                category = FeedCategory.SKILL,
+                title = "已打开应用：$raw",
+                detail = resolvedPkg,
+            )
             JSONObject().put("status", "launched").put("package", resolvedPkg)
         }.getOrElse { err ->
             JSONObject().put("status", "failed").put("error", err.message ?: "启动应用失败")
@@ -184,6 +201,12 @@ class ButlerSkillExecutor(context: Context) {
             message = text.take(80),
             accentHex = 0xFF34D399L,
             durationMs = 4_500L,
+        )
+        RingChatAndFeedStore.recordFeed(
+            category = FeedCategory.SKILL,
+            title = "已写入剪贴板",
+            detail = text.take(80),
+            accentHex = 0xFF34D399L,
         )
         return JSONObject().put("status", "copied").put("length", text.length)
     }
