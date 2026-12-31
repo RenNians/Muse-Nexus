@@ -14,6 +14,10 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -33,6 +37,7 @@ import dev.ringagent.protocol.CallTranscriptPayload
 import dev.ringagent.protocol.EventTypes
 import dev.ringagent.protocol.FileOfferPayload
 import dev.ringagent.protocol.RingProtocol
+import dev.ringagent.root.RootGuardManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +66,7 @@ class RingAgentForegroundService : Service() {
     private lateinit var callAudioRouter: CallAudioRouter
     private lateinit var museController: MuseGadgetController
     private lateinit var fileTransferManager: FileTransferManager
+    private lateinit var offlineWakeWord: OfflineWakeWordController
     private var dynamicIslandOverlay: DynamicIslandOverlay? = null
     private var callVoiceGate: OnDeviceCallVoiceGate? = null
 
@@ -118,6 +124,7 @@ class RingAgentForegroundService : Service() {
         callAudioRouter = CallAudioRouter(this)
         museController = MuseGadgetController.getInstance(this)
         fileTransferManager = FileTransferManager(this)
+        offlineWakeWord = OfflineWakeWordController(this)
         dynamicIslandOverlay = DynamicIslandOverlay(
             context = this,
             onReturnToCall = { reopenActiveCallUi() },
@@ -156,8 +163,9 @@ class RingAgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                startForegroundNotification("正在连接灵响通道...")
+                startForegroundNotification("正在连接灵响通道...", includeMicrophone = offlineWakeWord.isEnabled())
                 museController.ensureLinkRunning()
+                syncWakeWordListener()
                 val wsUrl = intent.getStringExtra(EXTRA_WS_URL).orEmpty()
                 val deviceId = intent.getStringExtra(EXTRA_DEVICE_ID).orEmpty()
                 val token = intent.getStringExtra(EXTRA_DEVICE_TOKEN).orEmpty()
@@ -172,6 +180,7 @@ class RingAgentForegroundService : Service() {
                 }
             }
             ACTION_STOP -> {
+                offlineWakeWord.stop()
                 cleanupActiveCall()
                 museController.stopLink()
                 socketClient.disconnect()
@@ -208,11 +217,26 @@ class RingAgentForegroundService : Service() {
                     durationMs = 5_000L,
                 )
             }
+            ACTION_WAKEUP_TO_ISLAND -> {
+                val source = intent.getStringExtra(EXTRA_WAKEUP_SOURCE).orEmpty().ifBlank { "shortcut" }
+                triggerIslandVoiceWakeup(source)
+            }
+            ACTION_HANGUP_ACTIVE_CALL -> {
+                handleHangup(currentCallId ?: "muse-direct")
+            }
+            ACTION_SYNC_WAKEWORD -> {
+                startForegroundNotification(
+                    "灵响通道：${connectionStateLabel(_connectionState.value)}",
+                    includeMicrophone = offlineWakeWord.isEnabled() || isMuseOfficialCallActive,
+                )
+                syncWakeWordListener()
+            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        offlineWakeWord.stop()
         cleanupActiveCall()
         dynamicIslandOverlay?.destroy()
         dynamicIslandOverlay = null
@@ -303,7 +327,10 @@ class RingAgentForegroundService : Service() {
         currentCallId = invite.callId
         currentInvite = invite
 
-        // 1. 立即响铃震动（无论是否弹窗或锁屏，确保必响）
+        // 1. 强力叫醒模式下若开启了 Root 防静音，先抬升闹钟音量；随后立即响铃震动
+        if (invite.mode == "alarm_wakeup") {
+            RootGuardManager.boostAlarmVolumeIfEnabled(this)
+        }
         callRinger.start(invite.mode)
 
         // 2. 短暂持有 WakeLock 点亮屏幕，适配 ColorOS 息屏唤醒
@@ -451,7 +478,12 @@ class RingAgentForegroundService : Service() {
     }
 
     /** 主动从灵响主界面直接拨打云端真·念念的官方原生语音电话。 */
-    private fun startMuseDirectVoiceCall(callerName: String, greetingText: String) {
+    private fun startMuseDirectVoiceCall(
+        callerName: String,
+        greetingText: String,
+        openCallUi: Boolean = true,
+        expandIsland: Boolean = false,
+    ) {
         val directCallId = "muse-direct-${System.currentTimeMillis()}"
         currentCallId = directCallId
         currentInvite = CallInvitePayload(
@@ -464,8 +496,47 @@ class RingAgentForegroundService : Service() {
             callId = directCallId,
             callerName = callerName,
             greetingText = greetingText,
-            openCallUi = true,
+            openCallUi = openCallUi,
+            expandIsland = expandIsland,
         )
+    }
+
+    /** 快捷键 / 磁贴 / 离线语音门卫触发：零打断直通顶部灵动岛通话胶囊（无边缘流光底栏）。 */
+    private fun triggerIslandVoiceWakeup(source: String) {
+        vibrateWakeupTick()
+        if (isMuseOfficialCallActive) {
+            DynamicIslandController.expandActiveCall()
+            return
+        }
+        val canDrawIsland = Settings.canDrawOverlays(this)
+        startMuseDirectVoiceCall(
+            callerName = museController.uiState.value.museName ?: "念念",
+            greetingText = "正在接通念念（$source）...",
+            openCallUi = !canDrawIsland,
+            expandIsland = canDrawIsland,
+        )
+    }
+
+    private fun syncWakeWordListener() {
+        if (offlineWakeWord.isEnabled() && !isMuseOfficialCallActive) {
+            offlineWakeWord.start { ev ->
+                triggerIslandVoiceWakeup(ev.keyword ?: ev.source)
+            }
+        } else {
+            offlineWakeWord.stop()
+        }
+    }
+
+    private fun vibrateWakeupTick() {
+        runCatching {
+            val effect = VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator?.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Vibrator::class.java)?.vibrate(effect)
+            }
+        }
     }
 
     /** 启动 Meta 官方 Muse Gadget SDK 双向 Opus 实时语音通话，并同步更新原生来电界面字幕与音频路由。 */
@@ -474,7 +545,9 @@ class RingAgentForegroundService : Service() {
         callerName: String,
         greetingText: String,
         openCallUi: Boolean,
+        expandIsland: Boolean = false,
     ) {
+        offlineWakeWord.pauseForCall()
         isMuseOfficialCallActive = true
         _museCallActive.value = true
         callConnectedAtMs = System.currentTimeMillis()
@@ -485,7 +558,11 @@ class RingAgentForegroundService : Service() {
             connectedAtMs = callConnectedAtMs,
             initialSubtitle = latestCallSubtitle,
         )
-        DynamicIslandController.onCallUiVisibilityChanged(inForeground = openCallUi)
+        if (expandIsland && !openCallUi) {
+            DynamicIslandController.expandActiveCall()
+        } else {
+            DynamicIslandController.onCallUiVisibilityChanged(inForeground = openCallUi)
+        }
         callAudioRouter.startCallAudio()
         startForegroundNotification("正在与 $callerName 进行 Muse 官方通话", includeMicrophone = true)
 
@@ -578,8 +655,12 @@ class RingAgentForegroundService : Service() {
         if (_connectionState.value == ConnectionState.DISCONNECTED && !museController.uiState.value.isPaired) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else if (wasMuseOfficial) {
-            startForegroundNotification("灵响通道：${connectionStateLabel(_connectionState.value)}", includeMicrophone = false)
+            startForegroundNotification(
+                "灵响通道：${connectionStateLabel(_connectionState.value)}",
+                includeMicrophone = offlineWakeWord.isEnabled(),
+            )
         }
+        offlineWakeWord.resumeAfterCall()
         sendBroadcast(
             Intent(IncomingCallActivity.ACTION_SERVICE_CALL_ENDED).apply {
                 setPackage(packageName)
@@ -738,6 +819,11 @@ class RingAgentForegroundService : Service() {
         const val ACTION_NOTIF_REJECT = "dev.ringagent.service.NOTIF_REJECT"
         const val ACTION_START_MUSE_DIRECT_CALL = "dev.ringagent.service.START_MUSE_DIRECT_CALL"
         const val ACTION_PREVIEW_DYNAMIC_ISLAND = "dev.ringagent.service.PREVIEW_DYNAMIC_ISLAND"
+        const val ACTION_WAKEUP_TO_ISLAND = "dev.ringagent.service.WAKEUP_TO_ISLAND"
+        const val ACTION_HANGUP_ACTIVE_CALL = "dev.ringagent.service.HANGUP_ACTIVE_CALL"
+        const val ACTION_SYNC_WAKEWORD = "dev.ringagent.service.SYNC_WAKEWORD"
+
+        const val EXTRA_WAKEUP_SOURCE = "extra_wakeup_source"
 
         const val EXTRA_WS_URL = "extra_ws_url"
         const val EXTRA_DEVICE_ID = "extra_device_id"

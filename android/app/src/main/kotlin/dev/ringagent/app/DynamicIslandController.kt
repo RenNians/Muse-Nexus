@@ -140,6 +140,15 @@ object DynamicIslandController {
         }
     }
 
+    /** 快捷唤醒直通灵动岛时直接以展开态弹出顶部通话胶囊。 */
+    fun expandActiveCall() {
+        val current = activeCall ?: return
+        val next = current.copy(expanded = true)
+        activeCall = next
+        callUiInForeground = false
+        _state.value = next
+    }
+
     /** 在顶部灵动岛展示一条短时提醒胶囊，到期后自动隐身或退回通话胶囊。 */
     fun showAlert(
         title: String,

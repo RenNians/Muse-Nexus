@@ -41,6 +41,35 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
 
+        <!-- 透明数字助理与快捷键唤醒入口：直接拉起顶部灵动岛通话，无底部流光浮层 -->
+        <activity
+            android:name=".AssistantWakeupActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 下拉控制中心一键磁贴：点击即在顶部灵动岛唤醒念念语音通话 -->
+        <service
+            android:name=".RingWakeupTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_btn_speak_now"
+            android:label="呼叫念念"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- 前台长连接保活与通话收音服务 -->
         <service
             android:name=".RingAgentForegroundService"

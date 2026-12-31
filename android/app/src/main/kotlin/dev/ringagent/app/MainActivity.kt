@@ -48,7 +48,9 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MarkEmailRead
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -86,6 +88,8 @@ import dev.ringagent.call.LiquidGlassBackground
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LiquidStatusPill
 import dev.ringagent.network.ConnectionState
+import dev.ringagent.root.RootGuardManager
+import dev.ringagent.root.RootStatus
 import kotlinx.coroutines.launch
 
 /**
@@ -135,6 +139,7 @@ class MainActivity : ComponentActivity() {
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
         val fileTransferManager = FileTransferManager(this)
+        val wakeWordController = OfflineWakeWordController(this)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -160,6 +165,12 @@ class MainActivity : ComponentActivity() {
                 var notifForwardEnabled by remember { mutableStateOf(NotificationForwardingStore.isEnabled(this)) }
                 var notifWhitelist by remember { mutableStateOf(NotificationForwardingStore.getWhitelist(this)) }
                 var notifStats by remember { mutableStateOf(NotificationForwardingStore.getStats(this)) }
+                var kwsEnabled by remember { mutableStateOf(wakeWordController.isEnabled()) }
+                var kwsScreenOnOnly by remember { mutableStateOf(wakeWordController.isScreenOnOnly()) }
+                var rootStatus by remember { mutableStateOf<RootStatus?>(null) }
+                var rootActionMsg by remember { mutableStateOf("") }
+                var rootRunning by remember { mutableStateOf(false) }
+                var rootForceUnmute by remember { mutableStateOf(RootGuardManager.isForceUnmuteAlarmEnabled(this)) }
 
                 // 手机端本地声纹锁状态
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
@@ -212,6 +223,7 @@ class MainActivity : ComponentActivity() {
                     if (museController.uiState.value.isPaired) {
                         museController.ensureLinkRunning()
                     }
+                    rootStatus = RootGuardManager.checkRootStatus()
                 }
 
                 RingAgentHomeScreen(
@@ -225,6 +237,12 @@ class MainActivity : ComponentActivity() {
                     notifForwardEnabled = notifForwardEnabled,
                     notifWhitelist = notifWhitelist,
                     notifStats = notifStats,
+                    kwsEnabled = kwsEnabled,
+                    kwsScreenOnOnly = kwsScreenOnOnly,
+                    rootStatus = rootStatus,
+                    rootActionMsg = rootActionMsg,
+                    rootRunning = rootRunning,
+                    rootForceUnmute = rootForceUnmute,
                     museSdkTokenInput = museSdkTokenInput,
                     museTokenHintMsg = museTokenHintMsg,
                     wsUrl = wsUrl,
@@ -255,6 +273,54 @@ class MainActivity : ComponentActivity() {
                         runCatching {
                             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                         }
+                    },
+                    onToggleKws = { enabled ->
+                        kwsEnabled = enabled
+                        wakeWordController.setEnabled(enabled)
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, RingAgentForegroundService::class.java).apply {
+                                action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                            },
+                        )
+                    },
+                    onToggleKwsScreenOnOnly = { screenOnOnly ->
+                        kwsScreenOnOnly = screenOnOnly
+                        wakeWordController.setScreenOnOnly(screenOnOnly)
+                    },
+                    onOpenDefaultAssistantSettings = {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                        }
+                    },
+                    onWakeupToIsland = {
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, RingAgentForegroundService::class.java).apply {
+                                action = RingAgentForegroundService.ACTION_WAKEUP_TO_ISLAND
+                                putExtra(RingAgentForegroundService.EXTRA_WAKEUP_SOURCE, "manual_island")
+                            },
+                        )
+                    },
+                    onApplyRootGuard = {
+                        scope.launch {
+                            rootRunning = true
+                            rootActionMsg = "正在通过 KernelSU / Root 下发满血守护规则..."
+                            val report = RootGuardManager.applyFullBloodGuard(
+                                packageName = packageName,
+                                notifListenerComponent = "$packageName/${RingNotificationListenerService::class.java.name}",
+                            )
+                            rootActionMsg = report.summary
+                            hasOverlayPermission = Settings.canDrawOverlays(this@MainActivity)
+                            hasNotificationListenerPermission = NotificationManagerCompat
+                                .getEnabledListenerPackages(this@MainActivity)
+                                .contains(packageName)
+                            rootRunning = false
+                        }
+                    },
+                    onToggleRootForceUnmute = { enabled ->
+                        rootForceUnmute = enabled
+                        RootGuardManager.setForceUnmuteAlarmEnabled(this, enabled)
                     },
                     onStartMuseDirectCall = {
                         val intent = Intent(this, RingAgentForegroundService::class.java).apply {
@@ -423,6 +489,12 @@ private fun RingAgentHomeScreen(
     notifForwardEnabled: Boolean,
     notifWhitelist: Set<String>,
     notifStats: Pair<Int, Int>,
+    kwsEnabled: Boolean,
+    kwsScreenOnOnly: Boolean,
+    rootStatus: RootStatus?,
+    rootActionMsg: String,
+    rootRunning: Boolean,
+    rootForceUnmute: Boolean,
     museSdkTokenInput: String,
     museTokenHintMsg: String,
     wsUrl: String,
@@ -438,6 +510,12 @@ private fun RingAgentHomeScreen(
     onToggleNotifForward: (Boolean) -> Unit,
     onToggleNotifPreset: (WhitelistAppPreset, Boolean) -> Unit,
     onOpenNotifListenerSettings: () -> Unit,
+    onToggleKws: (Boolean) -> Unit,
+    onToggleKwsScreenOnOnly: (Boolean) -> Unit,
+    onOpenDefaultAssistantSettings: () -> Unit,
+    onWakeupToIsland: () -> Unit,
+    onApplyRootGuard: () -> Unit,
+    onToggleRootForceUnmute: (Boolean) -> Unit,
     onStartMuseDirectCall: () -> Unit,
     onOpenOverlayPermission: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -461,6 +539,8 @@ private fun RingAgentHomeScreen(
     var showMuseSetup by remember(museUi.isPaired) { mutableStateOf(!museUi.isPaired) }
     var showFileSettings by remember { mutableStateOf(false) }
     var showNotifSettings by remember { mutableStateOf(false) }
+    var showWakeupSettings by remember { mutableStateOf(false) }
+    var showRootGuard by remember { mutableStateOf(false) }
     var showBridgeConfig by remember { mutableStateOf(false) }
 
     val museOnline = museUi.connectedVmId != null
@@ -991,6 +1071,142 @@ private fun RingAgentHomeScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // ---------- 4.7 可折叠抽屉：快捷唤醒与离线语音门卫（直通顶部灵动岛） ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.Mic,
+                title = "快捷唤醒与离线门卫",
+                subtitle = if (kwsEnabled) {
+                    "离线门卫「Hey Muse」已开启 · 下拉磁贴与默认助理可用"
+                } else {
+                    "支持下拉磁贴、长按电源键默认助理与离线 Hey Muse 唤醒"
+                },
+                expanded = showWakeupSettings,
+                onToggle = { showWakeupSettings = !showWakeupSettings },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("离线语音唤醒（Hey Muse）", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                        Text("全程端侧离线检测，命中后直接弹出顶部灵动岛对话", color = LiquidColors.TextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = kwsEnabled,
+                        onCheckedChange = onToggleKws,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = LiquidColors.AccentSky,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        ),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("仅亮屏时监听（省电）", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                        Text("息屏自动释放麦克风，零待机耗电", color = LiquidColors.TextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = kwsScreenOnOnly,
+                        onCheckedChange = onToggleKwsScreenOnOnly,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = LiquidColors.AccentEmerald,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        ),
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassActionChip(
+                        icon = Icons.Rounded.Mic,
+                        label = "设为默认助理",
+                        accent = LiquidColors.AccentSky,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenDefaultAssistantSettings,
+                    )
+                    GlassActionChip(
+                        icon = Icons.Rounded.GraphicEq,
+                        label = "灵动岛直呼",
+                        accent = LiquidColors.AccentEmerald,
+                        modifier = Modifier.weight(1f),
+                        onClick = onWakeupToIsland,
+                    )
+                }
+                Text(
+                    text = "提示：下滑系统控制中心可添加「呼叫念念」快捷磁贴，在任何 App 中一点即呼。",
+                    color = LiquidColors.TextMuted,
+                    fontSize = 11.sp,
+                )
+            }
+
+            // ---------- 4.8 可折叠抽屉：可选 Root 满血守护插件（独立模块，无 Root 安全降级） ----------
+            CollapsibleGlassSection(
+                icon = Icons.Rounded.Shield,
+                title = "Root 满血守护（可选插件）",
+                subtitle = rootStatus?.detail ?: "正在检测设备 Root 环境...",
+                expanded = showRootGuard,
+                onToggle = { showRootGuard = !showRootGuard },
+            ) {
+                val hasRoot = rootStatus?.available == true
+                if (hasRoot) {
+                    Text(
+                        text = "一键完成 ColorOS 电池 Doze 白名单、后台常驻、灵动岛悬浮窗、锁屏全屏来电与通知白名单权限放行。",
+                        color = LiquidColors.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    Button(
+                        onClick = onApplyRootGuard,
+                        enabled = !rootRunning,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = LiquidColors.AccentEmerald),
+                    ) {
+                        Text(
+                            text = if (rootRunning) "正在下发满血守护规则..." else "一键开启 ColorOS 满血守护",
+                            color = LiquidColors.CanvasDeep,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("强力叫醒防静音", color = LiquidColors.TextPrimary, fontSize = 13.sp)
+                            Text("alarm_wakeup 来电时自动抬升闹钟音量至 75%", color = LiquidColors.TextSecondary, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = rootForceUnmute,
+                            onCheckedChange = onToggleRootForceUnmute,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = LiquidColors.AccentAmber,
+                                uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                            ),
+                        )
+                    }
+                    if (rootActionMsg.isNotBlank()) {
+                        Text(text = rootActionMsg, color = LiquidColors.AccentEmerald, fontSize = 12.sp)
+                    }
+                } else {
+                    Text(
+                        text = "当前设备未授予 Root 权限。所有核心功能（官方直连语音通话、灵动岛、文件限额传输、白名单通知转发、磁贴唤醒）均可在无 Root 环境下完整使用。",
+                        color = LiquidColors.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
                 }
             }
 
