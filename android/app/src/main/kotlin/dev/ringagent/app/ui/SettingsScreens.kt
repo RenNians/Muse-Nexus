@@ -177,7 +177,7 @@ fun SettingsHomeScreen(
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = buildString {
-                                append("v0.3.0-beta · ")
+                                append("v0.4.0-beta · ")
                                 append(if (museOnline) "官方通道在线" else if (ui.museUi.isPaired) "已配对" else "未配对")
                                 if (bridgeOnline) append(" · 桥接在线")
                             },

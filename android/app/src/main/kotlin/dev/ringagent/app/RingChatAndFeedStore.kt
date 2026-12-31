@@ -14,7 +14,7 @@ enum class ChatRole {
     SYSTEM,
 }
 
-/** 对话流中的消息实体。 */
+/** 对话流中的消息实体（支持文本、Markdown、发送的语音条与助手官方原声语音缓存）。 */
 data class ChatUiMessage(
     val id: String,
     val role: ChatRole,
@@ -22,6 +22,8 @@ data class ChatUiMessage(
     val timestampMs: Long = System.currentTimeMillis(),
     val streaming: Boolean = false,
     val badge: String? = null,
+    val voiceDurationSec: Int? = null,
+    val ttsAudioPath: String? = null,
 )
 
 /** 「动态」事件分类。 */
@@ -89,13 +91,20 @@ object RingChatAndFeedStore {
         saveMessages(next)
     }
 
-    fun updateMessage(id: String, text: String, streaming: Boolean, badge: String? = null) {
+    fun updateMessage(
+        id: String,
+        text: String,
+        streaming: Boolean,
+        badge: String? = null,
+        ttsAudioPath: String? = null,
+    ) {
         val next = _messages.value.map { item ->
             if (item.id == id) {
                 item.copy(
                     text = text,
                     streaming = streaming,
                     badge = badge ?: item.badge,
+                    ttsAudioPath = ttsAudioPath ?: item.ttsAudioPath,
                 )
             } else {
                 item
@@ -105,6 +114,14 @@ object RingChatAndFeedStore {
         if (!streaming) {
             saveMessages(next)
         }
+    }
+
+    fun attachTtsAudio(id: String, audioPath: String) {
+        val next = _messages.value.map { item ->
+            if (item.id == id) item.copy(ttsAudioPath = audioPath) else item
+        }
+        _messages.value = next
+        saveMessages(next)
     }
 
     fun clearChat() {
@@ -166,6 +183,8 @@ object RingChatAndFeedStore {
                     .put("text", msg.text)
                     .put("ts", msg.timestampMs)
                     .put("badge", msg.badge ?: "")
+                    .put("vsec", msg.voiceDurationSec ?: 0)
+                    .put("tts", msg.ttsAudioPath ?: "")
             )
         }
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -203,6 +222,8 @@ object RingChatAndFeedStore {
                     val obj = arr.getJSONObject(i)
                     val role = runCatching { ChatRole.valueOf(obj.optString("role", "ASSISTANT")) }
                         .getOrDefault(ChatRole.ASSISTANT)
+                    val vsec = obj.optInt("vsec", 0).takeIf { it > 0 }
+                    val ttsPath = obj.optString("tts", "").ifBlank { null }
                     add(
                         ChatUiMessage(
                             id = obj.optString("id", "m_$i"),
@@ -211,6 +232,8 @@ object RingChatAndFeedStore {
                             timestampMs = obj.optLong("ts", System.currentTimeMillis()),
                             streaming = false,
                             badge = obj.optString("badge", "").ifBlank { null },
+                            voiceDurationSec = vsec,
+                            ttsAudioPath = ttsPath,
                         )
                     )
                 }

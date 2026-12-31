@@ -219,7 +219,7 @@ class IncomingCallActivity : ComponentActivity() {
 
     private fun applyIntentState(intent: Intent) {
         currentCallId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty().ifBlank { currentCallId }
-        callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "念念" }
+        callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "Muse" }
         callMode = intent.getStringExtra(EXTRA_CALL_MODE).orEmpty().ifBlank { "normal" }
         greetingText = intent.getStringExtra(EXTRA_GREETING_TEXT).orEmpty()
         val restoreSubtitle = intent.getStringExtra(EXTRA_TRANSCRIPT_TEXT).orEmpty()
@@ -236,9 +236,10 @@ class IncomingCallActivity : ComponentActivity() {
         }
     }
 
+    /** 收起全屏通话界面至顶部灵动岛，直接留在 App 内部页面而不把整个应用踢回桌面。 */
     private fun minimizeToDynamicIsland() {
         sendCallActionBroadcast(ACTION_UI_MINIMIZE_CALL, currentCallId)
-        moveTaskToBack(true)
+        finish()
     }
 
     private fun registerServiceEventReceiver() {

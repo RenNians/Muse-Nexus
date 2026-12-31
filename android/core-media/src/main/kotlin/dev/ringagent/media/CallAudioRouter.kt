@@ -6,6 +6,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.util.Log
 
 /**
  * 通话音频输出路由枚举（听筒 / 扬声器免提 / 蓝牙耳机）。
@@ -22,10 +23,13 @@ enum class CallAudioRoute(val wireValue: String) {
 }
 
 /**
- * 适配 Android 12~16（API 31+）与旧版系统的通话音频路由器。
+ * 适配 Android 12~16（API 31+）与旧版系统的通话音频路由器（蓝牙 SCO / LE Audio 修复版）。
  *
- * 接通通话后将系统音频切入 MODE_IN_COMMUNICATION，支持在听筒、扬声器免提与蓝牙耳机
- * （含经典蓝牙 SCO 与 LE Audio 蓝牙耳机）之间无缝切换，挂断后彻底恢复系统常态。
+ * 关键根因修复：
+ * - 在 Android 12+（API 31+）上，严禁在调用 `setCommunicationDevice()` 后再写入已废弃的
+ *   `isSpeakerphoneOn`（否则 ColorOS/Android AudioService 会在 ~300ms 内取消蓝牙路由并掉回听筒）；
+ * - 提供 [reapplyCurrentRoute]，在官方 RealtimeVoiceCall 音频轨初始化完成后校验并锁回目标设备，
+ *   确保蓝牙耳机持续有声不中断。
  */
 class CallAudioRouter(context: Context) {
 
@@ -36,7 +40,7 @@ class CallAudioRouter(context: Context) {
     var currentRoute: CallAudioRoute = CallAudioRoute.SPEAKER
         private set
 
-    /** 进入通话音频模式：若已连接蓝牙耳机则优先走蓝牙，否则默认走扬声器免提。 */
+    /** 进入通话音频模式：若已连接蓝牙耳机则优先锁定蓝牙通信通道，否则默认扬声器免提。 */
     fun startCallAudio(): CallAudioRoute {
         val am = audioManager ?: return CallAudioRoute.SPEAKER
         runCatching {
@@ -57,6 +61,27 @@ class CallAudioRouter(context: Context) {
         }
     }
 
+    /**
+     * 在音轨启动完成或蓝牙 HFP/SCO 握手后再次校验当前通信设备，
+     * 若系统在 0.3s 处发生声道漂移，立刻重新锁回用户选定的音频出口。
+     */
+    fun reapplyCurrentRoute(): CallAudioRoute {
+        val am = audioManager ?: return currentRoute
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val active = am.communicationDevice
+            val matches = when (currentRoute) {
+                CallAudioRoute.BLUETOOTH -> active != null && isBluetoothDevice(active)
+                CallAudioRoute.SPEAKER -> active?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                CallAudioRoute.EARPIECE -> active?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            if (matches) {
+                return currentRoute
+            }
+            Log.i(TAG, "Audio route drifted (active=${active?.type}, expected=$currentRoute), reapplying...")
+        }
+        return setRoute(currentRoute)
+    }
+
     /** 切换通话输出设备，返回切换后实际生效的音频路由。 */
     fun setRoute(route: CallAudioRoute): CallAudioRoute {
         val am = audioManager ?: return currentRoute
@@ -67,29 +92,25 @@ class CallAudioRouter(context: Context) {
             val target = when (route) {
                 CallAudioRoute.EARPIECE -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
                 CallAudioRoute.SPEAKER -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                CallAudioRoute.BLUETOOTH -> devices.firstOrNull { isBluetoothDevice(it) }
-            }
-            if (route == CallAudioRoute.EARPIECE) {
-                // Android 12~16（含 ColorOS）切回听筒前先清除强锁的免提路由，避免免提关不掉
-                runCatching { am.clearCommunicationDevice() }
-                if (target != null) {
-                    runCatching { am.setCommunicationDevice(target) }
+                CallAudioRoute.BLUETOOTH -> {
+                    // 优先选择经典蓝牙 SCO（通话兼容最稳），其次选择 BLE Audio 耳机
+                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
                 }
-                @Suppress("DEPRECATION")
-                runCatching { am.isSpeakerphoneOn = false }
-                currentRoute = CallAudioRoute.EARPIECE
-                return currentRoute
             }
             if (target != null) {
+                // API 31+ 仅使用 setCommunicationDevice，严禁混调废弃 isSpeakerphoneOn 触发路由重置
                 val applied = runCatching { am.setCommunicationDevice(target) }.getOrDefault(false)
+                Log.i(TAG, "setCommunicationDevice route=$route type=${target.type} applied=$applied")
                 if (applied) {
-                    @Suppress("DEPRECATION")
-                    runCatching { am.isSpeakerphoneOn = (route == CallAudioRoute.SPEAKER) }
                     currentRoute = route
                     return currentRoute
                 }
+            } else if (route == CallAudioRoute.EARPIECE) {
+                runCatching { am.clearCommunicationDevice() }
+                currentRoute = CallAudioRoute.EARPIECE
+                return currentRoute
             }
-            // 目标设备不可用（例如未连蓝牙耳机）时保持原路由不崩溃
             return currentRoute
         } else {
             @Suppress("DEPRECATION")
@@ -156,7 +177,7 @@ class CallAudioRouter(context: Context) {
 
     private fun requestVoiceFocus(am: AudioManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -167,5 +188,9 @@ class CallAudioRouter(context: Context) {
             focusRequest = req
             am.requestAudioFocus(req)
         }
+    }
+
+    companion object {
+        private const val TAG = "CallAudioRouter"
     }
 }

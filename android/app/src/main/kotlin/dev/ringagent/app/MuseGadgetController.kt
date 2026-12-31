@@ -27,6 +27,7 @@ import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
 import jp.nuits.muse.protocol.sendAndWait
 import jp.nuits.muse.protocol.sendChat
+import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.protocol.withCallSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -481,10 +482,94 @@ class MuseGadgetController private constructor(context: Context) {
             if (finalReply.isNotBlank()) {
                 finalReply
             } else if (result.problem != null) {
-                throw IllegalStateException("云端念念回复异常：${result.problem}")
+                throw IllegalStateException("云端回复异常：${result.problem}")
             } else {
-                "（已送达云端念念，当前未返回文本回复）"
+                "（已送达云端，当前未返回文本回复）"
             }
+        }
+    }
+
+    /**
+     * 通过官方 Noise XX 加密通道向云端 Muse 发送 WAV 语音消息，并流式接收回复。
+     */
+    suspend fun sendVoiceChatToMuse(
+        wavBytes: ByteArray,
+        onPartialReply: (String) -> Unit = {},
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (wavBytes.size <= 44) {
+            return@withContext Result.failure(IllegalArgumentException("录音时间过短"))
+        }
+        val pairing = store.loadPairing()
+            ?: return@withContext Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对"))
+
+        runCatching {
+            val targetVmId = _uiState.value.connectedVmId
+                ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+            val result = store.withCallSession(targetVmId) { link ->
+                link.sendAndWait(
+                    message = ChatMessage.Voice(
+                        wav = wavBytes,
+                        caption = "",
+                        voice = true,
+                    ),
+                    onEvent = { ev ->
+                        if (ev is ChatReply) {
+                            val partial = ev.text.ifBlank { ev.streamed }
+                            if (partial.isNotBlank()) {
+                                onPartialReply(partial)
+                            }
+                        }
+                    },
+                )
+            }
+            val finalReply = result.reply?.trim().orEmpty().ifBlank {
+                result.replies.joinToString("\n") { it.text }.trim()
+            }
+            if (finalReply.isNotBlank()) {
+                finalReply
+            } else if (result.problem != null) {
+                throw IllegalStateException("语音回复异常：${result.problem}")
+            } else {
+                "（语音已送达云端）"
+            }
+        }
+    }
+
+    /**
+     * 调用官方 `streamTts` 将助手回复文本合成为官方原声 MP3 音频并缓存到 [targetFile]。
+     */
+    suspend fun synthesizeReplySpeech(
+        text: String,
+        targetFile: File,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("[#*_`~>\\[\\]]"), "")
+            .trim()
+        if (clean.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("无可朗读文本"))
+        }
+        val pairing = store.loadPairing()
+            ?: return@withContext Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对"))
+
+        runCatching {
+            val targetVmId = _uiState.value.connectedVmId
+                ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+            targetFile.parentFile?.mkdirs()
+            val out = java.io.ByteArrayOutputStream()
+            store.withCallSession(targetVmId) { link ->
+                link.streamTts(clean.take(800)) { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        out.write(chunk)
+                    }
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) {
+                throw IllegalStateException("云端未返回语音音频流")
+            }
+            targetFile.writeBytes(bytes)
+            targetFile
         }
     }
 

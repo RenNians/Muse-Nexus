@@ -20,6 +20,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,6 +33,7 @@ import dev.ringagent.app.ui.RingAppUiState
 import dev.ringagent.root.RootGuardManager
 import dev.ringagent.root.RootStatus
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * 灵响 RingAgent 主入口（BETA 0.2 微信/Telegram 通讯级精装修版）。
@@ -42,6 +44,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private lateinit var voiceprintRecorder: VoiceprintSampleRecorder
+    private lateinit var chatVoiceRecorder: ChatVoiceRecorder
     private var hasOverlayPermission by mutableStateOf(false)
     private var hasNotificationListenerPermission by mutableStateOf(false)
     private var isInForeground by mutableStateOf(true)
@@ -66,6 +69,7 @@ class MainActivity : ComponentActivity() {
         RingChatAndFeedStore.init(this)
 
         voiceprintRecorder = VoiceprintSampleRecorder(this)
+        chatVoiceRecorder = ChatVoiceRecorder(this)
         hasOverlayPermission = Settings.canDrawOverlays(this)
         hasNotificationListenerPermission = NotificationManagerCompat
             .getEnabledListenerPackages(this)
@@ -116,8 +120,13 @@ class MainActivity : ComponentActivity() {
                 val museUi by museController.uiState.collectAsState()
                 val chatMessages by RingChatAndFeedStore.messages.collectAsState()
                 val feedItems by RingChatAndFeedStore.feed.collectAsState()
+                val playingTtsMessageId by ChatVoicePlayer.playingMessageId.collectAsState()
 
-                var isSendingChat by remember { mutableStateOf(false) }
+                var pendingChatCount by remember { mutableIntStateOf(0) }
+                var isRecordingChatVoice by remember { mutableStateOf(false) }
+                var chatVoiceDurationSec by remember { mutableFloatStateOf(0f) }
+                var chatVoiceHint by remember { mutableStateOf("") }
+                var loadingTtsMessageId by remember { mutableStateOf<String?>(null) }
                 var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
                 var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
                 var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "") ?: "") }
@@ -211,7 +220,12 @@ class MainActivity : ComponentActivity() {
                     museCallActive = museCallActive,
                     museUi = museUi,
                     chatMessages = chatMessages,
-                    isSendingChat = isSendingChat,
+                    pendingChatCount = pendingChatCount,
+                    isRecordingChatVoice = isRecordingChatVoice,
+                    chatVoiceDurationSec = chatVoiceDurationSec,
+                    chatVoiceHint = chatVoiceHint,
+                    playingTtsMessageId = playingTtsMessageId,
+                    loadingTtsMessageId = loadingTtsMessageId,
                     feedItems = feedItems,
                     hasOverlayPermission = hasOverlayPermission,
                     hasNotificationListenerPermission = hasNotificationListenerPermission,
@@ -238,19 +252,46 @@ class MainActivity : ComponentActivity() {
                     recordingSec = recordingSec,
                 )
 
+                fun playOrSynthesizeTts(messageId: String, text: String, existingPath: String?) {
+                    val cached = existingPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                    if (cached != null) {
+                        ChatVoicePlayer.playFile(messageId, cached) { err -> chatVoiceHint = err }
+                        return
+                    }
+                    if (loadingTtsMessageId == messageId) return
+                    loadingTtsMessageId = messageId
+                    chatVoiceHint = ""
+                    scope.launch {
+                        val outFile = File(File(cacheDir, "tts"), "$messageId.mp3")
+                        museController.synthesizeReplySpeech(text, outFile)
+                            .onSuccess { file ->
+                                RingChatAndFeedStore.attachTtsAudio(messageId, file.absolutePath)
+                                ChatVoicePlayer.playFile(messageId, file) { err -> chatVoiceHint = err }
+                            }
+                            .onFailure { err ->
+                                chatVoiceHint = err.message ?: "语音合成失败"
+                            }
+                        if (loadingTtsMessageId == messageId) {
+                            loadingTtsMessageId = null
+                        }
+                    }
+                }
+
                 val actions = RingAppActions(
                     onSendChatMessage = { text ->
-                        if (isSendingChat) return@RingAppActions
+                        // 支持连续发送多条消息：每条消息独立异步走官方通道，不锁死输入框
                         val now = System.currentTimeMillis()
+                        val rand = (100..999).random()
+                        chatVoiceHint = ""
                         RingChatAndFeedStore.appendMessage(
                             ChatUiMessage(
-                                id = "u_$now",
+                                id = "u_${now}_$rand",
                                 role = ChatRole.USER,
                                 text = text,
                                 timestampMs = now,
                             )
                         )
-                        val replyId = "a_${now + 1}"
+                        val replyId = "a_${now}_$rand"
                         RingChatAndFeedStore.appendMessage(
                             ChatUiMessage(
                                 id = replyId,
@@ -260,7 +301,7 @@ class MainActivity : ComponentActivity() {
                                 streaming = true,
                             )
                         )
-                        isSendingChat = true
+                        pendingChatCount += 1
                         scope.launch {
                             val res = museController.sendTextChatToMuse(
                                 messageText = text,
@@ -278,7 +319,6 @@ class MainActivity : ComponentActivity() {
                                     text = reply,
                                     streaming = false,
                                 )
-                                // 如果等待回复期间用户切去了后台，则在顶部灵动岛弹出消息胶囊
                                 if (!isInForeground) {
                                     DynamicIslandController.showAlert(
                                         title = "${museUi.museName ?: "Muse"} 回复了消息",
@@ -294,10 +334,98 @@ class MainActivity : ComponentActivity() {
                                     streaming = false,
                                 )
                             }
-                            isSendingChat = false
+                            pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
                         }
                     },
-                    onClearChat = { RingChatAndFeedStore.clearChat() },
+                    onStartChatVoiceRecord = {
+                        ChatVoicePlayer.stop()
+                        chatVoiceHint = ""
+                        chatVoiceDurationSec = 0f
+                        val ok = chatVoiceRecorder.start(
+                            onDurationTick = { sec -> runOnUiThread { chatVoiceDurationSec = sec } },
+                            onError = { err ->
+                                runOnUiThread {
+                                    isRecordingChatVoice = false
+                                    chatVoiceHint = err
+                                }
+                            },
+                        )
+                        if (ok) {
+                            isRecordingChatVoice = true
+                        }
+                    },
+                    onStopAndSendChatVoice = {
+                        isRecordingChatVoice = false
+                        val recorded = chatVoiceRecorder.stopAndBuildWav()
+                        if (recorded == null) {
+                            chatVoiceHint = "说话时间太短，请重新录制"
+                            return@RingAppActions
+                        }
+                        val (wavBytes, durationSec) = recorded
+                        val now = System.currentTimeMillis()
+                        val rand = (100..999).random()
+                        chatVoiceHint = ""
+                        RingChatAndFeedStore.appendMessage(
+                            ChatUiMessage(
+                                id = "uv_${now}_$rand",
+                                role = ChatRole.USER,
+                                text = "语音消息（${durationSec}秒）",
+                                timestampMs = now,
+                                voiceDurationSec = durationSec,
+                            )
+                        )
+                        val replyId = "av_${now}_$rand"
+                        RingChatAndFeedStore.appendMessage(
+                            ChatUiMessage(
+                                id = replyId,
+                                role = ChatRole.ASSISTANT,
+                                text = "",
+                                timestampMs = now + 1,
+                                streaming = true,
+                            )
+                        )
+                        pendingChatCount += 1
+                        scope.launch {
+                            val res = museController.sendVoiceChatToMuse(
+                                wavBytes = wavBytes,
+                                onPartialReply = { partial ->
+                                    RingChatAndFeedStore.updateMessage(
+                                        id = replyId,
+                                        text = partial,
+                                        streaming = true,
+                                    )
+                                },
+                            )
+                            res.onSuccess { reply ->
+                                RingChatAndFeedStore.updateMessage(
+                                    id = replyId,
+                                    text = reply,
+                                    streaming = false,
+                                )
+                                // 用语音发送消息后，自动用官方原声播报云端回复
+                                playOrSynthesizeTts(replyId, reply, null)
+                            }.onFailure { err ->
+                                RingChatAndFeedStore.updateMessage(
+                                    id = replyId,
+                                    text = err.message ?: "语音发送失败，请检查网络或配对状态",
+                                    streaming = false,
+                                )
+                            }
+                            pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
+                        }
+                    },
+                    onCancelChatVoiceRecord = {
+                        isRecordingChatVoice = false
+                        chatVoiceRecorder.cancel()
+                        chatVoiceDurationSec = 0f
+                    },
+                    onPlayMessageTts = { msg ->
+                        playOrSynthesizeTts(msg.id, msg.text, msg.ttsAudioPath)
+                    },
+                    onClearChat = {
+                        ChatVoicePlayer.stop()
+                        RingChatAndFeedStore.clearChat()
+                    },
                     onDeleteFeedItems = { ids -> RingChatAndFeedStore.deleteFeedItems(ids) },
                     onClearFeed = { RingChatAndFeedStore.clearFeed() },
                     onStartMuseDirectCall = {
@@ -528,6 +656,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         voiceprintRecorder.cancel()
+        chatVoiceRecorder.cancel()
+        ChatVoicePlayer.stop()
         super.onDestroy()
     }
 }

@@ -15,10 +15,14 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,6 +57,7 @@ import dev.ringagent.call.ProvideRingTheme
 /**
  * 灵响 RingAgent 主框架（方案 B：贴底 Apple / 微信式三标签原生磨砂底栏 + 二级页面平滑推入）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RingAppShell(
     ui: RingAppUiState,
@@ -63,6 +68,7 @@ fun RingAppShell(
     var showOnboarding by rememberSaveable(ui.appearance.onboardingCompleted) {
         mutableStateOf(!ui.appearance.onboardingCompleted)
     }
+    val imeVisible = WindowInsets.isImeVisible
 
     BackHandler(enabled = !showOnboarding && activeSettingsRoute != null) {
         activeSettingsRoute = null
@@ -115,7 +121,12 @@ fun RingAppShell(
                         )
                     }
                     else -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
+                        // 统一由最外层单次消费 imePadding，且键盘弹起时隐藏底部导航栏，彻底消除输入框与键盘之间的黑空隙
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imePadding(),
+                        ) {
                             AnimatedContent(
                                 targetState = activeTab,
                                 transitionSpec = {
@@ -150,12 +161,14 @@ fun RingAppShell(
                                 }
                             }
 
-                            // Apple / 微信式贴底原生磨砂导航栏（顶部 0.5dp 极细分割线，干净高级）
-                            NativeStyleBottomBar(
-                                activeTab = activeTab,
-                                feedBadgeCount = ui.feedItems.size,
-                                onSelectTab = { activeTab = it },
-                            )
+                            // 仅在软键盘未弹起时显示底部三标签栏，确保聊天输入框紧贴键盘上沿
+                            if (!imeVisible) {
+                                NativeStyleBottomBar(
+                                    activeTab = activeTab,
+                                    feedBadgeCount = ui.feedItems.size,
+                                    onSelectTab = { activeTab = it },
+                                )
+                            }
                         }
                     }
                 }

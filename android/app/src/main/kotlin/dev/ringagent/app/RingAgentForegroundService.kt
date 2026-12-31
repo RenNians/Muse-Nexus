@@ -595,7 +595,16 @@ class RingAgentForegroundService : Service() {
 
         val result = museController.startVoiceCall(
             onReady = {
+                // 官方音轨就绪后重申一次音频出口（蓝牙 SCO / 免提），防止系统 0.3s 声道漂移导致无声
+                callAudioRouter.reapplyCurrentRoute()
                 broadcastAudioState()
+                serviceScope.launch {
+                    delay(450L)
+                    if (isMuseOfficialCallActive) {
+                        callAudioRouter.reapplyCurrentRoute()
+                        broadcastAudioState()
+                    }
+                }
             },
             onTranscript = { role, text ->
                 latestCallSubtitle = if (role == "user") "我：$text" else text
