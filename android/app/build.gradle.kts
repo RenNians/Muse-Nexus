@@ -10,10 +10,10 @@ android {
 
     defaultConfig {
         applicationId = "dev.ringagent.app"
-        minSdk = 26
+        minSdk = 28
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-p0"
+        versionName = "0.2.0-muse-sdk"
     }
 
     buildFeatures {
@@ -42,6 +42,9 @@ dependencies {
 
     // 本地 sherpa-onnx 安卓预编译 AAR（放入 android/app/libs/sherpa-onnx.aar）
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+
+    // Meta 官方 Muse Gadget SDK 安卓 Kotlin 实现（含 Noise XX、BLE 配对、原生双向 Opus 实时语音）
+    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:v0.5.0")
 
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")

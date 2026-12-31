@@ -62,6 +62,7 @@ class MainActivity : ComponentActivity() {
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            needed.add(Manifest.permission.BLUETOOTH_ADVERTISE)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -71,12 +72,14 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
         val defaultWs = "ws" + "://192.168.1.100:8000/ws/v1/device"
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
+        val museController = MuseGadgetController.getInstance(this)
 
         setContent {
             MaterialTheme {
                 val scope = rememberCoroutineScope()
                 val state by RingAgentForegroundService.connectionState.collectAsState()
                 val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
+                val museUi by museController.uiState.collectAsState()
                 var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
                 var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
                 var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "dev-device-token-001") ?: "dev-device-token-001") }
@@ -86,12 +89,8 @@ class MainActivity : ComponentActivity() {
                             ?: RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
                     )
                 }
-                var museEntryUrl by remember {
-                    mutableStateOf(
-                        prefs.getString(RingAgentForegroundService.PREF_MUSE_URL, RingAgentForegroundService.DEFAULT_MUSE_URL)
-                            ?: RingAgentForegroundService.DEFAULT_MUSE_URL
-                    )
-                }
+                var museSdkTokenInput by remember { mutableStateOf("") }
+                var museTokenHintMsg by remember { mutableStateOf("") }
 
                 // 手机端本地声纹锁状态（全程端侧推理，不依赖服务端）
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
@@ -140,16 +139,22 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     refreshLocalVoiceprintStatus()
+                    museController.refreshState()
+                    if (museController.uiState.value.isPaired) {
+                        museController.ensureLinkRunning()
+                    }
                 }
 
                 P0ControlPanel(
                     state = state,
                     museCallActive = museCallActive,
+                    museUi = museUi,
+                    museSdkTokenInput = museSdkTokenInput,
+                    museTokenHintMsg = museTokenHintMsg,
                     wsUrl = wsUrl,
                     deviceId = deviceId,
                     deviceToken = deviceToken,
                     callMode = callMode,
-                    museEntryUrl = museEntryUrl,
                     vpStatus = vpStatus,
                     vpMessage = vpMessage,
                     isRecordingVp = isRecordingVp,
@@ -162,20 +167,42 @@ class MainActivity : ComponentActivity() {
                         callMode = nextMode
                         prefs.edit().putString(RingAgentForegroundService.PREF_CALL_MODE, nextMode).apply()
                     },
-                    onMuseEntryUrlChange = { nextUrl ->
-                        museEntryUrl = nextUrl
-                        prefs.edit().putString(RingAgentForegroundService.PREF_MUSE_URL, nextUrl.trim()).apply()
+                    onMuseSdkTokenInputChange = { museSdkTokenInput = it },
+                    onSaveMuseSdkToken = {
+                        museController.saveSdkToken(museSdkTokenInput)
+                            .onSuccess { hint ->
+                                museSdkTokenInput = ""
+                                museTokenHintMsg = "官方 SDK Token 已加密保存（$hint）"
+                            }
+                            .onFailure { err ->
+                                museTokenHintMsg = err.message ?: "保存失败"
+                            }
                     },
-                    onOpenEmbeddedMuse = { autoCall ->
-                        val targetUrl = museEntryUrl.trim().ifBlank { RingAgentForegroundService.DEFAULT_MUSE_URL }
-                        startActivity(
-                            MuseEmbeddedCallActivity.createIntent(
-                                context = this,
-                                museUrl = targetUrl,
-                                callerName = "念念",
-                                autoStartCall = autoCall,
-                            )
-                        )
+                    onStartMuseBlePairing = { force ->
+                        if (museSdkTokenInput.trim().startsWith("mgst_")) {
+                            museController.saveSdkToken(museSdkTokenInput)
+                                .onSuccess { museSdkTokenInput = "" }
+                        }
+                        museController.startBlePairing(force = force)
+                            .onSuccess { bleName ->
+                                museTokenHintMsg = "蓝牙广播已开启：$bleName"
+                            }
+                            .onFailure { err ->
+                                museTokenHintMsg = err.message ?: "无法开启蓝牙配对"
+                            }
+                    },
+                    onStopMuseBlePairing = {
+                        museController.stopBlePairing()
+                    },
+                    onUnpairMuse = {
+                        museController.unpair()
+                        museTokenHintMsg = "已解除 Muse 设备配对"
+                    },
+                    onStartMuseDirectCall = {
+                        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
+                            action = RingAgentForegroundService.ACTION_START_MUSE_DIRECT_CALL
+                        }
+                        ContextCompat.startForegroundService(this, intent)
                     },
                     onConnect = {
                         prefs.edit()
@@ -290,11 +317,13 @@ private val SAMPLE_PROMPTS = listOf(
 private fun P0ControlPanel(
     state: ConnectionState,
     museCallActive: Boolean,
+    museUi: MuseSdkUiState,
+    museSdkTokenInput: String,
+    museTokenHintMsg: String,
     wsUrl: String,
     deviceId: String,
     deviceToken: String,
     callMode: String,
-    museEntryUrl: String,
     vpStatus: LocalVoiceprintStatus?,
     vpMessage: String,
     isRecordingVp: Boolean,
@@ -304,8 +333,12 @@ private fun P0ControlPanel(
     onDeviceIdChange: (String) -> Unit,
     onDeviceTokenChange: (String) -> Unit,
     onCallModeChange: (String) -> Unit,
-    onMuseEntryUrlChange: (String) -> Unit,
-    onOpenEmbeddedMuse: (Boolean) -> Unit,
+    onMuseSdkTokenInputChange: (String) -> Unit,
+    onSaveMuseSdkToken: () -> Unit,
+    onStartMuseBlePairing: (Boolean) -> Unit,
+    onStopMuseBlePairing: () -> Unit,
+    onUnpairMuse: () -> Unit,
+    onStartMuseDirectCall: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenFullScreenPermission: () -> Unit,
@@ -324,15 +357,16 @@ private fun P0ControlPanel(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
         Text("灵响 RingAgent", style = MaterialTheme.typography.headlineSmall)
-        Text("当前连接状态：${state.name}", style = MaterialTheme.typography.bodyLarge)
+        Text("VPS 信令状态：${state.name}", style = MaterialTheme.typography.bodyLarge)
+        Text("Muse 官方通道：${museUi.linkStatus}", style = MaterialTheme.typography.bodyMedium)
 
         if (museCallActive) {
             Button(
-                onClick = { onOpenEmbeddedMuse(false) },
+                onClick = onStartMuseDirectCall,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
             ) {
-                Text("回到进行中的 Muse 官方通话")
+                Text("当前正在与真·念念官方通话中")
             }
         }
 
@@ -378,7 +412,7 @@ private fun P0ControlPanel(
             Text("测试快捷反向唤醒（触发一通来电）")
         }
 
-        // ---------- 通话接听模式设置卡片（Muse 官方原声 vs 自定义克隆音色） ----------
+        // ---------- 通话接听模式与 Meta 官方 Muse Gadget SDK 直连卡片 ----------
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -386,14 +420,14 @@ private fun P0ControlPanel(
             ) {
                 val isOfficial = callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
                 Text(
-                    text = "通话语音模式",
+                    text = "Meta Muse 官方直连与语音模式",
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
                     text = if (isOfficial) {
-                        "当前：Muse 官方内嵌通话（接听后直接在灵响 App 内接通念念官方通话，100% 真·念念原声与记忆，支持切后台不断线）"
+                        "当前：Muse 官方 SDK 原生直连（Noise XX 加密 + 官方原声双向 Opus 实时通话，100% 真·念念本尊与完整记忆，零外接 TTS 费用）"
                     } else {
-                        "当前：自定义音色直连模式（在灵响内使用外部 ASR + 主脑桥接 + 克隆音色 TTS 与本地声纹锁）"
+                        "当前：自定义音色直连模式（走 VPS 外部 ASR + 克隆音色 TTS 与本地声纹锁）"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -401,34 +435,84 @@ private fun P0ControlPanel(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (isOfficial) {
                         Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方内嵌")
+                            Text("Muse 官方直连")
                         }
                         OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
                             Text("自定义音色")
                         }
                     } else {
                         OutlinedButton(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) }) {
-                            Text("Muse 官方内嵌")
+                            Text("Muse 官方直连")
                         }
                         Button(onClick = { onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) }) {
                             Text("自定义音色")
                         }
                     }
                 }
-                if (isOfficial) {
-                    OutlinedTextField(
-                        value = museEntryUrl,
-                        onValueChange = onMuseEntryUrlChange,
-                        label = { Text("Muse 内嵌页面地址（默认 https://muse.ai）") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
+
+                Text(
+                    text = if (museUi.hasSdkToken) {
+                        "官方 SDK Token：已保存（${museUi.sdkTokenHint}）"
+                    } else {
+                        "官方 SDK Token：未配置（在 gadgets.muse.ai/settings/sdk-tokens 获取）"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "配对状态：${museUi.pairingStatus}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (museTokenHintMsg.isNotBlank()) {
+                    Text(
+                        text = museTokenHintMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = { onOpenEmbeddedMuse(false) }) {
-                            Text("登录 / 预打开 Muse")
+                }
+
+                OutlinedTextField(
+                    value = museSdkTokenInput,
+                    onValueChange = onMuseSdkTokenInputChange,
+                    label = { Text("输入或更新官方 SDK Token（mgst_...）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onSaveMuseSdkToken,
+                        enabled = museSdkTokenInput.isNotBlank(),
+                    ) {
+                        Text("保存 Token")
+                    }
+                    if (!museUi.isPairingWindowOpen) {
+                        Button(
+                            onClick = { onStartMuseBlePairing(museUi.isPaired) },
+                            enabled = museUi.hasSdkToken || museSdkTokenInput.trim().startsWith("mgst_"),
+                        ) {
+                            Text(if (museUi.isPaired) "重新蓝牙配对" else "开启蓝牙配对")
                         }
-                        Button(onClick = { onOpenEmbeddedMuse(true) }) {
-                            Text("直接内嵌发起通话")
+                    } else {
+                        Button(
+                            onClick = onStopMuseBlePairing,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        ) {
+                            Text("停止广播")
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onStartMuseDirectCall,
+                        enabled = museUi.isPaired && !museUi.isVoiceCallActive,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (museUi.isVoiceCallActive) "通话进行中..." else "直接拨打真·念念官方电话")
+                    }
+                    if (museUi.isPaired) {
+                        OutlinedButton(onClick = onUnpairMuse) {
+                            Text("解绑")
                         }
                     }
                 }
