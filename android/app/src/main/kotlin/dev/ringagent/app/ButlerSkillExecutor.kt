@@ -18,14 +18,14 @@ import android.util.Log
 import org.json.JSONObject
 
 /**
- * 灵响原生手机生活管家技能执行器（由云端 Muse 通过官方 `device.skills` 直接调用）。
+ * Nexus 原生手机生活管家技能执行器（由云端 Muse 通过官方 `device.skills` 直接调用）。
  *
  * 所有能力默认零 Root 即可运行：
- * - `ringagent.status`：实时电量、充电、网络、亮屏/锁屏状态；
- * - `ringagent.alert`：在手机顶部灵动岛弹出高优先级提醒胶囊；
- * - `ringagent.set_alarm`：调用系统闹钟设置真实闹钟；
- * - `ringagent.open_app`：按中文别名或包名启动已安装应用；
- * - `ringagent.set_clipboard`：将文本直接写入手机剪贴板并弹灵动岛提示。
+ * - `nexus.status`：实时电量、充电、网络、亮屏/锁屏状态；
+ * - `nexus.alert`：在手机顶部灵动岛弹出高优先级提醒胶囊；
+ * - `nexus.set_alarm`：调用系统闹钟设置真实闹钟；
+ * - `nexus.open_app`：按中文别名或包名启动已安装应用；
+ * - `nexus.set_clipboard`：将文本直接写入手机剪贴板并弹灵动岛提示。
  */
 class ButlerSkillExecutor(context: Context) {
 
@@ -58,41 +58,13 @@ class ButlerSkillExecutor(context: Context) {
         "chrome" to "com.android.chrome",
     )
 
-    /** 读取手机详细状态（电量、充电、网络、屏幕亮灭与锁屏状态）。 */
+    /** 读取手机状态；只返回用户在「手机状态授权」中明确允许的字段，未授权字段完全省略。 */
     fun readDeviceStatus(): JSONObject {
-        val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
-        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
-
-        val cm = appContext.getSystemService(ConnectivityManager::class.java)
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-        val networkType = when {
-            caps == null -> "offline"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-            else -> "other"
+        val filtered = DeviceStatusPermissions.filteredJson(appContext)
+        if (filtered.length() == 0) {
+            return JSONObject().put("status", "not_authorized").put("message", "未获得任何设备状态授权")
         }
-
-        val pm = appContext.getSystemService(PowerManager::class.java)
-        val km = appContext.getSystemService(KeyguardManager::class.java)
-        val (sentCount, blockedCount) = NotificationForwardingStore.getStats(appContext)
-
-        return JSONObject()
-            .put("battery_percent", pct)
-            .put("charging", charging)
-            .put("network", networkType)
-            .put("screen_on", pm?.isInteractive == true)
-            .put("device_locked", km?.isKeyguardLocked == true)
-            .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
-            .put("android_version", Build.VERSION.RELEASE)
-            .put("notif_forwarding_enabled", NotificationForwardingStore.isEnabled(appContext))
-            .put("notif_forwarded_total", sentCount)
-            .put("otp_blocked_total", blockedCount)
+        return filtered.put("status", "ok")
     }
 
     /** 在顶部灵动岛展示一条自定义提醒卡片。 */
@@ -161,7 +133,20 @@ class ButlerSkillExecutor(context: Context) {
         if (raw.isBlank()) {
             return JSONObject().put("status", "invalid_params").put("error", "app is required")
         }
-        val resolvedPkg = appAliases[raw.lowercase()] ?: raw
+        var resolvedPkg = appAliases[raw.lowercase()] ?: raw
+        if (runCatching { appContext.packageManager.getLaunchIntentForPackage(resolvedPkg) }.getOrNull() == null) {
+            // 除了内置别名与包名，也支持直接说应用在桌面上显示的名称（中英文均可）。
+            val wanted = raw.lowercase()
+            val matched = runCatching {
+                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                @Suppress("DEPRECATION")
+                appContext.packageManager.queryIntentActivities(intent, 0).firstOrNull { ri ->
+                    val label = ri.loadLabel(appContext.packageManager)?.toString()?.trim().orEmpty()
+                    label.equals(raw, ignoreCase = true) || label.lowercase() == wanted
+                }?.activityInfo?.applicationInfo?.packageName
+            }.getOrNull()
+            if (!matched.isNullOrBlank()) resolvedPkg = matched
+        }
         val launchIntent = appContext.packageManager.getLaunchIntentForPackage(resolvedPkg)
             ?: return JSONObject().put("status", "not_found").put("package", resolvedPkg)
 
@@ -193,7 +178,7 @@ class ButlerSkillExecutor(context: Context) {
         mainHandler.post {
             runCatching {
                 val cm = appContext.getSystemService(ClipboardManager::class.java)
-                cm?.setPrimaryClip(ClipData.newPlainText(label.ifBlank { "RingAgent" }, text))
+                cm?.setPrimaryClip(ClipData.newPlainText(label.ifBlank { "Nexus" }, text))
             }
         }
         DynamicIslandController.showAlert(

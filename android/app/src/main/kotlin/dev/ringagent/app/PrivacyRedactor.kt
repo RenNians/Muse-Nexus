@@ -21,11 +21,14 @@ object PrivacyRedactor {
         "美团外卖", "饿了么", "骑手已送达", "外卖已送达", "取餐码",
     )
 
+    // 只有出现明确的“取/取餐码”字样才按生活取件码放行；不能因为短信来自快递或外卖品牌就放行其登录验证码。
+    private val pickupCodeKeywords = listOf("取件码", "取货码", "取餐码", "凭取件码")
+
     private val sensitiveOtpKeywords = listOf(
-        "验证码", "校验码", "动态码", "登录码", "安全码", "确认码",
+        "验证码", "校验码", "动态码", "动态密码", "登录码", "安全码", "确认码", "授权码", "交易码",
         "动态口令", "一次性密码", "支付密码", "交易密码", "切勿泄露", "勿告知他人",
         "不要告诉他人", "verification code", "one-time password", "passcode",
-        "security code", "login code", "auth code", "2fa", "otp",
+        "security code", "login code", "auth code", "access code", "confirmation code", "2fa", "otp",
     )
 
     private val bankCardRegex = Regex("""(?<!\d)\d{16,19}(?!\d)""")
@@ -36,19 +39,18 @@ object PrivacyRedactor {
         if (combined.isBlank()) {
             return Decision.Block("空通知内容")
         }
-        val lower = combined.lowercase()
+        // 部分短信会在关键词中插入空格或零宽字符规避规则；检测用去空白副本，展示仍用原文脱敏。
+        val normalized = combined.replace(Regex("[\\s\\u200B-\\u200D\\uFEFF]+"), "").lowercase()
 
-        val isParcel = parcelKeywords.any { combined.contains(it, ignoreCase = true) }
-        val hasSensitiveOtp = sensitiveOtpKeywords.any { lower.contains(it) }
-
-        // 只要包含敏感 OTP 验证码关键词，且不是纯快递/外卖取件码，一律本地拦截
-        if (hasSensitiveOtp && !isParcel) {
-            return Decision.Block("命中本地敏感验证码拦截规则")
+        val hasPickupCode = pickupCodeKeywords.any { normalized.contains(it) }
+        val isParcel = hasPickupCode || parcelKeywords.any { normalized.contains(it) }
+        val hasSensitiveOtp = sensitiveOtpKeywords.any { keyword ->
+            normalized.contains(keyword.replace(" ", ""))
         }
 
-        // 即使提到快递，若同时出现支付/银行/交易类字样也坚决拦截
-        if (hasSensitiveOtp && (combined.contains("支付") || combined.contains("银行") || combined.contains("转账"))) {
-            return Decision.Block("命中金融交易验证码拦截规则")
+        // 命中任何验证码/密码关键词一律本地拦截，品牌词或“取件”字样都不能作为 OTP 豁免。
+        if (hasSensitiveOtp) {
+            return Decision.Block("命中本地敏感验证码拦截规则")
         }
 
         var sanitized = combined

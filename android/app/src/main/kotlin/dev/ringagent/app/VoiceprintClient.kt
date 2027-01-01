@@ -82,7 +82,7 @@ class VoiceprintSampleRecorder(
         recorder.startRecording()
 
         val maxBytes = (sampleRate * 2 * maxDurationSec).toInt()
-        worker = thread(start = true, name = "RingAgent-VoiceprintRec") {
+        worker = thread(start = true, name = "Nexus-VoiceprintRec") {
             val buf = ByteArray(chunkBytes)
             var autoEnded = false
             while (recording) {

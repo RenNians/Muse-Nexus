@@ -449,7 +449,7 @@ fun FeedScreen(
                                 val cm = context.getSystemService(ClipboardManager::class.java)
                                 cm?.setPrimaryClip(
                                     ClipData.newPlainText(
-                                        "RingAgent",
+                                        "Nexus",
                                         "${currentDetail.title}\n${currentDetail.detail}",
                                     )
                                 )

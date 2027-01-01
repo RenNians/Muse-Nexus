@@ -17,11 +17,9 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RingAgent"
+rootProject.name = "Muse-Nexus"
 
 include(":app")
-include(":core-protocol")
-include(":core-network")
 include(":core-media")
 include(":feature-call")
 include(":feature-wakeup")

@@ -42,7 +42,7 @@ enum class WakeEngineMode(val wireValue: String, val label: String) {
  * 端侧离线双引擎关键词唤醒门卫：
  * 1. 官方引擎（`muse-gadget-android:wakeword`）：超轻量离线识别 `"Hey Muse"`；
  * 2. 自定义中文引擎（`sherpa-onnx` `KeywordSpotter`）：基于 3.3M 轻量中文模型，
- *    支持用户自由输入任意中文唤醒词（如「你好灵响」「小管家」等），自动按内置音素表转换为声母韵母离线识别。
+ *    支持用户自由输入任意中文唤醒词（如「你好Nexus」「小管家」等），自动按内置音素表转换为声母韵母离线识别。
  *
  * 特点：全程纯本地推理不联网不花钱；支持「仅亮屏时监听」省电保护；通话期间自动让出麦克风，挂断后无缝恢复。
  */
@@ -86,9 +86,14 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         prefs.edit().putString(PREF_KWS_ENGINE_MODE, mode.wireValue).apply()
     }
 
-    fun getCustomPhrases(): String =
-        prefs.getString(PREF_KWS_CUSTOM_PHRASES, DEFAULT_CUSTOM_PHRASE)?.ifBlank { DEFAULT_CUSTOM_PHRASE }
-            ?: DEFAULT_CUSTOM_PHRASE
+    fun getCustomPhrases(): String {
+        val saved = prefs.getString(PREF_KWS_CUSTOM_PHRASES, DEFAULT_CUSTOM_PHRASE)
+        // 离线识别只接受汉字音节；品牌升级时把旧版自动保存的中文品牌默认词迁移为同音新词。
+        if (saved == null || saved.isBlank() || saved == LEGACY_DEFAULT_PHRASE) {
+            return DEFAULT_CUSTOM_PHRASE
+        }
+        return saved
+    }
 
     fun setCustomPhrases(raw: String) {
         val cleaned = raw.trim().ifBlank { DEFAULT_CUSTOM_PHRASE }
@@ -124,7 +129,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         if (!running.compareAndSet(false, true)) return
 
         val mode = getEngineMode()
-        workerThread = thread(start = true, name = "RingAgent-OfflineKWS") {
+        workerThread = thread(start = true, name = "Nexus-OfflineKWS") {
             when (mode) {
                 WakeEngineMode.OFFICIAL_HEY_MUSE -> runOfficialHeyMuseLoop()
                 WakeEngineMode.CUSTOM_CHINESE_KWS -> runCustomSherpaKwsLoop()
@@ -373,9 +378,9 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
             ensureAssetCopied("models/kws/decoder.onnx", decoderFile) &&
             ensureAssetCopied("models/kws/joiner.int8.onnx", joinerFile) &&
             ensureAssetCopied("models/kws/tokens.txt", tokensFile) &&
-            ensureAssetCopied("models/kws/hanzi_tokens.tsv", hanziMapFile)
+            ensureAssetCopied("kws_zh/hanzi_tokens.tsv", hanziMapFile)
         if (!ok) {
-            Log.w(TAG, "Custom KWS model assets missing in assets/models/kws/")
+            Log.w(TAG, "Custom KWS model assets or project Hanzi map are missing")
             return null
         }
 
@@ -456,7 +461,9 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         const val PREF_KWS_SCREEN_ON_ONLY = "kws_screen_on_only"
         const val PREF_KWS_ENGINE_MODE = "kws_engine_mode"
         const val PREF_KWS_CUSTOM_PHRASES = "kws_custom_phrases"
-        const val DEFAULT_CUSTOM_PHRASE = "你好灵响"
+        const val DEFAULT_CUSTOM_PHRASE = "你好奈克瑟斯"
+        // 旧版默认唤醒词只用于升级迁移，命中后切换到新的默认词；不能随品牌文案一起删除。
+        private const val LEGACY_DEFAULT_PHRASE = "你好灵响"
 
         private val _liveStatus = MutableStateFlow("未开启")
         val liveStatus: StateFlow<String> = _liveStatus.asStateFlow()

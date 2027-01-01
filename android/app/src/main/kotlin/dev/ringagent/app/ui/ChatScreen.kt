@@ -1,6 +1,11 @@
 package dev.ringagent.app.ui
 
+import android.graphics.BitmapFactory
 import android.view.HapticFeedbackConstants
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -12,11 +17,14 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image as ComposeImage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,12 +54,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
@@ -60,14 +72,18 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -75,10 +91,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -89,11 +107,27 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.ChatRole
+import dev.ringagent.app.ChatAttachmentPolicy
+import dev.ringagent.app.ChatDeliveryStatus
+import dev.ringagent.app.ChatDraft
+import dev.ringagent.app.ChatDraftPolicy
+import dev.ringagent.app.ChatInboundImage
+import dev.ringagent.app.ChatOptionWidget
+import dev.ringagent.app.ChatTimeline
+import dev.ringagent.app.ChatUnread
 import dev.ringagent.app.ChatUiMessage
+import dev.ringagent.app.PendingChatImage
+import dev.ringagent.app.PendingChatImageState
+import dev.ringagent.app.RingChatAndFeedStore
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.bouncyClick
-import dev.ringagent.network.ConnectionState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,16 +155,60 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = 0)
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(ChatAttachmentPolicy.MAX_PENDING_IMAGES),
+    ) { uris ->
+        // 只把选择结果交给输入栏暂存；这里不准备发送，也不写聊天记录。
+        if (uris.isNotEmpty()) actions.onPickChatImages(uris)
+    }
 
-    var draftText by rememberSaveable { mutableStateOf("") }
-    var replyTarget by remember { mutableStateOf<ChatUiMessage?>(null) }
+    val initialDraft = remember { RingChatAndFeedStore.draft.value }
+    // 草稿用可变状态对象持有，输入时只让输入栏和下面的快照监听读取它；
+    // 不在本函数的组合作用域读取值，避免每敲一个字都重组整条消息时间线。
+    val draftText = rememberSaveable { mutableStateOf(initialDraft.text) }
+    val replyToId = rememberSaveable { mutableStateOf(initialDraft.replyToId) }
+    val replyTarget = remember(ui.chatMessages, replyToId.value) {
+        ChatDraftPolicy.resolveReply(ui.chatMessages, replyToId.value)
+    }
+
+    // 输入停顿后落盘，切标签或进程被回收后可恢复；离开页面时立即补写最后一次改动。
+    LaunchedEffect(Unit) {
+        snapshotFlow { ChatDraft(draftText.value, replyToId.value) }
+            .distinctUntilChanged()
+            .collectLatest { draft ->
+                delay(300)
+                RingChatAndFeedStore.saveDraft(draft.text, draft.replyToId)
+            }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            RingChatAndFeedStore.saveDraft(draftText.value, replyToId.value)
+        }
+    }
 
     val museOnline = ui.museUi.connectedVmId != null
-    val bridgeOnline = ui.connectionState == ConnectionState.CONNECTED_AUTHED
     val displayName = ui.museUi.museName?.ifBlank { "Muse" } ?: "Muse"
 
-    // 反序供 reverseLayout=true 使用：index=0 永远是最新一条消息的底部
+    // 反序供 reverseLayout=true 使用：index=0 永远是最新一条消息的底部。
+    // 时间线用增量快照：流式正文变化不重算分隔，追加新消息时只计算新增的尾巴。
     val reversedMessages = remember(ui.chatMessages) { ui.chatMessages.asReversed() }
+    var timelineNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            val zone = java.time.ZoneId.systemDefault()
+            val nextMidnight = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+                .plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            delay((nextMidnight - now).coerceAtLeast(1_000L))
+            timelineNowMs = System.currentTimeMillis()
+        }
+    }
+    val timelineCache = remember { object { var snapshot: dev.ringagent.app.ChatTimelineSnapshot? = null } }
+    val timeline = remember(ui.chatMessages, timelineNowMs) {
+        ChatTimeline.updateSnapshot(timelineCache.snapshot, ui.chatMessages, timelineNowMs).also {
+            timelineCache.snapshot = it
+        }
+    }
 
     val isAtBottom by remember {
         derivedStateOf {
@@ -141,23 +219,53 @@ fun ChatScreen(
         derivedStateOf { reversedMessages.size > 1 && !isAtBottom }
     }
 
-    // 仅当用户本来就停在底部时，新消息到达自动保持严丝合缝贴底
+    // 记录用户是否正在跟随最新消息。注意不能在“新消息插入后”才用 isAtBottom 判断：
+    // 反序列表插入新项时 LazyColumn 可能先锚定旧项，使 firstVisibleItemIndex 瞬间变成 1，从而误判为已离开底部。
+    var followNewest by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            followNewest = if (scrolling) {
+                false
+            } else {
+                listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 90
+            }
+        }
+    }
+
+    // 用户停在底部时，新消息/流式增量自动贴底；用户主动上滑阅读历史后不抢滚动位置。
+    // 自己发出的消息始终跳回最新一条。
     LaunchedEffect(reversedMessages.firstOrNull()?.id, reversedMessages.firstOrNull()?.text?.length) {
-        if (reversedMessages.isNotEmpty() && isAtBottom) {
+        val newest = reversedMessages.firstOrNull() ?: return@LaunchedEffect
+        if (followNewest || newest.role == ChatRole.USER) {
             listState.scrollToItem(0, 0)
         }
     }
 
+    // 离开底部后以“最后看到的最新消息”为锚点计算对方新消息数；回到底部即清零。
+    var readUpToId by rememberSaveable { mutableStateOf(reversedMessages.firstOrNull()?.id) }
+    LaunchedEffect(isAtBottom, reversedMessages.firstOrNull()?.id) {
+        if (isAtBottom) {
+            reversedMessages.firstOrNull()?.id?.let { readUpToId = it }
+        }
+    }
+    val unreadBelowCount = if (isAtBottom) {
+        0
+    } else {
+        ChatUnread.countNewerIncoming(reversedMessages, readUpToId)
+    }
+
     fun submitDraft() {
-        val content = draftText.trim()
-        if (content.isNotEmpty()) {
-            val quoted = replyTarget
-            draftText = ""
-            replyTarget = null
-            actions.onSendChatMessage(content, quoted)
-            scope.launch {
-                listState.animateScrollToItem(0, 0)
-            }
+        val content = draftText.value.trim()
+        val pending = ui.pendingChatImages
+        if (!ChatAttachmentPolicy.canSend(content, pending)) return
+        val quoted = replyTarget
+        val imageIds = ChatAttachmentPolicy.readyImageIds(pending)
+        draftText.value = ""
+        replyToId.value = null
+        RingChatAndFeedStore.clearDraft()
+        actions.onSendChatDraft(content, quoted, imageIds)
+        scope.launch {
+            listState.animateScrollToItem(0, 0)
         }
     }
 
@@ -175,10 +283,10 @@ fun ChatScreen(
         ChatTopNavigationBar(
             name = displayName,
             museOnline = museOnline,
-            bridgeOnline = bridgeOnline,
             isPaired = ui.museUi.isPaired,
             callActive = ui.museCallActive,
-            isCloudTyping = ui.isCloudTyping || ui.pendingChatCount > 0,
+            isCloudTyping = ui.isCloudTyping,
+            pendingCount = ui.pendingChatCount,
             onCallClick = actions.onStartMuseDirectCall,
             onHeaderClick = onJumpToConnectionSettings,
         )
@@ -235,14 +343,32 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom),
             ) {
-                items(reversedMessages, key = { it.id }) { msg ->
+                items(
+                    items = reversedMessages,
+                    key = { it.id },
+                    contentType = { msg ->
+                        when {
+                            msg.role == ChatRole.SYSTEM -> "system"
+                            msg.role == ChatRole.USER &&
+                                (!msg.localImagePath.isNullOrBlank() || msg.inboundImages.isNotEmpty()) -> "user_image"
+                            msg.isVoiceMessage -> "assistant_voice"
+                            msg.inboundImages.isNotEmpty() || msg.widgets.isNotEmpty() -> "assistant_rich"
+                            msg.role == ChatRole.USER -> "user_text"
+                            else -> "assistant_text"
+                        }
+                    },
+                ) { msg ->
                     ChatBubbleRow(
                         message = msg,
                         assistantName = displayName,
+                        timeDividerLabel = timeline.marksById[msg.id]?.takeIf { it.showDivider }?.label,
                         isPlayingTts = ui.playingTtsMessageId == msg.id,
                         isLoadingTts = ui.loadingTtsMessageId == msg.id,
                         onPlayVoice = { actions.onPlayMessageTts(msg) },
-                        onReply = { replyTarget = msg },
+                        onRetry = { actions.onRetryChatMessage(msg) },
+                        onSubmitWidget = actions.onSubmitWidgetSelection,
+                        onRetryInboundImage = actions.onRetryInboundImage,
+                        onReply = { replyToId.value = msg.id },
                         onCopy = {
                             if (msg.text.isNotBlank()) {
                                 clipboard.setText(AnnotatedString(msg.text))
@@ -263,25 +389,52 @@ fun ChatScreen(
                     .padding(end = 16.dp, bottom = 12.dp),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .shadow(4.dp, CircleShape)
-                        .clip(CircleShape)
-                        .background(theme.canvasElevated)
-                        .border(0.6.dp, theme.divider, CircleShape)
-                        .bouncyClick {
-                            scope.launch {
-                                listState.animateScrollToItem(0, 0)
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(38.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowDownward,
-                        contentDescription = "回到底部最新消息",
-                        tint = theme.accentPrimary,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .shadow(4.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(theme.canvasElevated)
+                            .border(0.6.dp, theme.divider, CircleShape)
+                            .bouncyClick {
+                                scope.launch {
+                                    listState.animateScrollToItem(0, 0)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ArrowDownward,
+                            contentDescription = if (unreadBelowCount > 0) {
+                                "回到底部最新消息，$unreadBelowCount 条新消息"
+                            } else {
+                                "回到底部最新消息"
+                            },
+                            tint = theme.accentPrimary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    ChatUnread.badgeText(unreadBelowCount)?.let { badge ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 5.dp, y = (-5).dp)
+                                .clip(CircleShape)
+                                .background(theme.accentRed)
+                                .padding(horizontal = 4.5.dp, vertical = 1.5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = badge,
+                                color = Color.White,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = 11.sp,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -297,7 +450,7 @@ fun ChatScreen(
         }
 
         // 3. 选中引用回复时，在输入框正上方平滑展示紧凑引用预览条
-        AnimatedVisibility(
+            AnimatedVisibility(
             visible = replyTarget != null,
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(110)),
@@ -311,22 +464,28 @@ fun ChatScreen(
                     } else {
                         target.text
                     },
-                    onCancel = { replyTarget = null },
+                    onCancel = { replyToId.value = null },
                 )
             }
         }
 
         // 4. 紧贴底栏/键盘上沿的清爽输入栏（支持语音条录音、回车直接发送、轻量换行、连发不锁死）
         ChatComposerBar(
-            value = draftText,
+            text = draftText,
             isRecordingVoice = ui.isRecordingChatVoice,
+            isPreparingVoice = ui.isPreparingChatVoice,
             voiceDurationSec = ui.chatVoiceDurationSec,
-            onValueChange = { draftText = it },
-            onInsertNewline = { draftText += "\n" },
+            pendingImages = ui.pendingChatImages,
+            onValueChange = { draftText.value = it },
+            onInsertNewline = { draftText.value += "\n" },
             onSend = { submitDraft() },
             onStartVoice = actions.onStartChatVoiceRecord,
             onStopAndSendVoice = actions.onStopAndSendChatVoice,
             onCancelVoice = actions.onCancelChatVoiceRecord,
+            onPickImage = {
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onRemovePendingImage = actions.onRemovePendingChatImage,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = bottomBarInset),
@@ -394,10 +553,10 @@ private fun ReplyPreviewStrip(
 private fun ChatTopNavigationBar(
     name: String,
     museOnline: Boolean,
-    bridgeOnline: Boolean,
     isPaired: Boolean,
     callActive: Boolean,
     isCloudTyping: Boolean,
+    pendingCount: Int,
     onCallClick: () -> Unit,
     onHeaderClick: () -> Unit,
 ) {
@@ -405,14 +564,14 @@ private fun ChatTopNavigationBar(
     val statusText = when {
         callActive -> "语音通话中"
         isCloudTyping -> "对方正在输入..."
+        pendingCount > 0 -> "消息发送中..."
         museOnline -> "在线 · 官方加密通道"
-        bridgeOnline -> "在线 · 桥接通道"
         isPaired -> "已配对 · 连接中"
         else -> "未配对"
     }
     val dotColor = when {
-        callActive || museOnline || bridgeOnline -> theme.accentEmerald
-        isPaired -> theme.accentAmber
+        callActive || museOnline -> theme.accentEmerald
+        isPaired || pendingCount > 0 -> theme.accentAmber
         else -> theme.textMuted
     }
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
@@ -519,9 +678,13 @@ private fun ChatTopNavigationBar(
 private fun ChatBubbleRow(
     message: ChatUiMessage,
     assistantName: String,
+    timeDividerLabel: String?,
     isPlayingTts: Boolean,
     isLoadingTts: Boolean,
     onPlayVoice: () -> Unit,
+    onRetry: () -> Unit,
+    onSubmitWidget: (cloudMessageId: String, widgetId: String, label: String) -> Unit,
+    onRetryInboundImage: (cloudMessageId: String, imageId: String) -> Unit,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onClickQuote: (String) -> Unit,
@@ -530,6 +693,10 @@ private fun ChatBubbleRow(
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val density = LocalDensity.current
+
+    if (!timeDividerLabel.isNullOrBlank()) {
+        ChatTimeDivider(label = timeDividerLabel)
+    }
 
     if (message.role == ChatRole.SYSTEM) {
         Box(
@@ -656,8 +823,23 @@ private fun ChatBubbleRow(
                                         onClick = { message.replyToId?.let(onClickQuote) },
                                     )
                                 }
-                                if (message.voiceDurationSec != null) {
-                                    Row(
+                                when {
+                                    !message.localImagePath.isNullOrBlank() -> {
+                                        AsyncChatImage(
+                                            path = message.localImagePath,
+                                            tint = theme.bubbleUserText,
+                                        )
+                                        val caption = ChatAttachmentPolicy.imageCaptionFor(message.text)
+                                        if (caption.isNotEmpty()) {
+                                            Text(
+                                                text = caption,
+                                                color = theme.bubbleUserText,
+                                                fontSize = 14.5.sp,
+                                                lineHeight = 20.sp,
+                                            )
+                                        }
+                                    }
+                                    message.voiceDurationSec != null -> Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                                     ) {
@@ -674,8 +856,26 @@ private fun ChatBubbleRow(
                                             fontWeight = FontWeight.Medium,
                                         )
                                     }
-                                } else {
-                                    Text(
+                                    message.inboundImages.isNotEmpty() -> {
+                                        InboundImageStack(
+                                            images = message.inboundImages,
+                                            tint = theme.bubbleUserText,
+                                            fromUser = true,
+                                            onRetry = { imageId ->
+                                                val cloudId = message.cloudMessageId
+                                                if (!cloudId.isNullOrBlank()) onRetryInboundImage(cloudId, imageId)
+                                            },
+                                        )
+                                        if (message.text.isNotBlank()) {
+                                            Text(
+                                                text = message.text,
+                                                color = theme.bubbleUserText,
+                                                fontSize = 14.5.sp,
+                                                lineHeight = 20.sp,
+                                            )
+                                        }
+                                    }
+                                    else -> Text(
                                         text = message.text,
                                         color = theme.bubbleUserText,
                                         fontSize = 14.5.sp,
@@ -684,23 +884,65 @@ private fun ChatBubbleRow(
                                 }
                             }
 
-                            BubbleContextMenu(
-                                expanded = menuExpanded,
-                                onDismiss = { menuExpanded = false },
-                                canPlayTts = false,
-                                onReply = {
-                                    menuExpanded = false
-                                    onReply()
-                                },
-                                onCopy = {
-                                    menuExpanded = false
-                                    onCopy()
-                                },
-                                onPlayTts = { menuExpanded = false },
-                            )
+                            if (menuExpanded) {
+                                BubbleContextMenu(
+                                    expanded = true,
+                                    onDismiss = { menuExpanded = false },
+                                    canPlayTts = false,
+                                    onReply = {
+                                        menuExpanded = false
+                                        onReply()
+                                    },
+                                    onCopy = {
+                                        menuExpanded = false
+                                        onCopy()
+                                    },
+                                    onPlayTts = { menuExpanded = false },
+                                )
+                            }
                         }
                         Spacer(Modifier.height(3.dp))
-                        TimeStampLabel(timestampMs = message.timestampMs, alignEnd = true)
+                        val failed = message.deliveryStatus == ChatDeliveryStatus.FAILED
+                        if (failed || message.deliveryStatus == ChatDeliveryStatus.SENDING) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (failed) {
+                                    Text(
+                                        text = "未发送",
+                                        color = theme.accentRed,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "重新发送",
+                                        color = theme.accentPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(onClick = onRetry)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 1.4.dp,
+                                        color = theme.textSecondary,
+                                    )
+                                    Text("发送中", color = theme.textSecondary, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        if (failed) {
+                            Text(
+                                text = message.deliveryError ?: "发送失败，请检查网络后重试",
+                                color = theme.accentRed,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 1.dp),
+                            )
+                        }
                     }
                 }
                 ChatRole.ASSISTANT -> {
@@ -760,6 +1002,18 @@ private fun ChatBubbleRow(
                                             preview = message.replyToPreview,
                                             onUserBubble = false,
                                             onClick = { message.replyToId?.let(onClickQuote) },
+                                        )
+                                    }
+
+                                    if (message.inboundImages.isNotEmpty()) {
+                                        InboundImageStack(
+                                            images = message.inboundImages,
+                                            tint = theme.textSecondary,
+                                            onRetry = { imageId ->
+                                                message.cloudMessageId?.takeIf { it.isNotBlank() }?.let {
+                                                    onRetryInboundImage(it, imageId)
+                                                }
+                                            },
                                         )
                                     }
 
@@ -841,34 +1095,230 @@ private fun ChatBubbleRow(
                                             textColor = theme.textPrimary,
                                         )
                                     }
+                                    if (message.widgets.isNotEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            message.widgets.forEach { widget ->
+                                                OptionWidgetCard(
+                                                    widget = widget,
+                                                    enabled = !message.cloudMessageId.isNullOrBlank(),
+                                                    onSelect = { label ->
+                                                        message.cloudMessageId?.takeIf { it.isNotBlank() }?.let {
+                                                            onSubmitWidget(it, widget.id, label)
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
 
-                                BubbleContextMenu(
-                                    expanded = menuExpanded,
-                                    onDismiss = { menuExpanded = false },
-                                    canPlayTts = !message.streaming && (!message.cloudMessageId.isNullOrBlank() || !message.ttsAudioPath.isNullOrBlank()),
-                                    onReply = {
-                                        menuExpanded = false
-                                        onReply()
-                                    },
-                                    onCopy = {
-                                        menuExpanded = false
-                                        onCopy()
-                                    },
-                                    onPlayTts = {
-                                        menuExpanded = false
-                                        onPlayVoice()
-                                    },
-                                )
+                                if (menuExpanded) {
+                                    BubbleContextMenu(
+                                        expanded = true,
+                                        onDismiss = { menuExpanded = false },
+                                        canPlayTts = !message.streaming && (!message.cloudMessageId.isNullOrBlank() || !message.ttsAudioPath.isNullOrBlank()),
+                                        onReply = {
+                                            menuExpanded = false
+                                            onReply()
+                                        },
+                                        onCopy = {
+                                            menuExpanded = false
+                                            onCopy()
+                                        },
+                                        onPlayTts = {
+                                            menuExpanded = false
+                                            onPlayVoice()
+                                        },
+                                    )
+                                }
                             }
 
-                            Spacer(Modifier.height(3.dp))
-                            TimeStampLabel(timestampMs = message.timestampMs, alignEnd = false)
                         }
                     }
                 }
                 ChatRole.SYSTEM -> Unit
             }
+        }
+    }
+}
+
+@Composable
+private fun OptionWidgetCard(
+    widget: ChatOptionWidget,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val locked = widget.selectedText != null ||
+        widget.pendingSelection != null ||
+        (widget.sendError != null && !widget.retryable)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        widget.title?.takeIf { it.isNotBlank() }?.let { title ->
+            Text(
+                text = title,
+                color = theme.textPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 18.sp,
+            )
+        }
+        widget.options.forEach { option ->
+            val selected = widget.selectedText == option
+            val pending = widget.pendingSelection == option
+            val canTap = enabled && !locked
+            val shape = RoundedCornerShape(10.dp)
+            val container = when {
+                selected -> theme.accentEmerald.copy(alpha = if (theme.isDark) 0.18f else 0.13f)
+                pending -> theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)
+                else -> theme.glassSurface.copy(alpha = if (theme.isDark) 0.50f else 0.72f)
+            }
+            val outline = when {
+                selected -> theme.accentEmerald.copy(alpha = 0.50f)
+                pending -> theme.accentPrimary.copy(alpha = 0.55f)
+                else -> theme.divider
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (!selected && !pending && locked) 0.58f else 1f)
+                    .clip(shape)
+                    .background(container)
+                    .border(0.8.dp, outline, shape)
+                    .clickable(enabled = canTap) { onSelect(option) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (pending) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = theme.accentPrimary,
+                    )
+                } else if (selected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "已选择",
+                        tint = theme.accentEmerald,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                Text(
+                    text = option,
+                    color = if (selected) theme.textPrimary else theme.textPrimary.copy(alpha = 0.92f),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = if (selected || pending) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        widget.pendingSelection?.let { pending ->
+            Text(
+                text = "正在发送「$pending」…",
+                color = theme.textSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+        }
+        widget.sendError?.takeIf { it.isNotBlank() }?.let { error ->
+            Text(
+                text = if (widget.retryable) "发送失败：$error（点选项重试）" else error,
+                color = theme.accentRed,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InboundImageStack(
+    images: List<ChatInboundImage>,
+    tint: Color,
+    fromUser: Boolean = false,
+    onRetry: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        images.forEach { image ->
+            InboundImageItem(image = image, tint = tint, fromUser = fromUser, onRetry = { onRetry(image.id) })
+        }
+    }
+}
+
+@Composable
+private fun InboundImageItem(
+    image: ChatInboundImage,
+    tint: Color,
+    fromUser: Boolean,
+    onRetry: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val shape = RoundedCornerShape(10.dp)
+    val localPath = image.localPath
+    // 用户气泡是蓝底，错误态与加载占位沿用白字和半透明浅底，避免主题红色叠在蓝色上发暗。
+    val errorBg = if (fromUser) Color.White.copy(alpha = 0.14f)
+        else theme.accentRed.copy(alpha = if (theme.isDark) 0.12f else 0.07f)
+    val errorBorder = if (fromUser) Color.White.copy(alpha = 0.28f) else theme.accentRed.copy(alpha = 0.28f)
+    val errorTitle = if (fromUser) Color.White else theme.textPrimary
+    val errorDetail = if (fromUser) Color.White.copy(alpha = 0.82f) else theme.textSecondary
+    val retryColor = if (fromUser) Color.White else theme.accentPrimary
+    when {
+        !localPath.isNullOrBlank() -> AsyncChatImage(
+            path = localPath,
+            tint = tint,
+            contentDescription = if (fromUser) "我发送的图片" else "Muse 发送的图片",
+        )
+        !image.error.isNullOrBlank() -> Column(
+            modifier = Modifier
+                .width(230.dp)
+                .clip(shape)
+                .background(errorBg)
+                .border(0.8.dp, errorBorder, shape)
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+        ) {
+            Text(
+                text = "图片没能加载",
+                color = errorTitle,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = image.error,
+                color = errorDetail,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "重试",
+                color = retryColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onRetry)
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+            )
+        }
+        else -> Row(
+            modifier = Modifier
+                .width(220.dp)
+                .height(108.dp)
+                .clip(shape)
+                .background(if (fromUser) Color.White.copy(alpha = 0.12f) else theme.divider.copy(alpha = 0.22f))
+                .border(0.8.dp, if (fromUser) Color.White.copy(alpha = 0.22f) else theme.divider, shape),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 1.7.dp,
+                color = if (fromUser) Color.White else theme.accentPrimary,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("正在加载图片…", color = tint, fontSize = 12.sp)
         }
     }
 }
@@ -962,38 +1412,221 @@ private fun BubbleContextMenu(
     }
 }
 
+/** 聊天流里的日期/时间分隔：仅在跨日或与上一条间隔达到 5 分钟时出现。 */
 @Composable
-private fun TimeStampLabel(timestampMs: Long, alignEnd: Boolean) {
+private fun ChatTimeDivider(label: String) {
     val theme = LocalRingTheme.current
-    Text(
-        text = formatShortTime(timestampMs),
-        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
-        fontSize = 10.5.sp,
-        modifier = if (theme.appearance.hasWallpaper) {
-            Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(theme.glassSurface.copy(alpha = 0.72f))
-                .padding(horizontal = 6.dp, vertical = 1.dp)
-        } else {
-            if (alignEnd) Modifier.padding(end = 2.dp) else Modifier.padding(start = 2.dp)
-        },
-    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 1.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(
+                    if (theme.appearance.hasWallpaper) {
+                        theme.glassSurface.copy(alpha = 0.72f)
+                    } else {
+                        Color.Transparent
+                    }
+                )
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/**
+ * 聊天图片在 IO 线程按显示尺寸采样解码，避免大图在主线程解码造成掉帧和额外内存峰值。
+ * 加载期间保留原气泡位置，文件缺失或损坏时才显示不可用提示。
+ */
+@Composable
+private fun AsyncChatImage(
+    path: String,
+    tint: Color,
+    contentDescription: String = "我发送的图片",
+) {
+    var bitmap by remember(path) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(path) { mutableStateOf(false) }
+    LaunchedEffect(path) {
+        val loaded = withContext(Dispatchers.IO) { decodeSampledChatImage(path) }
+        bitmap = loaded
+        failed = loaded == null
+    }
+    val image = bitmap
+    when {
+        image != null -> ComposeImage(
+            bitmap = image,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .widthIn(max = 236.dp)
+                .heightIn(max = 300.dp)
+                .clip(RoundedCornerShape(10.dp)),
+        )
+        failed -> Text("图片在本机已不可用", color = tint, fontSize = 14.sp)
+        else -> Box(
+            modifier = Modifier
+                .width(150.dp)
+                .height(104.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.White.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("图片加载中…", color = tint.copy(alpha = 0.78f), fontSize = 12.5.sp)
+        }
+    }
+}
+
+private fun decodeSampledChatImage(path: String, maxEdgePx: Int = 1080): ImageBitmap? {
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        // 气泡按 1080px 长边解码；输入栏小缩略图传入更小上限，避免为 60dp 预览展开整张大图。
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxEdgePx || bounds.outHeight / sampleSize > maxEdgePx) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeFile(path, options)?.asImageBitmap()
+    }.getOrNull()
+}
+
+/** 输入栏待发送缩略图：横向可滚动，逐张显示进度/失败态，右上角始终提供明确的移除叉号。 */
+@Composable
+private fun PendingImageTray(
+    images: List<PendingChatImage>,
+    onRemove: (String) -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        images.forEachIndexed { index, item ->
+            Box(modifier = Modifier.size(66.dp)) {
+                val shape = RoundedCornerShape(12.dp)
+                Box(
+                    modifier = Modifier
+                        .size(60.dp)
+                        .align(Alignment.BottomStart)
+                        .clip(shape)
+                        .background(theme.inputBg.copy(alpha = 0.90f))
+                        .border(
+                            1.dp,
+                            if (item.state == PendingChatImageState.FAILED) theme.accentRed.copy(alpha = 0.75f)
+                            else theme.divider,
+                            shape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when (item.state) {
+                        PendingChatImageState.READY -> {
+                            var bitmap by remember(item.localPath) { mutableStateOf<ImageBitmap?>(null) }
+                            var finished by remember(item.localPath) { mutableStateOf(false) }
+                            LaunchedEffect(item.localPath) {
+                                bitmap = withContext(Dispatchers.IO) {
+                                    item.localPath?.let { decodeSampledChatImage(it, maxEdgePx = 240) }
+                                }
+                                finished = true
+                            }
+                            val preview = bitmap
+                            when {
+                                preview != null -> ComposeImage(
+                                    bitmap = preview,
+                                    contentDescription = "待发送图片 ${index + 1}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                !finished -> CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = theme.accentPrimary,
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = "待发送图片 ${index + 1} 预览不可用",
+                                    tint = theme.textMuted,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        }
+                        PendingChatImageState.PREPARING -> Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(17.dp),
+                                strokeWidth = 2.dp,
+                                color = theme.accentPrimary,
+                            )
+                            Text("准备中", color = theme.textSecondary, fontSize = 9.sp)
+                        }
+                        PendingChatImageState.FAILED -> Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = "待发送图片 ${index + 1} 添加失败",
+                                tint = theme.accentRed,
+                                modifier = Modifier.size(21.dp),
+                            )
+                            Text("不可用", color = theme.accentRed, fontSize = 9.sp)
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD91C1C1E))
+                        .border(1.dp, Color.White.copy(alpha = 0.82f), CircleShape)
+                        .clickable { onRemove(item.id) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除第 ${index + 1} 张待发送图片",
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun ChatComposerBar(
-    value: String,
+    text: State<String>,
     isRecordingVoice: Boolean,
+    isPreparingVoice: Boolean,
     voiceDurationSec: Float,
+    pendingImages: List<PendingChatImage>,
     onValueChange: (String) -> Unit,
     onInsertNewline: () -> Unit,
     onSend: () -> Unit,
     onStartVoice: () -> Unit,
     onStopAndSendVoice: () -> Unit,
     onCancelVoice: () -> Unit,
+    onPickImage: () -> Unit,
+    onRemovePendingImage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val theme = LocalRingTheme.current
+    // 只在这里读取输入状态：每次按键仅重组输入栏，不牵动上方的聊天消息列表。
+    val value = text.value
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
         (theme.appearance.glassOpacity + 0.08f).coerceIn(0.48f, 0.94f)
     } else {
@@ -1083,27 +1716,70 @@ private fun ChatComposerBar(
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (pendingImages.isNotEmpty()) {
+                        PendingImageTray(
+                            images = pendingImages,
+                            onRemove = onRemovePendingImage,
+                        )
+                        val failedError = pendingImages.firstNotNullOfOrNull { item ->
+                            if (item.state == PendingChatImageState.FAILED) item.error ?: "读取图片失败" else null
+                        }
+                        if (failedError != null) {
+                            Text(
+                                text = "图片未添加：$failedError（可点叉移除）",
+                                color = theme.accentRed,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
                     Box(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
                             .background(theme.divider.copy(alpha = 0.45f))
-                            .bouncyClick(onClick = onStartVoice),
+                            .bouncyClick(onClick = onPickImage),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Mic,
-                            contentDescription = "发送语音消息",
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "选择图片",
                             tint = theme.textPrimary,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(theme.divider.copy(alpha = 0.45f))
+                            .bouncyClick(onClick = { if (!isPreparingVoice) onStartVoice() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isPreparingVoice) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 1.8.dp,
+                                color = theme.accentPrimary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = "发送语音消息",
+                                tint = theme.textPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
 
                     val inputShape = RoundedCornerShape(18.dp)
@@ -1163,7 +1839,7 @@ private fun ChatComposerBar(
                         }
                     }
 
-                    val canSend = value.isNotBlank()
+                    val canSend = ChatAttachmentPolicy.canSend(value, pendingImages)
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -1178,6 +1854,7 @@ private fun ChatComposerBar(
                             tint = if (canSend) Color.White else theme.textMuted,
                             modifier = Modifier.size(18.dp),
                         )
+                    }
                     }
                 }
             }

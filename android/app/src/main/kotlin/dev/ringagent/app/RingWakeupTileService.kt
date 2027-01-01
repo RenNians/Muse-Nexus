@@ -18,14 +18,14 @@ class RingWakeupTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val isActive = RingAgentForegroundService.museCallActive.value
-        val serviceIntent = Intent(this, RingAgentForegroundService::class.java).apply {
+        val isActive = NexusForegroundService.museCallActive.value
+        val serviceIntent = Intent(this, NexusForegroundService::class.java).apply {
             action = if (isActive) {
-                RingAgentForegroundService.ACTION_HANGUP_ACTIVE_CALL
+                NexusForegroundService.ACTION_HANGUP_ACTIVE_CALL
             } else {
-                RingAgentForegroundService.ACTION_WAKEUP_TO_ISLAND
+                NexusForegroundService.ACTION_WAKEUP_TO_ISLAND
             }
-            putExtra(RingAgentForegroundService.EXTRA_WAKEUP_SOURCE, "qs_tile")
+            putExtra(NexusForegroundService.EXTRA_WAKEUP_SOURCE, "qs_tile")
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         syncTileState()
@@ -33,7 +33,7 @@ class RingWakeupTileService : TileService() {
 
     private fun syncTileState() {
         val tile = qsTile ?: return
-        val active = RingAgentForegroundService.museCallActive.value
+        val active = NexusForegroundService.museCallActive.value
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = if (active) "通话中·点此挂断" else "呼叫 Muse"
         tile.updateTile()

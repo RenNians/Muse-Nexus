@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import android.widget.Toast
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.ringagent.app.ui.RingAppActions
@@ -34,11 +35,16 @@ import dev.ringagent.app.ui.RingAppUiState
 import dev.ringagent.root.RootGuardManager
 import dev.ringagent.root.RootGuardRule
 import dev.ringagent.root.RootStatus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 /**
- * 灵响 RingAgent 主入口（BETA 0.2 微信/Telegram 通讯级精装修版）。
+ * Nexus 主入口。
  *
  * 彻底移除原生 ActionBar 顶条，开启透明 Edge-to-Edge 沉浸式状态栏（随深浅主题自动切换图标黑白），
  * 并将全部界面模块化拆分至 `dev.ringagent.app.ui` 包（对话 / 动态 / 独立设置 / 四步首次引导）。
@@ -48,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var voiceprintRecorder: VoiceprintSampleRecorder
     private lateinit var chatVoiceRecorder: ChatVoiceRecorder
     private var hasOverlayPermission by mutableStateOf(false)
+    private var hasFullScreenPermission by mutableStateOf(false)
     private var hasNotificationListenerPermission by mutableStateOf(false)
     private var isInForeground by mutableStateOf(true)
 
@@ -69,10 +76,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppearanceStore.init(this)
         RingChatAndFeedStore.init(this)
+        PendingChatImageStore.init(this)
+        MuseExperienceStore.init(this)
+        DeviceStatusPermissions.init(this)
 
         voiceprintRecorder = VoiceprintSampleRecorder(this)
         chatVoiceRecorder = ChatVoiceRecorder(this)
         hasOverlayPermission = Settings.canDrawOverlays(this)
+        hasFullScreenPermission = FullScreenIntentAccess.isGranted(this)
         hasNotificationListenerPermission = NotificationManagerCompat
             .getEnabledListenerPackages(this)
             .contains(packageName)
@@ -87,8 +98,6 @@ class MainActivity : ComponentActivity() {
         }
         requestPermissionsLauncher.launch(needed.toTypedArray())
 
-        val prefs = getSharedPreferences("ringagent_p0_prefs", MODE_PRIVATE)
-        val defaultWs = "wss://your-bridge-domain.example/ws/v1/device"
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
         val fileTransferManager = FileTransferManager(this)
@@ -97,6 +106,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appearance by AppearanceStore.state.collectAsState()
             val wallpaperFeedback by AppearanceStore.wallpaperFeedback.collectAsState()
+            val wallpaperFeedbackTone by AppearanceStore.wallpaperFeedbackTone.collectAsState()
             val scope = rememberCoroutineScope()
 
             // 根据深色/浅色主题动态切换系统透明状态栏与导航栏图标颜色
@@ -151,37 +161,38 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = ringColorScheme
             ) {
-                val connectionState by RingAgentForegroundService.connectionState.collectAsState()
-                val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
+                val museCallActive by NexusForegroundService.museCallActive.collectAsState()
                 val museUi by museController.uiState.collectAsState()
                 val isCloudTyping by museController.cloudTyping.collectAsState()
                 val kwsLiveStatus by OfflineWakeWordController.liveStatus.collectAsState()
                 val chatMessages by RingChatAndFeedStore.messages.collectAsState()
+                val pendingChatImages by PendingChatImageStore.images.collectAsState()
                 val feedItems by RingChatAndFeedStore.feed.collectAsState()
                 val playingTtsMessageId by ChatVoicePlayer.playingMessageId.collectAsState()
 
-                var pendingChatCount by remember { mutableIntStateOf(0) }
-                var isRecordingChatVoice by remember { mutableStateOf(false) }
-                var chatVoiceDurationSec by remember { mutableFloatStateOf(0f) }
+                LaunchedEffect(Unit) {
+                    PendingChatImageStore.notices.collect { notice ->
+                        Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
+                    }
+                }
+
+            var pendingChatCount by remember { mutableIntStateOf(0) }
+            var isRecordingChatVoice by remember { mutableStateOf(false) }
+            var isPreparingChatVoice by remember { mutableStateOf(false) }
+            var chatVoiceDurationSec by remember { mutableFloatStateOf(0f) }
                 var chatVoiceHint by remember { mutableStateOf("") }
                 var loadingTtsMessageId by remember { mutableStateOf<String?>(null) }
-                var wsUrl by remember { mutableStateOf(prefs.getString("ws_url", defaultWs) ?: defaultWs) }
-                var deviceId by remember { mutableStateOf(prefs.getString("device_id", "oneplus-ace3") ?: "oneplus-ace3") }
-                var deviceToken by remember { mutableStateOf(prefs.getString("device_token", "") ?: "") }
-                var callMode by remember {
-                    mutableStateOf(
-                        prefs.getString(
-                            RingAgentForegroundService.PREF_CALL_MODE,
-                            RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL,
-                        ) ?: RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
-                    )
-                }
+                // 多图批次、文字配文与普通连发统一排队，保证官方通道上的消息顺序与用户点击顺序一致。
+                val outboundMutex = remember { Mutex() }
                 var museSdkTokenInput by remember { mutableStateOf("") }
                 var museTokenHintMsg by remember { mutableStateOf("") }
                 var fileSettings by remember { mutableStateOf(fileTransferManager.loadSettings()) }
                 var notifForwardEnabled by remember { mutableStateOf(NotificationForwardingStore.isEnabled(this)) }
-                var notifWhitelist by remember { mutableStateOf(NotificationForwardingStore.getWhitelist(this)) }
                 var notifStats by remember { mutableStateOf(NotificationForwardingStore.getStats(this)) }
+                val notifStatsRevision by NotificationForwardingStore.statsRevision.collectAsState()
+                LaunchedEffect(notifStatsRevision) {
+                    notifStats = NotificationForwardingStore.getStats(this@MainActivity)
+                }
                 var kwsEnabled by remember { mutableStateOf(wakeWordController.isEnabled()) }
                 var kwsScreenOnOnly by remember { mutableStateOf(wakeWordController.isScreenOnOnly()) }
                 var kwsEngineMode by remember { mutableStateOf(wakeWordController.getEngineMode()) }
@@ -205,7 +216,7 @@ class MainActivity : ComponentActivity() {
                         vpStatus = st
                         vpMessage = when {
                             !st.ready -> st.loadError.ifBlank { "本地声纹引擎未就绪" }
-                            !st.enabled -> "声纹锁已关闭（自定义音色通话将直通服务端）"
+                            !st.enabled -> "声纹锁已关闭（官方通话会直接发送麦克风声音）"
                             st.enrolled -> "已生效（已录 ${st.enrolledCount} 句 · 旁人声音直接在手机端拦截）"
                             else -> "模型已就绪，录制 3 句你的声音即可开启端侧声纹锁"
                         }
@@ -238,9 +249,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun triggerDynamicIslandDemo(kind: String) {
-                    val intent = Intent(this, RingAgentForegroundService::class.java).apply {
-                        action = RingAgentForegroundService.ACTION_PREVIEW_DYNAMIC_ISLAND
-                        putExtra(RingAgentForegroundService.EXTRA_DEMO_KIND, kind)
+                    val intent = Intent(this, NexusForegroundService::class.java).apply {
+                        action = NexusForegroundService.ACTION_PREVIEW_DYNAMIC_ISLAND
+                        putExtra(NexusForegroundService.EXTRA_DEMO_KIND, kind)
                     }
                     ContextCompat.startForegroundService(this, intent)
                 }
@@ -263,7 +274,7 @@ class MainActivity : ComponentActivity() {
                     if (museController.uiState.value.isPaired) {
                         museController.ensureLinkRunning()
                     }
-                    // 零 VPS 自动拉起核心服务：官方已配对 / 开启灵动岛常驻 / 开启离线唤醒均无需连接 VPS 即可独立工作
+                    // 官方配对、灵动岛常驻或离线唤醒任一启用时，拉起核心前台服务
                     if (museController.uiState.value.isPaired ||
                         AppearanceStore.state.value.islandPersistentIdle ||
                         wakeWordController.isEnabled()
@@ -276,24 +287,25 @@ class MainActivity : ComponentActivity() {
                 val uiState = RingAppUiState(
                     appearance = appearance,
                     wallpaperFeedback = wallpaperFeedback,
-                    connectionState = connectionState,
+                    wallpaperFeedbackTone = wallpaperFeedbackTone,
                     museCallActive = museCallActive,
                     museUi = museUi,
                     chatMessages = chatMessages,
                     pendingChatCount = pendingChatCount,
                     isCloudTyping = isCloudTyping,
                     isRecordingChatVoice = isRecordingChatVoice,
+                    isPreparingChatVoice = isPreparingChatVoice,
                     chatVoiceDurationSec = chatVoiceDurationSec,
                     chatVoiceHint = chatVoiceHint,
+                    pendingChatImages = pendingChatImages,
                     playingTtsMessageId = playingTtsMessageId,
                     loadingTtsMessageId = loadingTtsMessageId,
                     feedItems = feedItems,
                     hasOverlayPermission = hasOverlayPermission,
+                    hasFullScreenPermission = hasFullScreenPermission,
                     hasNotificationListenerPermission = hasNotificationListenerPermission,
-                    callMode = callMode,
                     fileSettings = fileSettings,
                     notifForwardEnabled = notifForwardEnabled,
-                    notifWhitelist = notifWhitelist,
                     notifStats = notifStats,
                     kwsEnabled = kwsEnabled,
                     kwsScreenOnOnly = kwsScreenOnOnly,
@@ -307,9 +319,6 @@ class MainActivity : ComponentActivity() {
                     rootForceUnmute = rootForceUnmute,
                     museSdkTokenInput = museSdkTokenInput,
                     museTokenHintMsg = museTokenHintMsg,
-                    wsUrl = wsUrl,
-                    deviceId = deviceId,
-                    deviceToken = deviceToken,
                     vpStatus = vpStatus,
                     vpMessage = vpMessage,
                     isRecordingVp = isRecordingVp,
@@ -333,11 +342,16 @@ class MainActivity : ComponentActivity() {
                     chatVoiceHint = ""
                     scope.launch {
                         val outFile = File(File(cacheDir, "tts"), "${msg.id}.mp3")
-                        museController.synthesizeReplySpeech(cloudId, outFile)
-                            .onSuccess { file ->
-                                val dur = ChatVoicePlayer.readAudioDurationSec(file)
-                                RingChatAndFeedStore.attachTtsAudio(msg.id, file.absolutePath, dur, asVoiceBubble = msg.isVoiceMessage)
-                                ChatVoicePlayer.playFile(msg.id, file) { err -> chatVoiceHint = err }
+                        // 合成与媒体元数据读取都在 IO 线程完成，避免播放前卡住主线程。
+                        val fetched = withContext(Dispatchers.IO) {
+                            museController.synthesizeReplySpeech(cloudId, outFile).mapCatching { file ->
+                                file to ChatVoicePlayer.readAudioDurationSec(file)
+                            }
+                        }
+                        fetched
+                            .onSuccess { (audioFile, dur) ->
+                                RingChatAndFeedStore.attachTtsAudio(msg.id, audioFile.absolutePath, dur, asVoiceBubble = msg.isVoiceMessage)
+                                ChatVoicePlayer.playFile(msg.id, audioFile) { err -> chatVoiceHint = err }
                             }
                             .onFailure { err ->
                                 chatVoiceHint = err.message ?: "语音拉取失败"
@@ -348,42 +362,122 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                /** 按消息自身的本机副本选择通道重发；文本沿用同一条引用上下文。 */
+                suspend fun performOutbound(msg: ChatUiMessage): Result<Unit> {
+                    val imagePath = msg.localImagePath
+                    if (!imagePath.isNullOrBlank()) {
+                        val bytes = withContext(Dispatchers.IO) { runCatching { File(imagePath).readBytes() }.getOrNull() }
+                        if (bytes == null) return Result.failure(IllegalStateException("本机图片副本已不可用，无法重试"))
+                        val mime = msg.localMimeType ?: when (imagePath.substringAfterLast('.', "").lowercase()) {
+                            "png" -> "image/png"
+                            "gif" -> "image/gif"
+                            "webp" -> "image/webp"
+                            else -> "image/jpeg"
+                        }
+                        // 官方 sendImage 的 message 字段就是图片配文；重试同一条消息时原样带上。
+                        return museController.sendImageChatNonBlocking(
+                            bytes,
+                            mime,
+                            File(imagePath).name,
+                            ChatAttachmentPolicy.imageCaptionFor(msg.text),
+                        )
+                    }
+                    val voicePath = msg.localVoicePath
+                    if (!voicePath.isNullOrBlank()) {
+                        val bytes = withContext(Dispatchers.IO) { runCatching { File(voicePath).readBytes() }.getOrNull() }
+                        if (bytes == null) return Result.failure(IllegalStateException("本机语音副本已不可用，无法重试"))
+                        return museController.sendVoiceChatNonBlocking(bytes)
+                    }
+                    return museController.sendTextChatNonBlocking(ChatDeliveryPolicy.wireTextFor(msg))
+                }
+
+                suspend fun deliverOutbound(msg: ChatUiMessage) {
+                    try {
+                        val outcome = try {
+                            outboundMutex.withLock { performOutbound(msg) }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Result.failure(t)
+                        }
+                        outcome.onSuccess {
+                            RingChatAndFeedStore.setDeliveryStatus(msg.id, ChatDeliveryStatus.SENT)
+                        }.onFailure { err ->
+                            val reason = ChatDeliveryPolicy.describeFailure(err)
+                            RingChatAndFeedStore.setDeliveryStatus(msg.id, ChatDeliveryStatus.FAILED, reason)
+                        }
+                    } finally {
+                        pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
+                    }
+                }
+
+                fun startOutbound(msg: ChatUiMessage) {
+                    pendingChatCount += 1
+                    scope.launch { deliverOutbound(msg) }
+                }
+
+                fun retryOutbound(msg: ChatUiMessage) {
+                    // 只允许 failed → sending，连点按钮时第二次调用直接返回，避免重复提交。
+                    if (!RingChatAndFeedStore.setDeliveryStatus(
+                            id = msg.id,
+                            status = ChatDeliveryStatus.SENDING,
+                            onlyFromFailed = true,
+                        )
+                    ) return
+                    chatVoiceHint = ""
+                    pendingChatCount += 1
+                    scope.launch { deliverOutbound(msg) }
+                }
+
                 val actions = RingAppActions(
-                    onSendChatMessage = { text, replyTo ->
-                        // 非阻塞多条连发：消息即时入列发送至云端同一会话，不再每条插假占位框，
-                        // 回复由常驻 /chat/subscribe 流式推送，完整支持连发 2 条/多条一起阅读。
+                    onSendChatDraft = { text, replyTo, pendingImageIds ->
+                        // 输入栏一次提交：先原子认领已就绪图片，再按“文字+首图配文/其余图片”落为多条本机消息。
+                        // 官方单次 sendImage 只携带一张附件；多图由同一批发送依次走官方通道，不伪造批次协议。
                         val now = System.currentTimeMillis()
-                        val rand = (100..999).random()
                         chatVoiceHint = ""
+                        val readyImages = PendingChatImageStore.takeReady(pendingImageIds)
                         val assistantLabel = museUi.museName?.ifBlank { "Muse" } ?: "Muse"
                         val quotedSender = replyTo?.let { if (it.role == ChatRole.USER) "我" else assistantLabel }
                         val quotedPreview = replyTo?.text?.replace('\n', ' ')?.take(90)
-                        RingChatAndFeedStore.appendMessage(
-                            ChatUiMessage(
-                                id = "u_${now}_$rand",
+                        fun appendTextMessage(content: String) {
+                            val msg = ChatUiMessage(
+                                id = "u_${now}_${(100..999).random()}",
                                 role = ChatRole.USER,
-                                text = text,
+                                text = content,
                                 timestampMs = now,
                                 replyToId = replyTo?.id,
                                 replyToSender = quotedSender,
                                 replyToPreview = quotedPreview,
+                                deliveryStatus = ChatDeliveryStatus.SENDING,
                             )
-                        )
-                        val wireText = if (replyTo != null && !quotedPreview.isNullOrBlank()) {
-                            "[引用回复 ${quotedSender ?: "消息"}：「$quotedPreview」]\n$text"
-                        } else {
-                            text
+                            RingChatAndFeedStore.appendMessage(msg)
+                            startOutbound(msg)
                         }
-                        pendingChatCount += 1
-                        scope.launch {
-                            museController.sendTextChatNonBlocking(wireText)
-                                .onFailure { err ->
-                                    chatVoiceHint = err.message ?: "发送失败，请检查网络或配对状态"
-                                }
-                            pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
+
+                        if (readyImages.isEmpty()) {
+                            if (text.isNotBlank()) appendTextMessage(text)
+                        } else {
+                            // 引用回复依赖文字消息的引用字段，官方图片附件没有该字段；带引用时文字单独成条，仍与图片同一批发出。
+                            val captionOnFirstImage = replyTo == null && text.isNotBlank()
+                            if (text.isNotBlank() && !captionOnFirstImage) appendTextMessage(text)
+                            readyImages.forEachIndexed { index, image ->
+                                val msg = ChatUiMessage(
+                                    id = "ui_${image.timestampMs}_${index}_${(100..999).random()}",
+                                    role = ChatRole.USER,
+                                    text = if (index == 0 && captionOnFirstImage) text else "",
+                                    timestampMs = now + index,
+                                    localImagePath = image.localPath,
+                                    localMimeType = image.mime,
+                                    deliveryStatus = ChatDeliveryStatus.SENDING,
+                                )
+                                RingChatAndFeedStore.appendMessage(msg)
+                                startOutbound(msg)
+                            }
                         }
                     },
+                    onRetryChatMessage = { msg -> retryOutbound(msg) },
                     onStartChatVoiceRecord = {
+                        if (isPreparingChatVoice) return@RingAppActions
                         ChatVoicePlayer.stop()
                         chatVoiceHint = ""
                         chatVoiceDurationSec = 0f
@@ -402,31 +496,41 @@ class MainActivity : ComponentActivity() {
                     },
                     onStopAndSendChatVoice = {
                         isRecordingChatVoice = false
-                        val recorded = chatVoiceRecorder.stopAndBuildWav()
-                        if (recorded == null) {
-                            chatVoiceHint = "说话时间太短，请重新录制"
-                            return@RingAppActions
-                        }
-                        val (wavBytes, durationSec) = recorded
+                        if (isPreparingChatVoice) return@RingAppActions
+                        isPreparingChatVoice = true
                         val now = System.currentTimeMillis()
                         val rand = (100..999).random()
+                        val msgId = "uv_${now}_$rand"
                         chatVoiceHint = ""
-                        RingChatAndFeedStore.appendMessage(
-                            ChatUiMessage(
-                                id = "uv_${now}_$rand",
-                                role = ChatRole.USER,
-                                text = "语音消息（${durationSec}秒）",
-                                timestampMs = now,
-                                voiceDurationSec = durationSec,
-                            )
-                        )
-                        pendingChatCount += 1
+                        // 停止采集、封装 WAV 与落盘都可能耗时数百毫秒，整体放到 IO 线程处理。
                         scope.launch {
-                            museController.sendVoiceChatNonBlocking(wavBytes)
-                                .onFailure { err ->
-                                    chatVoiceHint = err.message ?: "语音发送失败，请检查网络或配对状态"
+                            val prepared = withContext(Dispatchers.IO) {
+                                val recorded = chatVoiceRecorder.stopAndBuildWav()
+                                    ?: return@withContext Result.failure<Pair<Int, File>>(IllegalStateException("说话时间太短，请重新录制"))
+                                val (wavBytes, durationSec) = recorded
+                                runCatching {
+                                    val dir = File(filesDir, "chat_voice").apply { mkdirs() }
+                                    dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(39)?.forEach { it.delete() }
+                                    val file = File(dir, "$msgId.wav").also { it.writeBytes(wavBytes) }
+                                    durationSec to file
                                 }
-                            pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
+                            }
+                            isPreparingChatVoice = false
+                            prepared.onSuccess { (durationSec, voiceFile) ->
+                                val msg = ChatUiMessage(
+                                    id = msgId,
+                                    role = ChatRole.USER,
+                                    text = "语音消息（${durationSec}秒）",
+                                    timestampMs = now,
+                                    voiceDurationSec = durationSec,
+                                    localVoicePath = voiceFile.absolutePath,
+                                    deliveryStatus = ChatDeliveryStatus.SENDING,
+                                )
+                                RingChatAndFeedStore.appendMessage(msg)
+                                startOutbound(msg)
+                            }.onFailure { err ->
+                                chatVoiceHint = err.message ?: "本机无法保存这段语音，请检查存储空间后重试"
+                            }
                         }
                     },
                     onCancelChatVoiceRecord = {
@@ -434,8 +538,16 @@ class MainActivity : ComponentActivity() {
                         chatVoiceRecorder.cancel()
                         chatVoiceDurationSec = 0f
                     },
+                    onPickChatImages = { uris -> PendingChatImageStore.add(uris) },
+                    onRemovePendingChatImage = { id -> PendingChatImageStore.remove(id) },
                     onPlayMessageTts = { msg ->
                         playOrSynthesizeTts(msg)
+                    },
+                    onSubmitWidgetSelection = { cloudMessageId, widgetId, label ->
+                        museController.submitWidgetSelection(cloudMessageId, widgetId, label)
+                    },
+                    onRetryInboundImage = { cloudMessageId, imageId ->
+                        museController.retryInboundImage(cloudMessageId, imageId)
                     },
                     onClearChat = {
                         ChatVoicePlayer.stop()
@@ -446,17 +558,17 @@ class MainActivity : ComponentActivity() {
                     onStartMuseDirectCall = {
                         ContextCompat.startForegroundService(
                             this,
-                            Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_START_MUSE_DIRECT_CALL
+                            Intent(this, NexusForegroundService::class.java).apply {
+                                action = NexusForegroundService.ACTION_START_MUSE_DIRECT_CALL
                             },
                         )
                     },
                     onWakeupToIsland = {
                         ContextCompat.startForegroundService(
                             this,
-                            Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_WAKEUP_TO_ISLAND
-                                putExtra(RingAgentForegroundService.EXTRA_WAKEUP_SOURCE, "manual_island")
+                            Intent(this, NexusForegroundService::class.java).apply {
+                                action = NexusForegroundService.ACTION_WAKEUP_TO_ISLAND
+                                putExtra(NexusForegroundService.EXTRA_WAKEUP_SOURCE, "manual_island")
                             },
                         )
                     },
@@ -464,7 +576,7 @@ class MainActivity : ComponentActivity() {
                         val prevPersistent = AppearanceStore.state.value.islandPersistentIdle
                         AppearanceStore.update(this, transform)
                         val updatedPersistent = AppearanceStore.state.value.islandPersistentIdle
-                        // 开启灵动岛常驻胶囊时立刻拉起核心前台服务，完全不依赖 VPS 桥接
+                        // 开启灵动岛常驻胶囊时立刻拉起核心前台服务
                         if (updatedPersistent && (!prevPersistent || hasOverlayPermission)) {
                             ensureCoreServiceRunning()
                         }
@@ -500,10 +612,6 @@ class MainActivity : ComponentActivity() {
                     onOpenDefaultAssistantSettings = {
                         runCatching { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
                     },
-                    onCallModeChange = { nextMode ->
-                        callMode = nextMode
-                        prefs.edit().putString(RingAgentForegroundService.PREF_CALL_MODE, nextMode).apply()
-                    },
                     onFileSettingsChange = { updated ->
                         fileSettings = updated
                         fileTransferManager.saveSettings(updated)
@@ -513,16 +621,13 @@ class MainActivity : ComponentActivity() {
                         NotificationForwardingStore.setEnabled(this, enabled)
                         notifStats = NotificationForwardingStore.getStats(this)
                     },
-                    onToggleNotifPreset = { preset, checked ->
-                        notifWhitelist = NotificationForwardingStore.togglePreset(this, preset, checked)
-                    },
                     onToggleKws = { enabled ->
                         kwsEnabled = enabled
                         wakeWordController.setEnabled(enabled)
                         ContextCompat.startForegroundService(
                             this,
-                            Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                            Intent(this, NexusForegroundService::class.java).apply {
+                                action = NexusForegroundService.ACTION_SYNC_WAKEWORD
                             },
                         )
                     },
@@ -536,8 +641,8 @@ class MainActivity : ComponentActivity() {
                         if (kwsEnabled) {
                             ContextCompat.startForegroundService(
                                 this,
-                                Intent(this, RingAgentForegroundService::class.java).apply {
-                                    action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                                Intent(this, NexusForegroundService::class.java).apply {
+                                    action = NexusForegroundService.ACTION_SYNC_WAKEWORD
                                 },
                             )
                         }
@@ -549,8 +654,8 @@ class MainActivity : ComponentActivity() {
                         if (kwsEnabled && kwsEngineMode == WakeEngineMode.CUSTOM_CHINESE_KWS) {
                             ContextCompat.startForegroundService(
                                 this,
-                                Intent(this, RingAgentForegroundService::class.java).apply {
-                                    action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                                Intent(this, NexusForegroundService::class.java).apply {
+                                    action = NexusForegroundService.ACTION_SYNC_WAKEWORD
                                 },
                             )
                         }
@@ -624,33 +729,6 @@ class MainActivity : ComponentActivity() {
                         museController.unpair()
                         museTokenHintMsg = "已解除 Muse 设备配对"
                     },
-                    onWsUrlChange = { wsUrl = it },
-                    onDeviceIdChange = { deviceId = it },
-                    onDeviceTokenChange = { deviceToken = it },
-                    onConnectBridge = {
-                        prefs.edit()
-                            .putString("ws_url", wsUrl.trim())
-                            .putString("device_id", deviceId.trim())
-                            .putString("device_token", deviceToken.trim())
-                            .apply()
-                        ContextCompat.startForegroundService(
-                            this,
-                            Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_START
-                                putExtra(RingAgentForegroundService.EXTRA_WS_URL, wsUrl.trim())
-                                putExtra(RingAgentForegroundService.EXTRA_DEVICE_ID, deviceId.trim())
-                                putExtra(RingAgentForegroundService.EXTRA_DEVICE_TOKEN, deviceToken.trim())
-                            },
-                        )
-                    },
-                    onDisconnectBridge = {
-                        // 仅断开可选 VPS 桥接，保留官方 Muse 通道与常驻灵动岛
-                        startService(
-                            Intent(this, RingAgentForegroundService::class.java).apply {
-                                action = RingAgentForegroundService.ACTION_DISCONNECT_BRIDGE
-                            }
-                        )
-                    },
                     onToggleVoiceprintRecord = {
                         if (!isRecordingVp) {
                             recordingSec = 0f
@@ -683,7 +761,7 @@ class MainActivity : ComponentActivity() {
                         val st = vpEngine.setLockEnabled(enabled)
                         vpStatus = st
                         vpMessage = when {
-                            !st.enabled -> "声纹锁已关闭（通话语音将直通服务端）"
+                            !st.enabled -> "声纹锁已关闭（官方通话会直接发送麦克风声音）"
                             st.enrolled -> "端侧声纹锁已开启（已录 ${st.enrolledCount} 句）"
                             else -> "端侧声纹锁已开启，请先录制 3 句你的声音"
                         }
@@ -717,6 +795,7 @@ class MainActivity : ComponentActivity() {
         isActivityInForeground = true
         val prevOverlay = hasOverlayPermission
         hasOverlayPermission = Settings.canDrawOverlays(this)
+        hasFullScreenPermission = FullScreenIntentAccess.isGranted(this)
         hasNotificationListenerPermission = NotificationManagerCompat
             .getEnabledListenerPackages(this)
             .contains(packageName)
@@ -733,8 +812,8 @@ class MainActivity : ComponentActivity() {
         runCatching {
             ContextCompat.startForegroundService(
                 this,
-                Intent(this, RingAgentForegroundService::class.java).apply {
-                    action = RingAgentForegroundService.ACTION_ENSURE_CORE
+                Intent(this, NexusForegroundService::class.java).apply {
+                    action = NexusForegroundService.ACTION_ENSURE_CORE
                 },
             )
         }

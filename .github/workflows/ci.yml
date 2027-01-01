@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Repository and license gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check repository hygiene and notices
+        run: python3 scripts/check_repository.py
+
+  build-test:
+    name: Pinned assets, tests, lint, release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch third-party models with pinned checksums
+        run: python3 scripts/fetch_third_party_assets.py
+      - name: Verify fetched files
+        run: python3 scripts/fetch_third_party_assets.py --check
+      - name: Make Gradle wrapper executable
+        run: chmod +x android/gradlew
+      - name: Run JVM unit tests, Android lint and release assembly
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-ci-reports-${{ github.run_id }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            android/app/build/reports/
+            android/app/build/test-results/
+      - name: Upload unsigned release build for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-ci-unsigned-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 14
+          path: android/app/build/outputs/apk/release/*.apk

@@ -1,59 +1,113 @@
-# 灵响 RingAgent
+# Nexus · Muse-Nexus
 
-开源、模块化、**主脑透传（Brain-agnostic）**的 AI 主动来电与生活管家手机外设框架。
+[简体中文](README.md) · [English](README.en.md)
 
-灵响 RingAgent **本身不是一个独立的 AI Agent**，而是为云端主控大脑（如 Meta Muse、OpenClaw、Dify、n8n 或自建 Agent）打造的一套「专属实时电话机 + 声纹耳朵 + 自定义音色嘴巴 + 手机生活管家工具箱」：
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Status: beta](https://img.shields.io/badge/status-beta-orange.svg)](https://github.com/RenNians/Muse-Nexus/releases)
+[![Platform: Android 9+](https://img.shields.io/badge/platform-Android%209%2B-3ddc84.svg)](https://developer.android.com/guide/topics/manifest/uses-sdk-element)
 
-- **唯一主脑原则（杜绝替身夺舍）**：决策、长期记忆与人设永远归属用户的云端主脑。`LLM_PROVIDER=muse_link` 模式下若主脑桥接未配置，服务端会明确播报未连接提示，严禁静默回退到其他裸模型冒充主脑回复。
-- **MCP + Webhook 双通道工具箱**：通过标准 Streamable HTTP MCP（`POST /mcp`）与 HMAC-SHA256 Webhook 将手机能力暴露给云端主脑——不仅支持主动全屏来电、闹钟未接重呼与离线补呼，还可按模块持续扩展设备状态、通知/短信转发、闹钟自动化及 Root 进阶能力。
-- **手机端侧声纹锁 + 自定义音色语音链路**：安卓端内置本地 Silero VAD + 3D-Speaker CAM++ 声纹门控，在手机本地拦截旁人说话（省跨国带宽与延迟）；服务端支持自由替换 ASR、主脑桥接与自定义克隆音色 TTS。
-- **无 Root 开箱可用 + 可选 Root 插件隔离**：核心来电、语音对话、本地声纹锁与快捷唤醒无需 Root；进阶系统能力隔离在可选 Root 插件中。
-- **协议先行**：`protocol/v1` 作为前后端唯一真相源，带版本号与 JSON Schema 自动校验。
+Nexus 是一个开源的 Android 手机伴侣：通过官方 **Muse Gadget SDK** 把手机连接到云端 Muse，让 Muse 可以打电话、发语音、提醒日程和管理手机状态。对话、记忆与推理留在云端，设备端只负责授权、交互和本地能力，不需要自建服务器。
 
-## 仓库结构
+> 当前公开预发布为 **v0.7.0-beta**。Beta 可能调整接口、界面或数据格式；升级前请阅读对应 Release Notes。
+
+## 功能
+
+- **官方直连**：官方 SDK Token、BLE 配对、加密通道、实时语音与官方原声语音气泡。
+- **聊天体验**：流式文本、官方选项卡片、官方图片卡片、消息时间线、失败重试、草稿恢复和未读状态。
+- **图片先选后发**：系统相册多选，待发缩略图留在输入框上方；可配文、单独移除或清空，确认发送前不上传。发送时压缩至官方附件限制并逐张回显。
+- **手机工具**：来电、语音气泡、手机状态、灵动岛提醒、系统闹钟、打开应用、写入剪贴板、向手机发送文件，共 8 个 `nexus.*` 原生工具；见[工具手册](docs/muse-tools.md)。
+- **生活与通知**：按应用与通知渠道授权转发，本地先过滤验证码、银行等敏感正文；专注与灵动岛提示可由用户逐项控制。
+- **端侧语音**：Silero VAD、CAM++ 声纹比对、sherpa-onnx 离线唤醒词，均在手机本地推理。
+- **开源透明**：应用内“设置 → 关于 Nexus”可查看版本、许可证、隐私说明并手动检查 GitHub 更新。
+
+## 下载与更新
+
+- 安装包与更新日志只在 [GitHub Releases](https://github.com/RenNians/Muse-Nexus/releases) 发布。
+- 应用内采用**方案 A**：用户点击“检查更新”后只读查询 GitHub Releases API；发现新版本时展示版本号和更新说明，由用户选择是否用浏览器打开下载页。**不后台轮询、不静默下载、不自动安装未知来源 APK。**
+- Beta 用户可看到更新的 Beta 或正式版；正式版用户不会被推送 Beta。
+- 当前 Beta APK 使用维护者本地现有升级签名以兼容旧版覆盖安装与数据迁移。它不代表最终生产签名；正式版签名与密钥保管将在发布说明中单独标明。
+
+## 从源码构建
+
+### 环境
+
+- JDK 17 或更新版本（已验证 JDK 21）
+- Android SDK Platform 35 与匹配的 Build Tools
+- Python 3.9+（仅用于下载/校验第三方模型）
+
+### 获取代码与模型
+
+```bash
+git clone https://github.com/RenNians/Muse-Nexus.git
+cd Muse-Nexus
+python scripts/fetch_third_party_assets.py --check
+python scripts/fetch_third_party_assets.py
+```
+
+- `android/app/libs/sherpa-onnx.aar` 是随源码仓库提供的官方 `sherpa-onnx v1.12.21` CPU 预编译制品，版本与 SHA-256 见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 约 28 MiB 的 CAM++、0.6 MiB 的 Silero VAD 与约 31 MiB 的 KWS 模型归档不提交进 Git，由脚本按 [`third_party/assets.lock.json`](third_party/assets.lock.json) 的官方地址下载并校验大小与 SHA-256。脚本不会执行下载内容。
+- 项目自维护的汉字映射 `android/app/src/main/assets/kws_zh/hanzi_tokens.tsv` 随源码提交。
+
+### 构建命令
+
+```powershell
+cd android
+.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest
+```
+
+- Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。Windows 也可以运行根目录的 `build-android.bat`，其输出名为 `Nexus-debug.apk`。
+- Release APK（未签名）：`.\gradlew.bat :app:assembleRelease`。
+- Release 包只包含 `arm64-v8a` 与 `armeabi-v7a` 原生库；模拟器可使用 Debug 或自行构建 x86 变体。请勿把个人签名密钥或 `local.properties` 提交到仓库。
+- 个别 Windows 中文路径环境可能让 Gradle 测试 worker 无法加载类；这不是断言失败，请用 CI 或 WSL 复现测试，或参考 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+首次启动需要在 App 内完成官方 SDK 授权与配对；Nexus 项目不提供、不代管也不提交任何官方 Token。
+
+## 项目结构
 
 ```text
-├── protocol/        # 信令与 Webhook 协议 Schema（唯一真相源）
-├── server/          # Python (FastAPI) 桥接中枢、MCP 工具网关与语音/主脑适配器
-├── android/         # Android (Kotlin + Compose) 客户端
-│   ├── app/             # 主壳工程（Liquid Glass UI、全局灵动岛、文件限额传输、通知白名单转发、端侧声纹锁）
-│   ├── core-protocol/   # 协议强类型实体
-│   ├── core-network/    # WebSocket 长连接与心跳重连
-│   ├── core-media/      # 音频路由与 PCM 采集播放
-│   ├── feature-call/    # iOS Liquid Glass 锁屏全屏来电与通话控制界面
-│   ├── feature-wakeup/  # 可插拔唤醒契约（磁贴 / 默认助理 / 离线 KWS）
-│   └── feature-root/    # 可选 Root 满血守护模块（与无 Root 核心物理隔离）
-├── scripts/         # Android 自动化构建与 Linux 服务端一键部署脚本
-├── docs/            # 架构设计、路线图与调研文档
-└── docker-compose.yml
+.
+├── android/
+│   ├── app/                 # 主应用：聊天、About、更新检查、通知、工具与模型资产
+│   ├── core-media/          # 音频采集与路由
+│   ├── feature-call/        # 来电与通话界面
+│   ├── feature-wakeup/      # 唤醒入口
+│   └── feature-root/        # 可选 Root 增强
+├── docs/                    # 架构、路线、工具手册、第三方与隐私说明
+├── scripts/                 # 构建与可校验的模型下载脚本
+├── third_party/             # 第三方资产锁定清单与许可证原文
+├── .github/                 # CI/CD、Issue/PR 模板与依赖更新配置
+├── LICENSE                  # AGPL-3.0-only
+├── NOTICE                   # 版权与双许可入口
+├── COMMERCIAL-LICENSE.md    # 商业授权说明（非自动授权）
+└── CLA.md                   # 贡献者许可协议
 ```
 
-## 当前进展（BETA 0.1）
+## 隐私与安全
 
-- [x] Monorepo 仓库骨架、`protocol/v1` 协议规范与自动校验
-- [x] Python 桥接服务端（HMAC 鉴权、Streamable HTTP `/mcp` 工具端点、呼叫状态机、离线补呼队列、闹钟防赖床重呼、文件推送、通话历史与字幕落盘）
-- [x] 严格防夺舍大脑路由（`muse_link` 桥接与 `UnconfiguredBrainLLM` 显式保护）
-- [x] Meta 官方 Muse Gadget SDK 原生集成（BLE 一次性配对、Noise XX 加密常驻通道、双向 Opus 实时语音与实时字幕同步）
-- [x] iOS Liquid Glass 液态玻璃界面重做 + 全局顶部灵动岛悬浮胶囊（空闲彻底卸载隐身，通话切后台自动收起为实时波形胶囊）
-- [x] 灵动岛文件与图片限额传输（可配自动下载上限与仅 Wi-Fi 开关，超限弹卡手动确认）
-- [x] 短信与 App 通知白名单转发（本地端侧死拦支付/登录 OTP 验证码，放行快递取件码）+ 原生生活管家技能（电量网络状态、灵动岛提醒、系统闹钟、启动应用、剪贴板写入）
-- [x] 下拉控制中心「呼叫念念」磁贴、默认数字助理快捷键唤醒、离线 `"Hey Muse"` 语音门卫
-- [x] 独立 `feature-root` 可选模块（一键 ColorOS 满血守护 + 强力叫醒防静音）
-- [ ] 自定义克隆音色直连（CosyVoice / Fish Speech）与弱网 LiveKit 传输扩展
-- [ ] 更多上游大脑原生适配器（OpenClaw / Dify / n8n）与插件生态文档
+- Nexus 不运营后端，不收集遥测；聊天、Token、偏好和媒体默认保存在本机。
+- 通知转发默认关闭；验证码、支付、银行等敏感通知先在本机脱敏/拦截，不交给模型或上传。
+- “检查更新”只在用户主动操作时直接访问 `api.github.com`，不上传设备号、手机号、聊天或声纹。详见[隐私说明](PRIVACY.md)。
+- 请勿在 Issue、日志或截图中公开 SDK Token、授权码、手机号、聊天私档或声纹。漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。
 
-## 快速启动服务端（本地开发）
+## 许可证与商业使用
 
-```bash
-cd server
-copy config.example.env .env
-pip install -e ".[dev]"
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```text
+Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
+SPDX-License-Identifier: AGPL-3.0-only
 ```
 
-运行自动化测试：
+- 原创代码、文档、测试与原创资产以 **AGPL-3.0-only** 开源，许可证全文见 [LICENSE](LICENSE)。
+- 如果你需要闭源分发修改版、把修改版嵌入不公开源码的商业产品，或无法履行 AGPL 的源码提供等义务，请联系版权所有者取得**单独书面商业授权**；见 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)。本说明不是自动豁免。
+- 提交贡献前请阅读 [CLA.md](CLA.md)。贡献者保留版权，同时授予项目所有者将贡献用于 AGPL 与另行商业授权的许可。
+- 第三方 SDK、依赖、模型与商标不归本项目所有，清单与许可原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 及 [第三方审计说明](docs/third-party-and-licensing.md)。
 
-```bash
-cd server
-pytest -v
-```
+## 参与贡献
+
+欢迎提交可复现的 Bug、测试、文档、可访问性改进与经过真机验证的 Pull Request。先读 [CONTRIBUTING.md](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)、[架构说明](docs/architecture.md)；安全问题不要公开披露。
+
+## 品牌与兼容性
+
+- 用户可见应用名为 **Nexus**，仓库名为 **Muse-Nexus**，工具命名空间为 `nexus.*`。
+- Android 应用 ID 与 Kotlin 包名 `dev.ringagent.*` 作为兼容标识保留，以便旧版本覆盖安装并保留配对、聊天与偏好数据，不代表对外品牌或独立商业产品。
+- 图标由项目提供并随源代码按 AGPL-3.0-only 发布；第三方 SDK 与模型名称仅用于事实性归属说明，不表示其作者对本项目的认可或背书。

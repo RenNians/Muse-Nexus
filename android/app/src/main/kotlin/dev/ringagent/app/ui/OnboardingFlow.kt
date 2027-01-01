@@ -1,5 +1,6 @@
 package dev.ringagent.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -48,6 +49,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +61,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ringagent.app.WallpaperFeedbackTone
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.RingThemeMode
@@ -74,8 +78,22 @@ fun OnboardingFlow(
     onFinish: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
+    // 工具手册和生活档案作为引导内的全屏子页，返回后仍停留在当前步骤。
+    var musePage by remember { mutableStateOf("") }
+    if (musePage == "tools") {
+        MuseToolGuideScreen(onBack = { musePage = "" })
+        return
+    }
+    if (musePage == "profile") {
+        MuseProfilePromptScreen(onBack = { musePage = "" })
+        return
+    }
     var step by rememberSaveable { mutableIntStateOf(0) }
-    val totalSteps = 4
+    // 根步骤尚未开始时返回交给系统；进入后续步骤后返回上一步，最后回到开始前一步而不是直接退到桌面。
+    BackHandler {
+        if (step > 0) step-- else onFinish()
+    }
+    val totalSteps = 5
     val progress by animateFloatAsState(
         targetValue = (step + 1f) / totalSteps.toFloat(),
         animationSpec = tween(260, easing = FastOutSlowInEasing),
@@ -153,7 +171,11 @@ fun OnboardingFlow(
                     0 -> StepWelcomeAndTheme(ui, actions)
                     1 -> StepConnectBrain(ui, actions)
                     2 -> StepPermissions(ui, actions)
-                    else -> StepTryDynamicIsland(ui, actions)
+                    3 -> StepTryDynamicIsland(ui, actions)
+                    else -> MuseOnboardingIntro(
+                        onOpenGuide = { musePage = "tools" },
+                        onOpenProfile = { musePage = "profile" },
+                    )
                 }
             }
         }
@@ -208,7 +230,7 @@ private fun StepWelcomeAndTheme(
     val theme = LocalRingTheme.current
     val cfg = ui.appearance
 
-    Text("欢迎使用 灵响 RingAgent", color = theme.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+    Text("欢迎使用 Nexus", color = theme.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
     Text(
         text = "请选择偏好的界面外观。浅色与深色模式均支持叠加自定义相册壁纸与毛玻璃微调。",
         color = theme.textSecondary,
@@ -262,7 +284,13 @@ private fun StepWelcomeAndTheme(
                 }
             }
             if (ui.wallpaperFeedback.isNotBlank()) {
-                Text(ui.wallpaperFeedback, color = theme.accentEmerald, fontSize = 12.sp)
+                val feedbackColor = when (ui.wallpaperFeedbackTone) {
+                    WallpaperFeedbackTone.PROGRESS -> theme.accentPrimary
+                    WallpaperFeedbackTone.ERROR -> theme.accentRed
+                    WallpaperFeedbackTone.SUCCESS -> theme.accentEmerald
+                    WallpaperFeedbackTone.IDLE -> theme.textSecondary
+                }
+                Text(ui.wallpaperFeedback, color = feedbackColor, fontSize = 12.sp)
             }
         }
     }
@@ -373,7 +401,7 @@ private fun StepPermissions(
             )
             PermissionCheckRow(
                 title = "全屏来电权限（锁屏呼入提醒）",
-                granted = false,
+                granted = ui.hasFullScreenPermission,
                 actionText = "去检查",
                 onClick = actions.onOpenFullScreenPermission,
             )

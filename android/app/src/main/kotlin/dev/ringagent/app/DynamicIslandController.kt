@@ -39,7 +39,7 @@ sealed interface DynamicIslandState {
         val title: String,
         val message: String,
         val accentHex: Long = 0xFF0A84FFL,
-        val sourceLabel: String = "RingAgent",
+        val sourceLabel: String = "Nexus",
         val actionLabel: String? = "打开对话",
         val expanded: Boolean = false,
         val timestampMs: Long = System.currentTimeMillis(),
@@ -79,28 +79,31 @@ object DynamicIslandController {
     @Volatile
     private var onlineStatus: Boolean = false
 
+    /** 普通提醒与文件卡片属于低优先级状态：通话中先排队，不抢占正在显示的通话胶囊。 */
+    @Volatile
+    private var pendingAlert: DynamicIslandState.Alert? = null
+
+    @Volatile
+    private var pendingFilePrompt: DynamicIslandState.FilePrompt? = null
+
+    /** 演示状态只用于“设置”页预览，不写入真实通话状态。 */
+    @Volatile
+    private var demoState: DynamicIslandState? = null
+
     private var transientAutoHideJob: Job? = null
 
     fun setPersistentIdleEnabled(enabled: Boolean) {
         persistentIdleEnabled = enabled
-        val cur = _state.value
-        if (cur is DynamicIslandState.Hidden || cur is DynamicIslandState.Standby) {
-            syncVisibleState()
-        }
+        syncVisibleState()
     }
 
     fun updateOnlineStatus(online: Boolean) {
         onlineStatus = online
-        val cur = _state.value
-        if (cur is DynamicIslandState.Standby) {
-            _state.value = cur.copy(
-                online = online,
-                statusText = if (online) "云端通道在线" else "等待连接云端实例",
-            )
-        }
+        syncVisibleState()
     }
 
     fun onCallStarted(callId: String, callerName: String, connectedAtMs: Long, initialSubtitle: String = "") {
+        demoState = null
         activeCall = DynamicIslandState.CallActive(
             callId = callId,
             callerName = callerName,
@@ -166,14 +169,18 @@ object DynamicIslandController {
             }
             is DynamicIslandState.Alert -> {
                 val nextExpanded = !cur.expanded
-                _state.value = cur.copy(expanded = nextExpanded)
+                val next = cur.copy(expanded = nextExpanded)
+                pendingAlert = next
+                _state.value = next
                 transientAutoHideJob?.cancel()
                 if (!nextExpanded) {
-                    scheduleAutoHide(3_000L)
+                    scheduleAlertAutoHide(next.id, 3_000L)
                 }
             }
             is DynamicIslandState.FilePrompt -> {
-                _state.value = cur.copy(expanded = !cur.expanded)
+                val next = cur.copy(expanded = !cur.expanded)
+                if (!cur.isDemo) pendingFilePrompt = next
+                _state.value = next
             }
             is DynamicIslandState.Standby -> {
                 _state.value = cur.copy(expanded = !cur.expanded)
@@ -195,12 +202,13 @@ object DynamicIslandController {
         message: String,
         accentHex: Long = 0xFF0A84FFL,
         actionLabel: String? = "打开对话",
-        sourceLabel: String = "RingAgent",
+        sourceLabel: String = "Nexus",
         startExpanded: Boolean = false,
         durationMs: Long = 7_000L,
     ) {
         transientAutoHideJob?.cancel()
-        _state.value = DynamicIslandState.Alert(
+        demoState = null
+        val alert = DynamicIslandState.Alert(
             id = "alert-${System.currentTimeMillis()}",
             title = title,
             message = message,
@@ -209,16 +217,38 @@ object DynamicIslandController {
             actionLabel = actionLabel,
             expanded = startExpanded,
         )
+        pendingAlert = alert
+        syncVisibleState()
         if (!startExpanded) {
-            scheduleAutoHide(durationMs)
+            scheduleAlertAutoHide(alert.id, durationMs)
         }
     }
 
     fun showFilePrompt(prompt: DynamicIslandState.FilePrompt, autoHideAfterMs: Long? = null) {
         transientAutoHideJob?.cancel()
-        _state.value = prompt
+        demoState = null
+        pendingFilePrompt = prompt
+        syncVisibleState()
         if (autoHideAfterMs != null) {
-            scheduleAutoHide(autoHideAfterMs)
+            scheduleFileAutoHide(prompt.transferId, autoHideAfterMs)
+        }
+    }
+
+    /**
+     * 只更新仍在传输中的同一张文件卡片，不重新弹出、不抢走其它提醒。
+     * progress 为 0..1；总大小未知时可传 null，由 statusText 展示已接收字节数。
+     */
+    fun updateFileProgress(transferId: String, progress: Float?, statusText: String) {
+        val current = pendingFilePrompt ?: return
+        if (current.isDemo || current.requiresConfirmation || current.transferId != transferId) return
+        val next = current.copy(
+            progress = progress?.coerceIn(0f, 1f),
+            statusText = statusText,
+        )
+        pendingFilePrompt = next
+        val visible = _state.value
+        if (visible is DynamicIslandState.FilePrompt && !visible.isDemo && visible.transferId == transferId) {
+            _state.value = next
         }
     }
 
@@ -236,7 +266,7 @@ object DynamicIslandController {
 
     fun showDemoCall() {
         transientAutoHideJob?.cancel()
-        _state.value = DynamicIslandState.CallActive(
+        demoState = DynamicIslandState.CallActive(
             callId = "demo-call",
             callerName = "Muse",
             subtitle = "通话切至后台后将自动转入灵动岛，点击即可查看实时字幕、静音或返回全屏通话。",
@@ -247,12 +277,13 @@ object DynamicIslandController {
             expanded = false,
             isDemo = true,
         )
-        scheduleAutoHide(20_000L)
+        syncVisibleState()
+        scheduleDemoAutoHide(20_000L)
     }
 
     fun showDemoFile() {
         transientAutoHideJob?.cancel()
-        _state.value = DynamicIslandState.FilePrompt(
+        demoState = DynamicIslandState.FilePrompt(
             transferId = "demo-file",
             fileName = "report_preview.pdf",
             sizeLabel = "14.6 MB",
@@ -261,31 +292,63 @@ object DynamicIslandController {
             expanded = false,
             isDemo = true,
         )
-        scheduleAutoHide(20_000L)
+        syncVisibleState()
+        scheduleDemoAutoHide(20_000L)
     }
 
     fun dismissTransient() {
         transientAutoHideJob?.cancel()
         val cur = _state.value
-        if (cur is DynamicIslandState.Standby && cur.expanded) {
-            _state.value = cur.copy(expanded = false)
-            return
+        when (cur) {
+            is DynamicIslandState.Alert -> pendingAlert = null
+            is DynamicIslandState.FilePrompt -> if (cur.isDemo) demoState = null else pendingFilePrompt = null
+            is DynamicIslandState.Standby -> if (cur.expanded) {
+                _state.value = cur.copy(expanded = false)
+                return
+            }
+            else -> Unit
         }
         syncVisibleState()
     }
 
-    private fun scheduleAutoHide(durationMs: Long) {
+    private fun scheduleAlertAutoHide(alertId: String, durationMs: Long) {
         transientAutoHideJob?.cancel()
         transientAutoHideJob = scope.launch {
             delay(durationMs)
+            if (pendingAlert?.id == alertId) pendingAlert = null
             syncVisibleState()
         }
     }
 
+    private fun scheduleFileAutoHide(transferId: String, durationMs: Long) {
+        transientAutoHideJob?.cancel()
+        transientAutoHideJob = scope.launch {
+            delay(durationMs)
+            if (pendingFilePrompt?.transferId == transferId) pendingFilePrompt = null
+            syncVisibleState()
+        }
+    }
+
+    private fun scheduleDemoAutoHide(durationMs: Long) {
+        transientAutoHideJob?.cancel()
+        transientAutoHideJob = scope.launch {
+            delay(durationMs)
+            demoState = null
+            syncVisibleState()
+        }
+    }
+
+    /**
+     * 显示优先级：演示 > 正在进行的后台通话 > 文件确认 > 普通提醒 > 常驻待命。
+     * 前台全屏通话时允许低优先级卡片展示，退出全屏后通话胶囊立即回到最上层。
+     */
     private fun syncVisibleState() {
         val call = activeCall
         _state.value = when {
+            demoState != null -> demoState!!
             call != null && !callUiInForeground -> call
+            pendingFilePrompt != null -> pendingFilePrompt!!
+            pendingAlert != null -> pendingAlert!!
             persistentIdleEnabled -> DynamicIslandState.Standby(
                 online = onlineStatus,
                 statusText = if (onlineStatus) "云端通道在线" else "等待连接云端实例",

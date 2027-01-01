@@ -4,7 +4,7 @@ package dev.ringagent.wakeup
  * 可插拔唤醒提供者统一接口（WakeupProvider）。
  *
  * 设计理念：唤醒源（快捷键、蓝牙耳机按键、通知栏磁贴、或未来接入的本地离线 KWS 关键词门卫）
- * 只负责“按门铃”发出唤醒事件，绝不承担对话推理；触发后统一移交给主服务拉起后端大脑与自定义音色。
+ * 只负责“按门铃”发出唤醒事件，绝不承担对话推理；触发后统一移交给主服务进入官方 Muse 交互。
  */
 data class WakeupEvent(
     val source: String,

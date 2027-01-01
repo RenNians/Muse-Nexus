@@ -5,10 +5,10 @@ import dev.ringagent.app.ChatUiMessage
 import dev.ringagent.app.FileTransferSettings
 import dev.ringagent.app.LocalVoiceprintStatus
 import dev.ringagent.app.MuseSdkUiState
+import dev.ringagent.app.PendingChatImage
 import dev.ringagent.app.WakeEngineMode
-import dev.ringagent.app.WhitelistAppPreset
+import dev.ringagent.app.WallpaperFeedbackTone
 import dev.ringagent.call.RingAppearanceConfig
-import dev.ringagent.network.ConnectionState
 import dev.ringagent.root.RootGuardRule
 import dev.ringagent.root.RootStatus
 
@@ -33,24 +33,26 @@ enum class SettingsRoute(val title: String) {
 data class RingAppUiState(
     val appearance: RingAppearanceConfig,
     val wallpaperFeedback: String,
-    val connectionState: ConnectionState,
+    val wallpaperFeedbackTone: WallpaperFeedbackTone,
     val museCallActive: Boolean,
     val museUi: MuseSdkUiState,
     val chatMessages: List<ChatUiMessage>,
     val pendingChatCount: Int,
     val isCloudTyping: Boolean,
     val isRecordingChatVoice: Boolean,
+    val isPreparingChatVoice: Boolean,
     val chatVoiceDurationSec: Float,
     val chatVoiceHint: String,
+    /** 输入栏里已选中、尚未发送的图片（准备中/就绪/失败）。 */
+    val pendingChatImages: List<PendingChatImage>,
     val playingTtsMessageId: String?,
     val loadingTtsMessageId: String?,
     val feedItems: List<ActivityFeedItem>,
     val hasOverlayPermission: Boolean,
+    val hasFullScreenPermission: Boolean,
     val hasNotificationListenerPermission: Boolean,
-    val callMode: String,
     val fileSettings: FileTransferSettings,
     val notifForwardEnabled: Boolean,
-    val notifWhitelist: Set<String>,
     val notifStats: Pair<Int, Int>,
     val kwsEnabled: Boolean,
     val kwsScreenOnOnly: Boolean,
@@ -64,9 +66,6 @@ data class RingAppUiState(
     val rootForceUnmute: Boolean,
     val museSdkTokenInput: String,
     val museTokenHintMsg: String,
-    val wsUrl: String,
-    val deviceId: String,
-    val deviceToken: String,
     val vpStatus: LocalVoiceprintStatus?,
     val vpMessage: String,
     val isRecordingVp: Boolean,
@@ -76,11 +75,17 @@ data class RingAppUiState(
 
 /** 全应用交互回调集合。 */
 data class RingAppActions(
-    val onSendChatMessage: (String, ChatUiMessage?) -> Unit,
+    /** 一次提交文字与已就绪的待发送图片 ID；图片由主线程持有并在发送链路里落为消息。 */
+    val onSendChatDraft: (String, ChatUiMessage?, List<String>) -> Unit,
+    val onRetryChatMessage: (ChatUiMessage) -> Unit,
     val onStartChatVoiceRecord: () -> Unit,
     val onStopAndSendChatVoice: () -> Unit,
     val onCancelChatVoiceRecord: () -> Unit,
+    val onPickChatImages: (List<android.net.Uri>) -> Unit,
+    val onRemovePendingChatImage: (String) -> Unit,
     val onPlayMessageTts: (ChatUiMessage) -> Unit,
+    val onSubmitWidgetSelection: (cloudMessageId: String, widgetId: String, label: String) -> Unit,
+    val onRetryInboundImage: (cloudMessageId: String, imageId: String) -> Unit,
     val onClearChat: () -> Unit,
     val onDeleteFeedItems: (Set<String>) -> Unit,
     val onClearFeed: () -> Unit,
@@ -97,10 +102,8 @@ data class RingAppActions(
     val onOpenFullScreenPermission: () -> Unit,
     val onOpenNotifListenerSettings: () -> Unit,
     val onOpenDefaultAssistantSettings: () -> Unit,
-    val onCallModeChange: (String) -> Unit,
     val onFileSettingsChange: (FileTransferSettings) -> Unit,
     val onToggleNotifForward: (Boolean) -> Unit,
-    val onToggleNotifPreset: (WhitelistAppPreset, Boolean) -> Unit,
     val onToggleKws: (Boolean) -> Unit,
     val onToggleKwsScreenOnOnly: (Boolean) -> Unit,
     val onChangeKwsEngineMode: (WakeEngineMode) -> Unit,
@@ -114,11 +117,6 @@ data class RingAppActions(
     val onStartMuseBlePairing: (Boolean) -> Unit,
     val onStopMuseBlePairing: () -> Unit,
     val onUnpairMuse: () -> Unit,
-    val onWsUrlChange: (String) -> Unit,
-    val onDeviceIdChange: (String) -> Unit,
-    val onDeviceTokenChange: (String) -> Unit,
-    val onConnectBridge: () -> Unit,
-    val onDisconnectBridge: () -> Unit,
     val onToggleVoiceprintRecord: () -> Unit,
     val onToggleVoiceprintLock: (Boolean) -> Unit,
     val onRefreshVoiceprint: () -> Unit,

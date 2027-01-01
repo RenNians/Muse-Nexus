@@ -277,7 +277,7 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
     }
 
     companion object {
-        private const val TAG = "RingAgentVoiceprint"
+        private const val TAG = "NexusVoiceprint"
         private const val KEY_LOCK_ENABLED = "voiceprint_lock_enabled"
         const val SAMPLE_RATE = 16_000
         const val SILERO_MODEL_NAME = "silero_vad.onnx"

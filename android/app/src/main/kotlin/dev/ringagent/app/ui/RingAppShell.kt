@@ -55,7 +55,7 @@ import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.ProvideRingTheme
 
 /**
- * 灵响 RingAgent 主框架（方案 B：贴底 Apple / 微信式三标签原生磨砂底栏 + 二级页面平滑推入）。
+ * Nexus 主框架（方案 B：贴底 Apple / 微信式三标签原生磨砂底栏 + 二级页面平滑推入）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
@@ -80,19 +81,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.NotificationForwardingStore
-import dev.ringagent.app.RingAgentForegroundService
+import dev.ringagent.app.NexusForegroundService
+import dev.ringagent.app.BuildConfig
 import dev.ringagent.app.WakeEngineMode
+import dev.ringagent.app.WallpaperFeedbackTone
 import dev.ringagent.call.LiquidColors
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
 import dev.ringagent.call.RingThemeMode
 import dev.ringagent.call.bouncyClick
 import dev.ringagent.call.rememberWallpaperBitmap
-import dev.ringagent.network.ConnectionState
 import dev.ringagent.root.RootGuardRule
 
 private val VOICEPRINT_PROMPTS = listOf(
-    "示例 1：「你好灵响，请帮我查看今天的日程安排」",
+    "示例 1：「你好 Nexus，请帮我查看今天的日程安排」",
     "示例 2：「先暂停一下，我有一件事需要记下来」",
     "示例 3：「好的，明白了，稍后再联系我」",
 )
@@ -109,8 +111,20 @@ fun SettingsHomeScreen(
     onReplayOnboarding: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
+    var musePage by remember { mutableStateOf("") }
+    if (musePage == "tools") {
+        MuseToolGuideScreen(onBack = { musePage = "" })
+        return
+    }
+    if (musePage == "profile") {
+        MuseProfilePromptScreen(onBack = { musePage = "" })
+        return
+    }
+    if (musePage == "about") {
+        AboutNexusScreen(onBack = { musePage = "" })
+        return
+    }
     val museOnline = ui.museUi.connectedVmId != null
-    val bridgeOnline = ui.connectionState == ConnectionState.CONNECTED_AUTHED
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
         (theme.appearance.glassOpacity + 0.06f).coerceIn(0.45f, 0.92f)
     } else {
@@ -179,7 +193,7 @@ fun SettingsHomeScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "灵响 RingAgent",
+                            text = "Nexus",
                             color = theme.textPrimary,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -187,9 +201,8 @@ fun SettingsHomeScreen(
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = buildString {
-                                append("v0.6.0-beta · ")
+                                append("v${BuildConfig.VERSION_NAME} · ")
                                 append(if (museOnline) "官方通道在线" else if (ui.museUi.isPaired) "已配对" else "未配对")
-                                if (bridgeOnline) append(" · 桥接在线")
                             },
                             color = theme.textSecondary,
                             fontSize = 12.sp,
@@ -239,14 +252,14 @@ fun SettingsHomeScreen(
                             icon = Icons.Rounded.GraphicEq,
                             iconBg = Color(0xFFFF9500),
                             title = "语音、唤醒与声纹锁",
-                            trailing = if (ui.callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) "官方原声" else "自定义音色",
+                            trailing = "官方原声",
                             onClick = { onOpenRoute(SettingsRoute.VOICE_AND_WAKE) },
                         )
                         SettingsDivider()
                         SettingsMenuRow(
                             icon = Icons.Rounded.CloudDownload,
                             iconBg = Color(0xFF32ADE6),
-                            title = "文件传输与通知白名单",
+        title = "文件传输与通知转发",
                             trailing = "<= ${ui.fileSettings.autoDownloadMaxMb} MB",
                             onClick = { onOpenRoute(SettingsRoute.FILES_AND_NOTIFS) },
                         )
@@ -262,11 +275,43 @@ fun SettingsHomeScreen(
                 }
             }
 
-            // 分组 3：引导与数据
+            // 分组 3：Muse 管家（工具手册与个性化设定都只存本机，可随时回来查看或修改）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SettingsGroupTitle("Muse 管家")
+                LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.Description,
+                            iconBg = Color(0xFF5E5CE6),
+                            title = "Muse 工具手册",
+                            trailing = "${dev.ringagent.app.MuseToolCatalog.tools.size} 项能力",
+                            onClick = { musePage = "tools" },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.Key,
+                            iconBg = Color(0xFF00C7BE),
+                            title = "我的偏好与提示词",
+                            trailing = "本机生成",
+                            onClick = { musePage = "profile" },
+                        )
+                    }
+                }
+            }
+
+            // 分组 4：引导与数据
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SettingsGroupTitle("通用")
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.Info,
+                            iconBg = Color(0xFF8E8E93),
+                            title = "关于 Nexus",
+                            trailing = "v${BuildConfig.VERSION_NAME}",
+                            onClick = { musePage = "about" },
+                        )
+                        SettingsDivider()
                         SettingsMenuRow(
                             icon = Icons.Rounded.Replay,
                             iconBg = Color(0xFF007AFF),
@@ -515,9 +560,15 @@ private fun AppearanceSubContent(
                 lineHeight = 18.sp,
             )
             if (ui.wallpaperFeedback.isNotBlank()) {
+                val feedbackColor = when (ui.wallpaperFeedbackTone) {
+                    WallpaperFeedbackTone.PROGRESS -> theme.accentPrimary
+                    WallpaperFeedbackTone.ERROR -> theme.accentRed
+                    WallpaperFeedbackTone.SUCCESS -> theme.accentEmerald
+                    WallpaperFeedbackTone.IDLE -> theme.textSecondary
+                }
                 Text(
                     text = ui.wallpaperFeedback,
-                    color = if (ui.wallpaperFeedback.contains("失败")) theme.accentRed else theme.accentEmerald,
+                    color = feedbackColor,
                     fontSize = 12.sp,
                 )
             }
@@ -622,8 +673,17 @@ private fun DynamicIslandSubContent(
             ) {
                 Text("所需系统权限", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = if (ui.hasOverlayPermission) "悬浮窗已授权" else "待开启",
-                    color = if (ui.hasOverlayPermission) theme.accentEmerald else theme.accentAmber,
+                    text = when {
+                        ui.hasOverlayPermission && ui.hasFullScreenPermission -> "悬浮窗与全屏来电已授权"
+                        ui.hasOverlayPermission -> "悬浮窗已授权 · 全屏来电待开启"
+                        ui.hasFullScreenPermission -> "全屏来电已授权 · 悬浮窗待开启"
+                        else -> "待开启"
+                    },
+                    color = if (ui.hasOverlayPermission && ui.hasFullScreenPermission) {
+                        theme.accentEmerald
+                    } else {
+                        theme.accentAmber
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
@@ -640,14 +700,23 @@ private fun DynamicIslandSubContent(
                 ) {
                     Text(if (ui.hasOverlayPermission) "悬浮窗已就绪" else "开启悬浮窗", fontSize = 12.5.sp)
                 }
-                OutlinedButton(
+                Button(
                     onClick = actions.onOpenFullScreenPermission,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    border = RingOutlinedButtonBorder(),
-                    colors = OutlinedButtonDefaultsColor(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (ui.hasFullScreenPermission) {
+                            theme.accentEmerald.copy(alpha = 0.16f)
+                        } else {
+                            theme.accentPrimary
+                        },
+                        contentColor = if (ui.hasFullScreenPermission) theme.accentEmerald else Color.White,
+                    ),
                 ) {
-                    Text("全屏来电权限", fontSize = 12.5.sp)
+                    Text(
+                        if (ui.hasFullScreenPermission) "全屏来电已就绪" else "开启全屏来电",
+                        fontSize = 12.5.sp,
+                    )
                 }
             }
         }
@@ -817,100 +886,7 @@ private fun ConnectionSubContent(
         }
     }
 
-    var showAdvancedBridge by remember { mutableStateOf(ui.connectionState == ConnectionState.CONNECTED_AUTHED) }
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showAdvancedBridge = !showAdvancedBridge },
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Icon(Icons.Rounded.Cloud, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
-                    Column {
-                        Text("高级：自建桥接服务端（无需开启）", color = theme.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) "已连接自建桥接" else "日常直连 Muse 官方通道，零 VPS 即可使用全部功能",
-                            color = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) theme.accentEmerald else theme.textSecondary,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = if (showAdvancedBridge) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    tint = theme.textMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            AnimatedVisibility(visible = showAdvancedBridge) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "仅当你打算接入第三方克隆音色（如自定义 TTS）或自建非 Muse 智能体时才需要配置此项。",
-                        color = theme.textSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                    OutlinedTextField(
-                        value = ui.wsUrl,
-                        onValueChange = actions.onWsUrlChange,
-                        label = { Text("WebSocket 地址") },
-                        singleLine = true,
-                        colors = RingTextFieldColors(),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = ui.deviceId,
-                        onValueChange = actions.onDeviceIdChange,
-                        label = { Text("设备标识（device_id）") },
-                        singleLine = true,
-                        colors = RingTextFieldColors(),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = ui.deviceToken,
-                        onValueChange = actions.onDeviceTokenChange,
-                        label = { Text("设备令牌（device_token）") },
-                        singleLine = true,
-                        colors = RingTextFieldColors(),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = actions.onConnectBridge,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = RingPrimaryButtonColors(),
-                        ) {
-                            Text("连接桥接", fontSize = 13.sp)
-                        }
-                        OutlinedButton(
-                            onClick = actions.onDisconnectBridge,
-                            shape = RoundedCornerShape(10.dp),
-                            border = RingOutlinedButtonBorder(),
-                            colors = OutlinedButtonDefaultsColor(),
-                        ) {
-                            Text("断开桥接", fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-        }
-    }
+
 }
 
 /** 二级页 4：语音模式、唤醒与声纹锁。 */
@@ -920,8 +896,6 @@ private fun VoiceAndWakeSubContent(
     actions: RingAppActions,
 ) {
     val theme = LocalRingTheme.current
-    val isOfficial = ui.callMode == RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL
-
     LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
         Column(
             modifier = Modifier
@@ -930,33 +904,8 @@ private fun VoiceAndWakeSubContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("语音引擎模式", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (theme.isDark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                ModeSegmentChip(
-                    label = "Muse 官方直连",
-                    selected = isOfficial,
-                    onClick = { actions.onCallModeChange(RingAgentForegroundService.CALL_MODE_MUSE_OFFICIAL) },
-                    modifier = Modifier.weight(1f),
-                )
-                ModeSegmentChip(
-                    label = "自定义音色轨",
-                    selected = !isOfficial,
-                    onClick = { actions.onCallModeChange(RingAgentForegroundService.CALL_MODE_CUSTOM_TTS) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
             Text(
-                text = if (isOfficial) {
-                    "使用官方 Noise XX 原生双向 Opus 实时语音，低延迟直连云端实例。"
-                } else {
-                    "使用自定义 TTS 桥接轨道，支持配合端侧声纹锁与外部音色模型。"
-                },
+                text = "已固定为 Muse 官方直连：Noise XX 加密，原生双向实时语音，低延迟直达云端实例。本地声纹锁会在你开口后先在手机上验证，通过后才把声音送往官方通话。",
                 color = theme.textSecondary,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
@@ -1047,7 +996,7 @@ private fun VoiceAndWakeSubContent(
                         customPhrasesSavedHint = ""
                     },
                     label = { Text("自定义中文唤醒词（逗号分隔，建议 3~4 字）") },
-                    placeholder = { Text("例如：你好灵响, 嘿小助手") },
+                    placeholder = { Text("例如：你好奈克瑟斯，嘿小助手") },
                     singleLine = false,
                     maxLines = 2,
                     colors = RingTextFieldColors(),
@@ -1255,67 +1204,7 @@ private fun FilesAndNotifsSubContent(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Icon(Icons.Rounded.MarkEmailRead, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
-                    Text("通知与短信白名单转发", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Switch(
-                    checked = ui.notifForwardEnabled,
-                    onCheckedChange = actions.onToggleNotifForward,
-                    colors = RingSwitchColors(),
-                )
-            }
-            Text(
-                text = "仅转发勾选应用的通知与快递取件码；登录、支付与银行验证码在本地直接拦截，不离开设备。",
-                color = theme.textSecondary,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-            )
-            Text(
-                text = "已转发 ${ui.notifStats.first} 条 · 本地拦截验证码 ${ui.notifStats.second} 条",
-                color = theme.accentEmerald,
-                fontSize = 12.sp,
-            )
-            Button(
-                onClick = actions.onOpenNotifListenerSettings,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (ui.hasNotificationListenerPermission) theme.accentEmerald.copy(alpha = 0.16f) else theme.accentPrimary,
-                    contentColor = if (ui.hasNotificationListenerPermission) theme.accentEmerald else Color.White,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    if (ui.hasNotificationListenerPermission) "通知使用权已开启" else "前往系统设置开启通知使用权",
-                    fontSize = 13.sp,
-                )
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                NotificationForwardingStore.PRESETS.forEach { preset ->
-                    val checked = NotificationForwardingStore.isPresetChecked(ui.notifWhitelist, preset)
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (checked) theme.accentPrimary else theme.divider.copy(alpha = 0.5f))
-                            .bouncyClick { actions.onToggleNotifPreset(preset, !checked) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = preset.label,
-                            color = if (checked) Color.White else theme.textSecondary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-            }
+            NotificationForwardingPanel(ui = ui, actions = actions)
         }
     }
 }
@@ -1677,7 +1566,7 @@ private fun LabeledSlider(
 }
 
 @Composable
-private fun RingSwitchColors(): androidx.compose.material3.SwitchColors {
+internal fun RingSwitchColors(): androidx.compose.material3.SwitchColors {
     val theme = LocalRingTheme.current
     return SwitchDefaults.colors(
         checkedThumbColor = Color.White,

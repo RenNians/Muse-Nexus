@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -66,8 +65,8 @@ fun MarkdownText(
     val theme = LocalRingTheme.current
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
 
-    SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    // 聊天气泡已提供长按复制菜单；不再为每个气泡嵌套文本选择容器，减少长列表中的额外布局与手势节点。
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             blocks.forEach { block ->
                 when (block) {
                     is MdBlock.Heading -> {
@@ -77,7 +76,7 @@ fun MarkdownText(
                             else -> 15.sp
                         }
                         Text(
-                            text = parseInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
+                            text = rememberInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
                             color = textColor,
                             fontSize = size,
                             lineHeight = size * 1.35f,
@@ -105,7 +104,7 @@ fun MarkdownText(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = parseInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
+                                text = rememberInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
                                 color = theme.textSecondary,
                                 fontSize = 13.5.sp,
                                 lineHeight = 19.sp,
@@ -125,7 +124,7 @@ fun MarkdownText(
                                 modifier = Modifier.padding(end = 6.dp),
                             )
                             Text(
-                                text = parseInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
+                                text = rememberInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
                                 color = textColor,
                                 fontSize = 14.5.sp,
                                 lineHeight = 20.5.sp,
@@ -135,7 +134,7 @@ fun MarkdownText(
                     }
                     is MdBlock.Paragraph -> {
                         Text(
-                            text = parseInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
+                            text = rememberInlineMarkdown(block.text, theme.accentPrimary, theme.isDark),
                             color = textColor,
                             fontSize = 14.5.sp,
                             lineHeight = 20.5.sp,
@@ -144,7 +143,6 @@ fun MarkdownText(
                 }
             }
         }
-    }
 }
 
 @Composable
@@ -261,7 +259,7 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
         }
 
         // 标题 # / ## / ###
-        val headingMatch = Regex("^(#{1,4})\\s+(.+)$").find(trimmed)
+        val headingMatch = HEADING_REGEX.find(trimmed)
         if (headingMatch != null) {
             flushParagraph()
             result.add(MdBlock.Heading(headingMatch.groupValues[1].length, headingMatch.groupValues[2]))
@@ -278,7 +276,7 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
         }
 
         // 无序列表 - / * / •
-        val bulletMatch = Regex("^[-*•]\\s+(.+)$").find(trimmed)
+        val bulletMatch = BULLET_REGEX.find(trimmed)
         if (bulletMatch != null) {
             flushParagraph()
             result.add(MdBlock.BulletItem("•", bulletMatch.groupValues[1]))
@@ -287,7 +285,7 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
         }
 
         // 有序列表 1. / 2.
-        val orderedMatch = Regex("^(\\d+\\.)\\s+(.+)$").find(trimmed)
+        val orderedMatch = ORDERED_LIST_REGEX.find(trimmed)
         if (orderedMatch != null) {
             flushParagraph()
             result.add(MdBlock.BulletItem(orderedMatch.groupValues[1], orderedMatch.groupValues[2]))
@@ -306,6 +304,21 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 private val INLINE_TOKEN_REGEX = Regex(
     """(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\((https?://[^)\s]+)\))|(https?://[^\s<>]+)"""
 )
+private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.+)$")
+private val BULLET_REGEX = Regex("^[-*•]\\s+(.+)$")
+private val ORDERED_LIST_REGEX = Regex("^(\\d+\\.)\\s+(.+)$")
+
+/**
+ * 同一段 Markdown 只在文本或主题颜色变化时解析一次，滚动复用气泡时不再重复做正则匹配与样式构建。
+ */
+@Composable
+private fun rememberInlineMarkdown(
+    text: String,
+    accentColor: Color,
+    isDark: Boolean,
+): AnnotatedString = remember(text, accentColor, isDark) {
+    parseInlineMarkdown(text, accentColor, isDark)
+}
 
 private fun parseInlineMarkdown(
     text: String,

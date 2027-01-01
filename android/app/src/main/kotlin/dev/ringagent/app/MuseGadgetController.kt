@@ -7,6 +7,7 @@ import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.audio.AndroidPcm24kTrack
@@ -21,14 +22,17 @@ import jp.nuits.muse.protocol.JsonType
 import jp.nuits.muse.protocol.LinkSession
 import jp.nuits.muse.protocol.LiveReplies
 import jp.nuits.muse.protocol.MuseApi
+import jp.nuits.muse.protocol.NoiseHeader
 import jp.nuits.muse.protocol.Parameter
 import jp.nuits.muse.protocol.RealtimeVoiceCall
+import jp.nuits.muse.protocol.ResponseSizeException
 import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.ServiceEvent
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSink
 import jp.nuits.muse.protocol.VoicePcmSource
 import jp.nuits.muse.protocol.sendChat
+import jp.nuits.muse.protocol.sendImage
 import jp.nuits.muse.protocol.sendVoice
 import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.protocol.subscribeChat
@@ -48,9 +52,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.net.URLEncoder
 
 /**
  * Muse 官方 Gadget SDK 实时运行状态快照（供主界面与前台服务展示）。
@@ -74,13 +81,41 @@ data class MuseSdkUiState(
  * 支持通话静音的 24 kHz 麦克风数据源包装器。
  * 静音时向官方 Opus 编码链路发送等长全零静音帧，不中断连接时序。
  */
-private class MuteableVoicePcmSource(
+private class VoiceprintGatedMicSource(
     private val delegate: VoicePcmSource,
     private val isMutedProvider: () -> Boolean,
-) : VoicePcmSource {
+) : VoicePcmSource, java.io.Closeable {
+    @Volatile private var gate: OnDeviceCallVoiceGate? = null
+    private val ready24kFrames = ArrayDeque<ByteArray>()
+    private var pending24k = ByteArray(0)
+
+    fun attachGate(value: OnDeviceCallVoiceGate?) {
+        gate = value
+    }
+
+    /** 声纹门控同步回调：把放行的 16k PCM 升采样为官方上行要求的 24k、960 采样对齐帧。 */
+    @Synchronized
+    fun acceptGatedPcm(pcm16k: ByteArray) {
+        if (pcm16k.isEmpty()) return
+        val up = resamplePcm16(pcm16k, 16_000, 24_000)
+        pending24k += up
+        while (pending24k.size >= FRAME_BYTES_24K) {
+            ready24kFrames.addLast(pending24k.copyOfRange(0, FRAME_BYTES_24K))
+            pending24k = pending24k.copyOfRange(FRAME_BYTES_24K, pending24k.size)
+        }
+    }
+
     override suspend fun nextFrame(): ByteArray? {
         val frame = delegate.nextFrame() ?: return null
-        return if (isMutedProvider()) ByteArray(frame.size) else frame
+        if (isMutedProvider()) return ByteArray(frame.size)
+        val activeGate = gate ?: return frame
+        val pcm16k = resamplePcm16(frame, 24_000, 16_000)
+        activeGate.processPcmChunk(pcm16k)
+        synchronized(this) {
+            ready24kFrames.removeFirstOrNull()?.let { return it }
+        }
+        // 尚未通过声纹验证或处于句尾缓冲时，用等长静音维持实时上行节奏。
+        return ByteArray(frame.size)
     }
 
     override val realtime: Boolean get() = delegate.realtime
@@ -88,6 +123,39 @@ private class MuteableVoicePcmSource(
     override fun backlogBytes(): Int? = delegate.backlogBytes()
     override val inputLatencyMs: Long get() = delegate.inputLatencyMs
     override val autoGainScale: Double get() = delegate.autoGainScale
+
+    override fun close() {
+        runCatching { gate?.close() }
+        synchronized(this) {
+            ready24kFrames.clear()
+            pending24k = ByteArray(0)
+        }
+    }
+
+    companion object {
+        private const val FRAME_BYTES_24K = 1920
+        private const val FRAME_BYTES_16K = 1280
+
+        /** 门控内部固定按 100ms（3200 字节）消费；按 1280 字节切帧，单帧调用时门控自行累积。 */
+        fun resamplePcm16(input: ByteArray, fromRate: Int, toRate: Int): ByteArray {
+            val inSamples = input.size / 2
+            if (inSamples == 0 || fromRate == toRate) return input.copyOf(input.size / 2 * 2)
+            val outSamples = (inSamples.toLong() * toRate / fromRate).toInt().coerceAtLeast(1)
+            val out = ByteArray(outSamples * 2)
+            for (i in 0 until outSamples) {
+                val pos = i.toDouble() * fromRate / toRate
+                val i0 = pos.toInt().coerceAtMost(inSamples - 1)
+                val i1 = (i0 + 1).coerceAtMost(inSamples - 1)
+                val frac = pos - i0
+                val s0 = (((input[i0 * 2].toInt() and 0xFF) or (input[i0 * 2 + 1].toInt() shl 8)).toShort()).toFloat()
+                val s1 = (((input[i1 * 2].toInt() and 0xFF) or (input[i1 * 2 + 1].toInt() shl 8)).toShort()).toFloat()
+                val mixed = (s0 + (s1 - s0) * frac).toInt().coerceIn(-32768, 32767)
+                out[i * 2] = (mixed and 0xFF).toByte()
+                out[i * 2 + 1] = ((mixed shr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+    }
 }
 
 /**
@@ -141,7 +209,7 @@ private class DiagnosticVoicePcmSink(
  * 负责：
  * 1. 管理官方 SDK Token（保存在应用私有不备份目录 `noBackupFilesDir/muse`，绝不进日志或云备份）；
  * 2. 开启/停止 BLE 蓝牙配对广播，与手机官方 Muse App 完成一次性密钥配对；
- * 3. 维护常驻 `GadgetService`（Noise XX 加密通道），向云端 Muse 注册灵响原生设备指令；
+ * 3. 维护常驻 `GadgetService`（Noise XX 加密通道），向云端 Muse 注册 Nexus 原生设备指令；
  * 4. 维护常驻 `/chat/subscribe` 实时消息流，支持多条连续发送（云端原生合并阅读）与云端消息实时同步；
  * 5. 发起与控制官方原生双向实时语音通话（`RealtimeVoiceCall`），并实时输出字幕与音量事件。
  */
@@ -169,6 +237,7 @@ class MuseGadgetController private constructor(context: Context) {
     @Volatile
     private var activeVoiceCall: RealtimeVoiceCall? = null
     private var voiceCallJob: Job? = null
+    private val voiceCallGeneration = AtomicLong(0)
     private val micMuted = AtomicBoolean(false)
 
     @Volatile
@@ -182,6 +251,14 @@ class MuseGadgetController private constructor(context: Context) {
 
     @Volatile
     private var pendingVoiceNoteFlagUntilMs: Long = 0L
+
+    /** 本次实时连接已触发过历史补齐的会话 ID，避免每条推送都重复拉取。 */
+    @Volatile
+    private var historySyncSessionId: String? = null
+
+    /** 以 "云消息ID::图片ID" 为键去重，避免历史补齐与实时推送同时下载同一张图。 */
+    private val inboundImageJobs = ConcurrentHashMap<String, Job>()
+    private val widgetSelectionJobs = ConcurrentHashMap<String, Job>()
 
     /** 注册云端 Muse 通过官方 Gadget 指令主动触发来电时的回调。 */
     fun setIncomingRingHandler(handler: ((callerName: String, mode: String, greeting: String) -> Unit)?) {
@@ -330,15 +407,15 @@ class MuseGadgetController private constructor(context: Context) {
         stopLink()
         val device = DeviceDescription(
             nodeId = pairing.nodeId,
-            displayName = "RingAgent Phone",
+            displayName = "Nexus Phone",
             version = "0.6.0",
             modelId = "ringagent-android",
             modelName = "${Build.MANUFACTURER} ${Build.MODEL}".take(64).replace("\"", ""),
-            guide = "RingAgent is the user's personal Android phone butler. " +
-                "Skills: ringagent.ring (full-screen incoming call), ringagent.send_voice (send a voice message bubble in chat), " +
-                "ringagent.send_file (Dynamic Island file/image transfer), " +
-                "ringagent.status (battery/network/lock state), ringagent.alert (Dynamic Island popup), " +
-                "ringagent.set_alarm (system alarm), ringagent.open_app (launch app), ringagent.set_clipboard (copy text).",
+            guide = "Nexus is the user's personal Android phone butler. " +
+                "Skills: nexus.ring (full-screen incoming call), nexus.send_voice (send a voice message bubble in chat), " +
+                "nexus.send_file (Dynamic Island file/image transfer), " +
+                "nexus.status (battery/network/lock state), nexus.alert (Dynamic Island popup), " +
+                "nexus.set_alarm (system alarm), nexus.open_app (launch app), nexus.set_clipboard (copy text).",
         )
 
         val service = GadgetService(
@@ -400,6 +477,7 @@ class MuseGadgetController private constructor(context: Context) {
                             if (activeChatLink === link) {
                                 activeChatLink = null
                             }
+                            historySyncSessionId = null
                             _cloudTyping.value = false
                         }
                     }
@@ -419,8 +497,10 @@ class MuseGadgetController private constructor(context: Context) {
         live: LiveReplies,
         completedIds: MutableSet<String>,
     ) {
-        val eventName = ev.optString("event", "")
+        val eventName = ev.optString("event", "").ifBlank { ev.optString("event_name", "") }
         val payload = ev.optJSONObject("payload")
+        val sessionId = payload?.optString("session_id").orEmpty()
+        if (sessionId.isNotBlank()) ensureCanonicalHistorySync(sessionId)
         if (eventName.contains("status") || eventName.contains("activity")) {
             val code = payload?.optString("status", "").orEmpty()
                 .ifBlank { payload?.optString("activity", "").orEmpty() }
@@ -432,9 +512,42 @@ class MuseGadgetController private constructor(context: Context) {
             }
         }
 
+        if (eventName == "widget.state_updated") {
+            MuseChatPresentation.parseWidgetStateUpdate(ev)?.let { update ->
+                RingChatAndFeedStore.applyRemoteWidgetState(update.widgetId, update.selectedText, update.version)
+            }
+            return
+        }
+        if (!isPublicChatRow(ev)) return
+        if (eventName == "message.user") {
+            handleUserMessage(ev, payload)
+            return
+        }
+        if (eventName == "delta.presentation" || payload?.optString("kind") == "image") {
+            handleImagePresentation(ev, payload)
+            return
+        }
+
         val reply = live.feed(ev) ?: return
-        val content = reply.text.ifBlank { reply.streamed }.trim()
-        if (content.isBlank()) return
+        val content = MuseChatPresentation.stripWidgetMarkers(reply.text.ifBlank { reply.streamed })
+        val widgets = MuseChatPresentation.parseOptionWidgets(ev)
+        if (content.isBlank()) {
+            if (reply.done && widgets.isNotEmpty()) {
+                _cloudTyping.value = false
+                RingChatAndFeedStore.upsertCloudAssistantMessage(
+                    cloudMessageId = reply.messageId,
+                    text = "",
+                    streaming = false,
+                    widgets = widgets,
+                )
+            }
+            // 空白完成帧也要收尾：把之前流式展示的气泡落盘为已完成，避免永远转圈。
+            else if (reply.done) {
+                _cloudTyping.value = false
+                RingChatAndFeedStore.finalizeCloudAssistantMessage(reply.messageId)
+            }
+            return
+        }
 
         if (!reply.done) {
             _cloudTyping.value = true
@@ -458,6 +571,7 @@ class MuseGadgetController private constructor(context: Context) {
                 text = content,
                 streaming = false,
                 isVoiceMessage = shouldMakeVoiceBubble,
+                widgets = widgets.takeIf { it.isNotEmpty() },
             )
             if (firstCompletion) {
                 if (shouldMakeVoiceBubble) {
@@ -470,6 +584,416 @@ class MuseGadgetController private constructor(context: Context) {
                     }
                 }
                 incomingCloudReplyHandler?.invoke(reply, true)
+            }
+        }
+    }
+
+    /** 公开消息才允许进入界面与本地持久化；内部上下文及工具原文一律跳过。 */
+    private fun isPublicChatRow(row: JSONObject): Boolean {
+        val payload = row.optJSONObject("payload")
+        val visibility = row.optString("visibility").ifBlank { payload?.optString("visibility").orEmpty() }
+        return visibility.isBlank() || visibility == "public"
+    }
+
+    private fun ensureCanonicalHistorySync(sessionId: String) {
+        if (historySyncSessionId == sessionId) return
+        val link = activeChatLink ?: return
+        historySyncSessionId = sessionId
+        scope.launch(Dispatchers.IO) {
+            try {
+                syncCanonicalHistory(link, sessionId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (historySyncSessionId == sessionId) historySyncSessionId = null
+                Log.w(TAG, "[ChatSync] canonical history failed: ${err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * 实时流只负责增量展示；每次连接拿到 session_id 后，再从官方 canonical 历史补齐
+     * 离线期间的回复、选项状态与图片展示事件，避免漏帧后永久缺消息或丢组件。
+     */
+    private suspend fun syncCanonicalHistory(link: LinkSession, sessionId: String) {
+        val headers = listOf(
+            NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+            NoiseHeader("x-app-id", "musegadget"),
+        )
+        val encoded = URLEncoder.encode(sessionId, "UTF-8")
+        val (status, bytes) = link.request("GET", "/chat/history?session_id=$encoded&limit=100", headers = headers)
+        if (status != 200) {
+            if (historySyncSessionId == sessionId) historySyncSessionId = null
+            Log.w(TAG, "[ChatSync] history HTTP $status")
+            return
+        }
+        val rows = runCatching {
+            JSONObject(String(bytes, Charsets.UTF_8)).optJSONObject("result")?.optJSONArray("chat_events")
+        }.getOrNull() ?: return
+        var imported = 0
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            if (!isPublicChatRow(row)) continue
+            val eventName = row.optString("event_name", "").ifBlank { row.optString("event", "") }
+            val payload = row.optJSONObject("payload")
+            val timestamp = MuseChatPresentation.eventTimestampMs(row, payload)
+            when (eventName) {
+                "message.user" -> {
+                    val role = row.optString("role").ifBlank { payload?.optString("role").orEmpty() }
+                    if (role != "user") continue
+                    if (handleUserMessage(row, payload, timestamp)) imported++
+                }
+                "message.assistant" -> {
+                    if (!MuseChatPresentation.isPublicAssistant(row)) continue
+                    val state = payload?.optString("status", "").orEmpty()
+                    if (state.isNotBlank() && state != "completed") continue
+                    val id = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
+                    if (id.isBlank()) continue
+                    val text = MuseChatPresentation.assistantText(row)
+                    val widgets = MuseChatPresentation.parseOptionWidgets(row)
+                    if (text.isBlank() && widgets.isEmpty()) continue
+                    RingChatAndFeedStore.upsertCloudAssistantMessage(
+                        cloudMessageId = id,
+                        text = text,
+                        streaming = false,
+                        widgets = widgets.takeIf { it.isNotEmpty() },
+                        timestampMs = timestamp,
+                    )
+                    imported++
+                }
+                "delta.presentation" -> {
+                    if (handleImagePresentation(row, payload)) imported++
+                }
+                "widget.state_updated" -> {
+                    MuseChatPresentation.parseWidgetStateUpdate(row)?.let { update ->
+                        RingChatAndFeedStore.applyRemoteWidgetState(update.widgetId, update.selectedText, update.version)
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "[ChatSync] canonical history merged rows=${rows.length()} changed=$imported")
+    }
+
+    /**
+     * 合并官方用户消息正文与图片附件。实时回显命中的是本机乐观图片时继续显示本地副本，
+     * 其余官方图片交给与助手图片相同的加密下载管线；下载结果由商店按消息 ID 回填。
+     */
+    private fun handleUserMessage(
+        row: JSONObject,
+        payload: JSONObject?,
+        timestampMs: Long = MuseChatPresentation.eventTimestampMs(row, payload),
+    ): Boolean {
+        val id = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
+        if (id.isBlank()) return false
+        val text = MuseChatPresentation.userText(row)
+        val images = MuseChatPresentation.parseUserImages(row)
+        if (text.isBlank() && images.isEmpty()) return false
+        val changed = RingChatAndFeedStore.importCloudUserMessage(id, text, timestampMs, images)
+        if (changed) {
+            val stored = RingChatAndFeedStore.findMessageByCloudId(id)
+            if (stored?.localImagePath.isNullOrBlank()) scheduleInboundImageDownloads(id, images)
+        }
+        return changed
+    }
+
+    private fun handleImagePresentation(row: JSONObject, payload: JSONObject?): Boolean {
+        if (payload?.optString("kind") != "image") return false
+        val images = MuseChatPresentation.parseImages(row)
+        if (images.isEmpty()) return false
+        val cloudId = row.optString("message_id", "").ifBlank {
+            payload.optString("message_id", "")
+        }.ifBlank { row.optString("id", "") }
+        if (cloudId.isBlank()) return false
+        val label = MuseChatPresentation.assistantText(row).ifBlank {
+            images.firstOrNull()?.label.orEmpty()
+        }.ifBlank { "图片" }
+        RingChatAndFeedStore.upsertCloudAssistantMessage(
+            cloudMessageId = cloudId,
+            text = label,
+            streaming = false,
+            inboundImages = images,
+            timestampMs = MuseChatPresentation.eventTimestampMs(row, payload),
+        )
+        _cloudTyping.value = false
+        scheduleInboundImageDownloads(cloudId, images)
+        return true
+    }
+
+    /** 下载官方工作区图片到应用私有目录；同图去重，失败只影响对应图片，不阻塞聊天流。 */
+    private fun scheduleInboundImageDownloads(cloudMessageId: String, images: List<ChatInboundImage>) {
+        for (image in images) {
+            if (image.localPath != null) continue
+            val key = "$cloudMessageId::${image.id}"
+            if (inboundImageJobs[key]?.isActive == true) continue
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    downloadInboundImage(cloudMessageId, image)
+                } finally {
+                    inboundImageJobs.remove(key)
+                }
+            }
+            inboundImageJobs[key] = job
+        }
+    }
+
+    private suspend fun downloadInboundImage(cloudMessageId: String, image: ChatInboundImage) {
+        val link = activeChatLink ?: return
+        val headers = listOf(
+            NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+            NoiseHeader("x-app-id", "musegadget"),
+        )
+        val target = inboundImageFile(image)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.part")
+        try {
+            // 官方工作区原图可能超过缓冲式 request 的 1 MiB 上限；改用 SDK 的流式响应边读边落盘。
+            var httpStatus = 0
+            val bytesWritten = link.streamHttp(
+                method = "GET",
+                path = "/fs/raw/${image.remotePath}",
+                headers = headers,
+                maxBufferBytes = MAX_INBOUND_IMAGE_BYTES.toInt() + 64 * 1024,
+            ) { status, stream ->
+                httpStatus = status
+                if (status != 200) {
+                    -1L
+                } else {
+                    var total = 0L
+                    tmp.outputStream().buffered().use { output ->
+                        while (true) {
+                            val chunk = stream.readChunk() ?: break
+                            total += chunk.size
+                            if (total > MAX_INBOUND_IMAGE_BYTES) throw InboundImageTooLargeException()
+                            output.write(chunk)
+                        }
+                    }
+                    total
+                }
+            }
+            if (httpStatus != 200) {
+                tmp.delete()
+                RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片加载失败（HTTP $httpStatus）")
+                return
+            }
+            if (bytesWritten <= 0L) {
+                tmp.delete()
+                RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片为空或体积超出本机安全上限")
+                return
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            if (target.length() == bytesWritten) {
+                RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, localPath = target.absolutePath)
+                Log.i(TAG, "[ChatSync] image cached bytes=${target.length()} mime=${image.mimeType ?: "unknown"}")
+            } else {
+                tmp.delete()
+                RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片保存失败")
+            }
+        } catch (ce: CancellationException) {
+            tmp.delete()
+            throw ce
+        } catch (_: InboundImageTooLargeException) {
+            tmp.delete()
+            RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片超出本机安全上限")
+            Log.w(TAG, "[ChatSync] image skipped: over safety limit")
+        } catch (_: ResponseSizeException) {
+            tmp.delete()
+            RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片超出本机安全上限")
+            Log.w(TAG, "[ChatSync] image skipped: SDK buffer limit")
+        } catch (err: Throwable) {
+            tmp.delete()
+            RingChatAndFeedStore.attachInboundImage(cloudMessageId, image.id, error = "图片下载中断，重连后可重试")
+            Log.w(TAG, "[ChatSync] image download interrupted: ${err.javaClass.simpleName}")
+        }
+    }
+
+    private fun inboundImageFile(image: ChatInboundImage): File {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(image.remotePath.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(32)
+        val ext = when (image.mimeType?.lowercase()) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            else -> image.remotePath.substringAfterLast('.', "").lowercase()
+                .takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif") } ?: "img"
+        }
+        return File(File(appContext.noBackupFilesDir, "muse_chat_media"), "$digest.$ext")
+    }
+
+    /** 图片下载失败后的手动重试入口；仅清理错误态并重新排队，不阻塞调用线程。 */
+    fun retryInboundImage(cloudMessageId: String, imageId: String) {
+        val image = RingChatAndFeedStore.findMessageByCloudId(cloudMessageId)?.inboundImages
+            ?.firstOrNull { it.id == imageId } ?: return
+        if (image.localPath != null) return
+        RingChatAndFeedStore.clearInboundImageError(cloudMessageId, imageId)
+        scheduleInboundImageDownloads(cloudMessageId, listOf(image.copy(error = null)))
+    }
+
+    /**
+     * 提交官方选项卡片的一次选择。先在本机原子锁定，再走官方 /chat/stream；
+     * 只有明确成功才标记已选，明确被拒绝才允许重试，超时等结果未知的情况保持锁定。
+     */
+    fun submitWidgetSelection(cloudMessageId: String, widgetId: String, label: String) {
+        val message = RingChatAndFeedStore.findMessageByCloudId(cloudMessageId) ?: return
+        val widget = message.widgets.firstOrNull { it.id == widgetId } ?: return
+        val optionIndex = widget.options.indexOf(label)
+        if (optionIndex < 0) return
+        if (!RingChatAndFeedStore.beginWidgetSelection(cloudMessageId, widgetId, label)) return
+        val key = "$cloudMessageId::$widgetId"
+        val job = scope.launch {
+            try {
+                val outcome = postWidgetSelection(cloudMessageId, widgetId, label, optionIndex)
+                when (outcome.accepted) {
+                    true -> {
+                        RingChatAndFeedStore.finishWidgetSelection(
+                            cloudMessageId = cloudMessageId,
+                            widgetId = widgetId,
+                            selectedText = label,
+                        )
+                        persistWidgetStateBestEffort(widgetId, widget.stateVersion, label)
+                    }
+                    false -> RingChatAndFeedStore.finishWidgetSelection(
+                        cloudMessageId = cloudMessageId,
+                        widgetId = widgetId,
+                        error = outcome.error ?: "发送失败",
+                        retryable = true,
+                    )
+                    null -> RingChatAndFeedStore.finishWidgetSelection(
+                        cloudMessageId = cloudMessageId,
+                        widgetId = widgetId,
+                        error = outcome.error
+                            ?: "连接中断，无法确认云端是否收到；为避免重复回答，本次不会自动重发",
+                        retryable = false,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                RingChatAndFeedStore.finishWidgetSelection(
+                    cloudMessageId = cloudMessageId,
+                    widgetId = widgetId,
+                    error = "发送中断，结果未知；为避免重复回答，本次不会自动重发",
+                    retryable = false,
+                )
+                Log.w(TAG, "[Widget] selection stopped: ${err.javaClass.simpleName}")
+            } finally {
+                widgetSelectionJobs.remove(key)
+            }
+        }
+        widgetSelectionJobs[key] = job
+    }
+
+    private data class WidgetSubmitOutcome(val accepted: Boolean?, val error: String? = null)
+
+    private suspend fun postWidgetSelection(
+        cloudMessageId: String,
+        widgetId: String,
+        label: String,
+        optionIndex: Int,
+    ): WidgetSubmitOutcome = withContext(Dispatchers.IO) {
+        val pairing = store.loadPairing()
+            ?: return@withContext WidgetSubmitOutcome(false, "尚未完成 Muse 官方蓝牙配对")
+        ensureChatSubscriptionRunning()
+        val interactionId = UUID.randomUUID().toString()
+        val metadata = JSONObject().put(
+            "message_origin",
+            JSONObject()
+                .put("kind", "options_widget")
+                .put("widget_id", widgetId)
+                .put("message_id", cloudMessageId)
+                .put("option_index", optionIndex)
+                .put("interaction_id", interactionId),
+        )
+        val headers = listOf(
+            NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+            NoiseHeader("x-app-id", "musegadget"),
+        )
+        fun buildBody(deviceId: String): ByteArray = JSONObject()
+            .put("message", label)
+            .put("device_id", deviceId)
+            .put("metadata", metadata)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        try {
+            val existing = activeChatLink?.takeIf { it.isReadyAndOpen }
+            val (status, bytes) = if (existing != null) {
+                existing.request("POST", "/chat/stream", body = buildBody(existing.device.nodeId), headers = headers)
+            } else {
+                val targetVmId = _uiState.value.connectedVmId
+                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                store.withCallSession(targetVmId) { link ->
+                    link.request("POST", "/chat/stream", body = buildBody(link.device.nodeId), headers = headers)
+                }
+            }
+            val text = String(bytes, Charsets.UTF_8)
+            val json = runCatching { JSONObject(text) }.getOrNull()
+            val ok = json?.optBoolean("ok", false) == true
+            val message = extractServerError(json).ifBlank { "服务端未受理（HTTP $status）" }.take(100)
+            when {
+                status in 200..299 && ok -> WidgetSubmitOutcome(true)
+                status in 200..299 && json != null && json.has("ok") -> WidgetSubmitOutcome(false, message)
+                status in 400..499 && status != 408 && status != 409 -> WidgetSubmitOutcome(false, message)
+                status in 400..499 -> WidgetSubmitOutcome(null, "请求超时或状态冲突，无法确认云端是否收到；本次不会自动重发")
+                else -> WidgetSubmitOutcome(null, "服务端响应异常（HTTP $status），无法确认是否收到；本次不会自动重发")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Log.w(TAG, "[Widget] submit network result unknown: ${err.javaClass.simpleName}")
+            WidgetSubmitOutcome(null, "网络中断，无法确认云端是否收到；为避免重复回答，本次不会自动重发")
+        }
+    }
+
+    private fun extractServerError(json: JSONObject?): String {
+        if (json == null) return ""
+        val result = json.optJSONObject("result")
+        val direct = json.optString("error").ifBlank { json.optString("message") }
+        val nested = result?.optString("error").orEmpty()
+            .ifBlank { result?.optString("message").orEmpty() }
+        val detail = json.optJSONObject("detail")?.optString("message").orEmpty()
+        return direct.ifBlank { nested }.ifBlank { detail }.trim()
+    }
+
+    /**
+     * 官方固件同款的跨端状态保存是尽力而为：部分服务器会返回 403，
+     * 但既已收到成功 ack，本机仍应显示已选；这里失败只记日志，不打扰用户也不重试。
+     */
+    private fun persistWidgetStateBestEffort(widgetId: String, baseVersion: Int, label: String) {
+        val pairing = store.loadPairing() ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                ensureChatSubscriptionRunning()
+                val headers = listOf(
+                    NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+                    NoiseHeader("x-app-id", "musegadget"),
+                )
+                val body = JSONObject()
+                    .put("widget_id", widgetId)
+                    .put("base_version", baseVersion)
+                    .put("mutation_id", UUID.randomUUID().toString())
+                    .put("state", JSONObject().put("selectedText", label))
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
+                val existing = activeChatLink?.takeIf { it.isReadyAndOpen }
+                val status = if (existing != null) {
+                    existing.request("POST", "/widgets/state", body = body, headers = headers).first
+                } else {
+                    val targetVmId = _uiState.value.connectedVmId
+                        ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                    store.withCallSession(targetVmId) { link ->
+                        link.request("POST", "/widgets/state", body = body, headers = headers).first
+                    }
+                }
+                Log.i(TAG, "[Widget] remote state sync HTTP $status (best effort)")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Log.w(TAG, "[Widget] remote state sync failed (best effort): ${err.javaClass.simpleName}")
             }
         }
     }
@@ -516,6 +1040,7 @@ class MuseGadgetController private constructor(context: Context) {
             ?: return Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对，无法发起官方语音通话"))
 
         stopVoiceCall("replaced")
+        val generation = voiceCallGeneration.incrementAndGet()
         micMuted.set(false)
         _uiState.value = _uiState.value.copy(isVoiceCallActive = true)
 
@@ -543,7 +1068,20 @@ class MuseGadgetController private constructor(context: Context) {
                             usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
                         ).use { speaker ->
                             val diagSink = DiagnosticVoicePcmSink(speaker, TAG)
-                            val wrappedMic = MuteableVoicePcmSource(mic) { micMuted.get() }
+                            // 官方通话上行：24k 帧先降采样给本地声纹门控，验证通过的 16k 音频再升采样回 24k。
+                            // 门控未启用时保持原始 24k 帧直通；静音期间只发静音帧，绝不把原始人声送给云端。
+                            val gatedMic = VoiceprintGatedMicSource(mic) { micMuted.get() }
+                            val voiceGate = OnDeviceVoiceprintEngine.getInstance(appContext)
+                                .createCallVoiceGate { gated16k -> gatedMic.acceptGatedPcm(gated16k) }
+                            gatedMic.attachGate(voiceGate)
+                            Log.i(TAG, "[VoiceCall] voiceprint gate=${if (voiceGate != null) "active" else "passthrough"}")
+                            val powerManager = appContext.getSystemService(PowerManager::class.java)
+                            @Suppress("DEPRECATION")
+                            val wakeLock = powerManager?.newWakeLock(
+                                PowerManager.PARTIAL_WAKE_LOCK,
+                                "Nexus:MuseVoiceCall",
+                            )
+                            wakeLock?.acquire(10 * 60 * 1000L + 30_000L)
                             val call = RealtimeVoiceCall(
                                 session = link,
                                 deviceId = link.device.nodeId,
@@ -616,9 +1154,13 @@ class MuseGadgetController private constructor(context: Context) {
                                     }
                                 },
                             )
+                            if (generation != voiceCallGeneration.get()) {
+                                runCatching { call.requestHangup("replaced") }
+                                throw CancellationException("voice call superseded")
+                            }
                             activeVoiceCall = call
                             try {
-                                call.run(wrappedMic, diagSink).also { r ->
+                                call.run(gatedMic, diagSink).also { r ->
                                     val stats = call.micStats
                                     Log.i(
                                         TAG,
@@ -630,7 +1172,9 @@ class MuseGadgetController private constructor(context: Context) {
                                     )
                                 }
                             } finally {
-                                activeVoiceCall = null
+                                if (generation == voiceCallGeneration.get()) activeVoiceCall = null
+                                runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+                                runCatching { voiceGate?.close() }
                             }
                         }
                     }
@@ -644,13 +1188,17 @@ class MuseGadgetController private constructor(context: Context) {
                 Log.e(TAG, "[VoiceCall] failed: $endReason", err)
                 onTranscript("assistant", endReason)
             } finally {
-                activeVoiceCall = null
-                Log.i(TAG, "[VoiceCall] ended, reason=$endReason")
-                _uiState.value = _uiState.value.copy(
-                    isVoiceCallActive = false,
-                    lastCallNote = "上次官方通话结束原因：$endReason",
-                )
-                onEnded(endReason)
+                if (generation == voiceCallGeneration.get()) {
+                    activeVoiceCall = null
+                    Log.i(TAG, "[VoiceCall] ended, reason=$endReason")
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCallActive = false,
+                        lastCallNote = "上次官方通话结束原因：$endReason",
+                    )
+                    onEnded(endReason)
+                } else {
+                    Log.i(TAG, "[VoiceCall] stale session ended, reason=$endReason")
+                }
             }
         }
         return Result.success(Unit)
@@ -658,6 +1206,7 @@ class MuseGadgetController private constructor(context: Context) {
 
     /** 主动挂断当前进行中的官方原生语音通话。 */
     fun stopVoiceCall(reason: String = "user_hangup") {
+        voiceCallGeneration.incrementAndGet()
         runCatching { activeVoiceCall?.requestHangup(reason) }
         activeVoiceCall = null
         voiceCallJob?.cancel()
@@ -674,6 +1223,8 @@ class MuseGadgetController private constructor(context: Context) {
         if (trimmed.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("消息内容不能为空"))
         }
+        // 仅普通用户文字消息走这里；是否附带手机状态由独立开关和逐项授权共同决定。
+        val outgoingText = DeviceStatusPermissions.prefixForTextMessage(appContext, trimmed)
         val pairing = store.loadPairing()
             ?: return@withContext Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对，请先在「设置 → 连接与配对」完成配对"))
 
@@ -681,12 +1232,12 @@ class MuseGadgetController private constructor(context: Context) {
         runCatching {
             val existing = activeChatLink
             if (existing != null && existing.isReadyAndOpen) {
-                existing.sendChat(trimmed)
+                existing.sendChat(outgoingText)
             } else {
                 val targetVmId = _uiState.value.connectedVmId
                     ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
                 store.withCallSession(targetVmId) { link ->
-                    link.sendChat(trimmed)
+                    link.sendChat(outgoingText)
                 }
             }
             Unit
@@ -713,6 +1264,43 @@ class MuseGadgetController private constructor(context: Context) {
                     ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
                 store.withCallSession(targetVmId) { link ->
                     link.sendVoice(wavBytes = wavBytes, voice = true)
+                }
+            }
+            Unit
+        }
+    }
+
+    /**
+     * 通过官方通道发送图片附件。仅接受官方 SDK 支持的四种静态/动图 MIME，单张上限 2 MiB；
+     * 这里先做本地校验，避免把超限数据编码成庞大的 Base64 请求后才在云端失败。
+     */
+    suspend fun sendImageChatNonBlocking(
+        imageBytes: ByteArray,
+        mimeType: String,
+        fileName: String,
+        caption: String = "",
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val allowed = setOf("image/jpeg", "image/png", "image/gif", "image/webp")
+        if (mimeType.lowercase() !in allowed) {
+            return@withContext Result.failure(IllegalArgumentException("仅支持 JPG、PNG、GIF、WebP 图片"))
+        }
+        if (imageBytes.isEmpty() || imageBytes.size > 2 * 1024 * 1024) {
+            return@withContext Result.failure(IllegalArgumentException("图片需小于 2 MB，请压缩或裁剪后重试"))
+        }
+        val pairing = store.loadPairing()
+            ?: return@withContext Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对"))
+
+        ensureLinkRunning()
+        ensureChatSubscriptionRunning()
+        runCatching {
+            val existing = activeChatLink
+            if (existing != null && existing.isReadyAndOpen) {
+                existing.sendImage(imageBytes, mimeType, null, caption, fileName, false)
+            } else {
+                val targetVmId = _uiState.value.connectedVmId
+                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                store.withCallSession(targetVmId) { link ->
+                    link.sendImage(imageBytes, mimeType, null, caption, fileName, false)
                 }
             }
             Unit
@@ -764,9 +1352,16 @@ class MuseGadgetController private constructor(context: Context) {
      * 将白名单通知或快递取件码通过 Muse 官方加密通道异步转发给云端 Muse。
      * 所有敏感验证码在进入本方法前已由 PrivacyRedactor 拦截。
      */
-    fun forwardNotificationToMuse(messageText: String) {
-        val pairing = store.loadPairing() ?: return
+    fun forwardNotificationToMuse(messageText: String, onResult: (Boolean) -> Unit = {}) {
+        // 调用方是系统通知回调链：连配对读取、拉起连接与订阅都不能在其线程同步执行。
         scope.launch {
+            val pairing = store.loadPairing()
+            if (pairing == null) {
+                onResult(false)
+                return@launch
+            }
+            ensureLinkRunning()
+            ensureChatSubscriptionRunning()
             runCatching {
                 val existing = activeChatLink
                 if (existing != null && existing.isReadyAndOpen) {
@@ -780,12 +1375,16 @@ class MuseGadgetController private constructor(context: Context) {
                 }
                 RingChatAndFeedStore.recordFeed(
                     category = FeedCategory.NOTIF,
-                    title = "已转发白名单通知给 Muse",
+                    title = "已提交通知给 Muse 通道",
                     detail = messageText.take(100),
                 )
-                Log.i(TAG, "Forwarded notification to Muse len=${messageText.length}")
+                Log.i(TAG, "Notification submitted to Muse channel len=${messageText.length}")
+                true
+            }.onSuccess {
+                onResult(true)
             }.onFailure { err ->
                 Log.w(TAG, "Failed to forward notification to Muse: ${err.message}")
+                onResult(false)
             }
         }
     }
@@ -844,11 +1443,21 @@ class MuseGadgetController private constructor(context: Context) {
         }
     }
 
-    /** 向云端 Muse 注册灵响原生设备指令（Commands & device.skills）。 */
+    /** 向云端 Muse 注册 Nexus 原生设备指令（Commands & device.skills）。 */
     private fun buildDeviceCommands(): List<Command> {
+        fun sdkDescription(toolId: String): String {
+            val base = MuseToolCatalog.tools.first { it.id == toolId }.sdkDescription
+            if (toolId != "nexus.status") return base
+            val allowed = DeviceStatusPermissions.allowed.value
+            return if (allowed.isEmpty()) {
+                "$base Currently the user has not authorized any status field; the tool returns not_authorized with 未获得任何设备状态授权."
+            } else {
+                "$base Currently authorized fields only: ${allowed.joinToString(", ") { it.key }}. Never claim values for other fields."
+            }
+        }
         val ringCmd = Command(
-            name = "ringagent.ring",
-            description = "Ring the user's Android phone with a full-screen incoming call screen.",
+            name = "nexus.ring",
+            description = sdkDescription("nexus.ring"),
             optional = mapOf(
                 "caller_name" to Parameter(JsonType.STRING, "Caller display name"),
                 "mode" to Parameter(JsonType.STRING, "Call mode: normal or alarm_wakeup"),
@@ -864,8 +1473,8 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
         val sendVoiceCmd = Command(
-            name = "ringagent.send_voice",
-            description = "Deliver a voice message bubble in RingAgent chat. Pass audio_base64/audio_url if available, or call this right before your spoken text reply so RingAgent renders your reply as a playable official-voice bubble.",
+            name = "nexus.send_voice",
+            description = sdkDescription("nexus.send_voice"),
             optional = mapOf(
                 "text" to Parameter(JsonType.STRING, "Spoken transcript text for the voice bubble"),
                 "audio_base64" to Parameter(JsonType.STRING, "Optional inline Base64 MP3/WAV/M4A audio bytes"),
@@ -921,15 +1530,15 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
         val statusCmd = Command(
-            name = "ringagent.status",
-            description = "Read phone battery, charging, network type, screen/lock state, and notification filter counters.",
+            name = "nexus.status",
+            description = sdkDescription("nexus.status"),
         ) {
             butlerSkills.readDeviceStatus()
         }
 
         val alertCmd = Command(
-            name = "ringagent.alert",
-            description = "Show a brief notification card on the phone's top Dynamic Island.",
+            name = "nexus.alert",
+            description = sdkDescription("nexus.alert"),
             required = mapOf(
                 "title" to Parameter(JsonType.STRING, "Short alert title"),
                 "message" to Parameter(JsonType.STRING, "Alert message text"),
@@ -948,8 +1557,8 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
         val setAlarmCmd = Command(
-            name = "ringagent.set_alarm",
-            description = "Schedule a real Android system alarm on the user's phone.",
+            name = "nexus.set_alarm",
+            description = sdkDescription("nexus.set_alarm"),
             required = mapOf(
                 "hour" to Parameter(JsonType.INTEGER, "Hour in 24h format (0..23)"),
                 "minute" to Parameter(JsonType.INTEGER, "Minute (0..59)"),
@@ -966,8 +1575,8 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
         val openAppCmd = Command(
-            name = "ringagent.open_app",
-            description = "Launch an installed Android app by Chinese/English name or package name.",
+            name = "nexus.open_app",
+            description = sdkDescription("nexus.open_app"),
             required = mapOf(
                 "app" to Parameter(JsonType.STRING, "App name (e.g. 微信, 网易云音乐) or Android package name"),
             ),
@@ -976,8 +1585,8 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
         val clipboardCmd = Command(
-            name = "ringagent.set_clipboard",
-            description = "Copy text into the user's Android clipboard and show a Dynamic Island toast.",
+            name = "nexus.set_clipboard",
+            description = sdkDescription("nexus.set_clipboard"),
             required = mapOf(
                 "text" to Parameter(JsonType.STRING, "Text to copy into clipboard"),
             ),
@@ -987,13 +1596,13 @@ class MuseGadgetController private constructor(context: Context) {
         ) { args ->
             butlerSkills.setClipboardText(
                 text = args.optString("text", ""),
-                label = args.optString("label", "RingAgent"),
+                label = args.optString("label", "Nexus"),
             )
         }
 
         val sendFileCmd = Command(
-            name = "ringagent.send_file",
-            description = "Send a file or image to the user's phone Dynamic Island. Small files within cap auto-download; large files prompt confirmation.",
+            name = "nexus.send_file",
+            description = sdkDescription("nexus.send_file"),
             required = mapOf(
                 "file_name" to Parameter(JsonType.STRING, "Filename with extension"),
             ),
@@ -1042,6 +1651,7 @@ class MuseGadgetController private constructor(context: Context) {
 
     companion object {
         private const val TAG = "MuseGadget"
+        private const val MAX_INBOUND_IMAGE_BYTES = 32L * 1024L * 1024L
 
         @Volatile
         private var instance: MuseGadgetController? = null
@@ -1053,3 +1663,6 @@ class MuseGadgetController private constructor(context: Context) {
         }
     }
 }
+
+/** 图片流超过本机接收上限时主动中止，避免把异常大文件完整写入磁盘。 */
+private class InboundImageTooLargeException : java.io.IOException()

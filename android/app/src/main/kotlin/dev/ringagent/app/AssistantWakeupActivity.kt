@@ -13,9 +13,9 @@ class AssistantWakeupActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val intent = Intent(this, RingAgentForegroundService::class.java).apply {
-            action = RingAgentForegroundService.ACTION_WAKEUP_TO_ISLAND
-            putExtra(RingAgentForegroundService.EXTRA_WAKEUP_SOURCE, "assistant_shortcut")
+        val intent = Intent(this, NexusForegroundService::class.java).apply {
+            action = NexusForegroundService.ACTION_WAKEUP_TO_ISLAND
+            putExtra(NexusForegroundService.EXTRA_WAKEUP_SOURCE, "assistant_shortcut")
         }
         ContextCompat.startForegroundService(this, intent)
         finish()

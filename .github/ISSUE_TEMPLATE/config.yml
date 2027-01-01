@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "安全漏洞 / Report a vulnerability privately"
+    url: "mailto:yuniananmax@Gmail.com?subject=%5BNexus%20Security%5D"
+    about: "请勿公开披露漏洞或真实用户数据。 Do not disclose vulnerabilities or private data publicly."
+  - name: "使用与构建文档 / Documentation"
+    url: "https://github.com/RenNians/Muse-Nexus#readme"
+    about: "先查 README、隐私说明与更新机制。 Check README, privacy and update docs first."
+  - name: "下载发布版 / Download releases"
+    url: "https://github.com/RenNians/Muse-Nexus/releases"
+    about: "唯一官方发布渠道。 The only official binary release channel."

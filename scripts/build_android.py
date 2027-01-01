@@ -1,4 +1,4 @@
-"""灵响 RingAgent Android 客户端一键编译脚本（跨终端编码安全版）。
+"""Nexus Android 客户端一键编译脚本（跨终端编码安全版）。
 
 使用 Python 3 替代 PowerShell 5.1 承载核心构建逻辑，彻底规避 Windows PowerShell 5.1
 读取无 BOM UTF-8 脚本时因 GBK 解码导致的中文引号解析崩溃问题。
@@ -64,7 +64,6 @@ def resolve_android_sdk(android_dir: Path | None = None) -> Path | None:
     candidates = [
         Path(local_app_data) / "Android" / "Sdk",
         Path(user_profile) / "AppData" / "Local" / "Android" / "Sdk",
-        Path(r"C:\Users\Admin\AppData\Local\Android\Sdk"),
         Path(r"D:\Android\Sdk"),
         Path(r"C:\Android\Sdk"),
     ]
@@ -112,7 +111,7 @@ def run_cmd(cmd: list[str], cwd: Path, env: dict[str, str]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="灵响 RingAgent Android 一键编译脚本")
+    parser = argparse.ArgumentParser(description="Nexus Android 一键编译脚本")
     parser.add_argument("--install", "-i", action="store_true", help="编译成功后通过 ADB 覆盖安装到手机")
     parser.add_argument("--clean", "-c", action="store_true", help="编译前先执行 clean 清理缓存")
     args = parser.parse_args()
@@ -121,7 +120,7 @@ def main() -> int:
     android_dir = repo_root / "android"
     dist_dir = repo_root / "dist"
 
-    print("=== 灵响 RingAgent · Android 一键编译 ===")
+    print("=== Nexus · Android 一键编译 ===")
     if not android_dir.is_dir():
         print(f"[错误] 未找到 android 目录：{android_dir}")
         return 1
@@ -161,7 +160,7 @@ def main() -> int:
         if not gradle_exe:
             print("[错误] 当前仓库尚无 gradlew.bat，且本机未检测到 Gradle（含 ~/.gradle 缓存）。")
             print("解决方式（二选一）：")
-            print("  1) 用 Android Studio 打开 D:\\项目\\Muse实时通讯\\android 同步一次（最省事，会自动下载 Gradle）；")
+        print("  1) 用 Android Studio 打开仓库里的 android 目录同步一次（最省事，会自动下载 Gradle）；")
             print("  2) 从 Gradle 官网下载 gradle-8.10.2-bin.zip 解压到 C:\\Gradle 后重新运行本脚本。")
             return 1
         print(f"[环境] 检测到本机 Gradle = {gradle_exe}")
@@ -185,7 +184,7 @@ def main() -> int:
         return 1
 
     dist_dir.mkdir(parents=True, exist_ok=True)
-    apk_dst = dist_dir / "RingAgent-P0-debug.apk"
+    apk_dst = dist_dir / "Nexus-debug.apk"
     shutil.copy2(apk_src, apk_dst)
     print(f"\n[成功] APK 已生成：{apk_dst}")
 

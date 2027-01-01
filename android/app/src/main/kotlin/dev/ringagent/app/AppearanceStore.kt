@@ -16,6 +16,14 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 
+/** 壁纸操作反馈的语义类型，界面据此选择颜色，不再靠文案关键字猜测成败。 */
+enum class WallpaperFeedbackTone {
+    IDLE,
+    PROGRESS,
+    SUCCESS,
+    ERROR,
+}
+
 /**
  * 外观、自定义壁纸、毛玻璃参数与灵动岛偏好持久化中心。
  *
@@ -42,6 +50,14 @@ object AppearanceStore {
 
     private val _wallpaperFeedback = MutableStateFlow("")
     val wallpaperFeedback: StateFlow<String> = _wallpaperFeedback.asStateFlow()
+
+    private val _wallpaperFeedbackTone = MutableStateFlow(WallpaperFeedbackTone.IDLE)
+    val wallpaperFeedbackTone: StateFlow<WallpaperFeedbackTone> = _wallpaperFeedbackTone.asStateFlow()
+
+    private fun updateWallpaperFeedback(text: String, tone: WallpaperFeedbackTone) {
+        _wallpaperFeedback.value = text
+        _wallpaperFeedbackTone.value = tone
+    }
 
     @Volatile
     private var initialized = false
@@ -89,7 +105,7 @@ object AppearanceStore {
      * 先单次读取并按最大边 1920px 缩放，防止超大图 OOM，同时兼容 HEIC/WebP/PNG/JPG。
      */
     suspend fun importWallpaperFromUri(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
-        _wallpaperFeedback.value = "正在处理所选图片..."
+        updateWallpaperFeedback("正在处理所选图片...", WallpaperFeedbackTone.PROGRESS)
         runCatching {
             val appCtx = context.applicationContext
             val bitmap = decodeUriSafely(appCtx, uri)
@@ -119,12 +135,18 @@ object AppearanceStore {
                     scrimAlpha = if (!cur.hasWallpaper) 0.14f else cur.scrimAlpha,
                 )
             }
-            _wallpaperFeedback.value = "壁纸已应用（${targetFile.length() / 1024} KB）"
+            updateWallpaperFeedback(
+                "壁纸已应用（${targetFile.length() / 1024} KB）",
+                WallpaperFeedbackTone.SUCCESS,
+            )
             Log.i(TAG, "Wallpaper applied: $path (${targetFile.length()} bytes)")
             path
         }.onFailure { err ->
             Log.e(TAG, "Import wallpaper failed: ${err.message}", err)
-            _wallpaperFeedback.value = "壁纸设置失败：${err.message ?: "无法读取所选文件"}"
+            updateWallpaperFeedback(
+                "壁纸设置失败：${err.message ?: "无法读取所选文件"}",
+                WallpaperFeedbackTone.ERROR,
+            )
         }
     }
 
@@ -172,7 +194,7 @@ object AppearanceStore {
         val dir = File(appCtx.filesDir, "wallpapers")
         dir.listFiles()?.forEach { runCatching { it.delete() } }
         update(appCtx) { it.copy(wallpaperPath = null, wallpaperVersion = System.currentTimeMillis()) }
-        _wallpaperFeedback.value = "已恢复默认纯色背景"
+        updateWallpaperFeedback("已恢复默认纯色背景", WallpaperFeedbackTone.SUCCESS)
     }
 
     private fun persist(context: Context, config: RingAppearanceConfig) {

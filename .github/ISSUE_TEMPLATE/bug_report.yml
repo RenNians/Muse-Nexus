@@ -1,0 +1,78 @@
+name: "Bug 报告 / Bug report"
+description: 报告可复现的 Nexus 客户端问题 / Report a reproducible Nexus client issue
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先移除 Token、授权码、手机号、聊天私档、声纹和截图中的私人信息。安全漏洞请勿公开提交，使用 SECURITY.md 的私下渠道。
+        Remove secrets and private chat data. Report vulnerabilities privately as described in SECURITY.md.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "提交前确认 / Before submitting"
+      options:
+        - label: "我已搜索现有 Issue，并确认使用的是最新可用版本或写明具体旧版本。 / I searched existing issues and identified the exact version."
+          required: true
+        - label: "我已移除全部密钥、授权码、个人聊天、声纹及其他隐私数据。 / I removed all secrets and personal data."
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: "Nexus 版本 / Version"
+      placeholder: "v0.7.0-beta"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: "设备与系统 / Device and Android"
+      placeholder: "机型、Android 版本、ROM（如 ColorOS / HyperOS）"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "受影响模块 / Area"
+      options:
+        - 聊天/图片/选项 / Chat, images, widgets
+        - 更新检查/关于页 / Update check or About
+        - 配对/连接/语音通话 / Pairing, connection, voice
+        - 手机工具/提醒/闹钟 / Phone tools or alarms
+        - 通知转发/文件 / Notifications or files
+        - 外观/性能/其他 / UI, performance or other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤 / Steps to reproduce"
+      description: "从启动应用开始写清操作顺序；说明能否每次复现。"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "预期结果 / Expected"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "实际结果与证据 / Actual result and evidence"
+      description: "可附脱敏截图或日志；写明是否已实际验证，不猜测日志内容。"
+    validations:
+      required: true
+  - type: textarea
+    id: regression
+    attributes:
+      label: "回归范围与尝试 / Regression and attempts"
+      description: "之前哪些版本正常？尝试过重装/重启/重新配对吗？是否只在 Wi-Fi/移动网络/VPN 下出现？"
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "日志隐私 / Log privacy"
+      options:
+        - label: "我确认公开附件不含个人数据；若是安全漏洞，我不会在公开 Issue 披露。 / Public evidence is redacted; security issues go private."
+          required: true

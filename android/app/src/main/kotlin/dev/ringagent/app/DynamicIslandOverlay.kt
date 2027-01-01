@@ -11,7 +11,6 @@ import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -74,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.doOnLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -122,7 +122,7 @@ private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
  *    导致真机 120fps 掉成 8fps 超级慢动作）；改为「紧凑/展开」两档固定透明画布，
  *    展开前单次瞬扩画布，动画全程在固定 Surface 内纯 GPU 120fps 丝滑完成，收起落稳后再单次缩回；
  * 2. 展开/收起采用高刚度低阻尼果冻弹簧（stiffness=1350f, dampingRatio=0.46f），一戳即刻 DuangDuang 弹开；
- * 3. 提供 [refreshAttachmentIfNeeded]，在用户刚授予悬浮窗权限或零 VPS 开启常驻胶囊时瞬间挂载。
+ * 3. 提供 [refreshAttachmentIfNeeded]，在用户刚授予悬浮窗权限或开启常驻胶囊时瞬间挂载。
  */
 class DynamicIslandOverlay(
     private val context: Context,
@@ -140,18 +140,19 @@ class DynamicIslandOverlay(
 
     private var observeJob: Job? = null
     private var appearanceJob: Job? = null
-    private var shrinkWindowJob: Job? = null
     private var overlayView: ComposeView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var windowExpanded: Boolean = false
+    /** 由宿主控制的内容展开态：只有透明画布已切到展开尺寸并完成布局后，才允许启动弹簧动画。 */
+    private val contentExpanded = mutableStateOf(false)
 
     fun start() {
         if (observeJob != null) return
         observeJob = scope.launch {
             DynamicIslandController.state.collect { state ->
                 if (state is DynamicIslandState.Hidden) {
-                    shrinkWindowJob?.cancel()
+                    contentExpanded.value = false
                     delay(170L)
                     if (DynamicIslandController.state.value is DynamicIslandState.Hidden) {
                         detachOverlay()
@@ -161,19 +162,21 @@ class DynamicIslandOverlay(
                     if (overlayView == null) {
                         ensureOverlayAttached(initialExpanded = wantExpanded)
                     } else if (wantExpanded) {
-                        // 展开前立刻把透明画布一次性撑开，确保内部果冻弹簧 120fps 纯 GPU 零掉帧
-                        shrinkWindowJob?.cancel()
-                        applyWindowBounds(expanded = true)
-                    } else {
-                        // 收起时等单弹簧果冻动画彻底落稳（320ms）后，再一次性缩回紧凑窗口透传两侧触摸
-                        shrinkWindowJob?.cancel()
-                        shrinkWindowJob = scope.launch {
-                            delay(320L)
-                            val latest = DynamicIslandController.state.value
-                            if (latest !is DynamicIslandState.Hidden && !isStateExpanded(latest)) {
-                                applyWindowBounds(expanded = false)
+                        // 画布扩容与内容弹簧必须分两帧：等 ComposeView 真正按新宽度完成布局后再启动动画，
+                        // 否则首帧仍按旧中心排版，会被新窗口左缘裁切，看起来像突然向左抽搐。
+                        if (windowExpanded) {
+                            contentExpanded.value = true
+                        } else {
+                            applyWindowBounds(expanded = true) {
+                                val latest = DynamicIslandController.state.value
+                                if (latest !is DynamicIslandState.Hidden && isStateExpanded(latest)) {
+                                    contentExpanded.value = true
+                                }
                             }
                         }
+                    } else {
+                        // 收起不在固定毫秒数后硬缩窗；由 Compose 在宽度弹簧真正到达终点后回调再缩画布。
+                        contentExpanded.value = false
                     }
                 }
             }
@@ -198,8 +201,6 @@ class DynamicIslandOverlay(
         observeJob = null
         appearanceJob?.cancel()
         appearanceJob = null
-        shrinkWindowJob?.cancel()
-        shrinkWindowJob = null
         detachOverlay()
         scope.cancel()
     }
@@ -228,7 +229,7 @@ class DynamicIslandOverlay(
         return (basePx + deltaPx).coerceAtLeast(4)
     }
 
-    private fun applyWindowBounds(expanded: Boolean) {
+    private fun applyWindowBounds(expanded: Boolean, onLaidOut: (() -> Unit)? = null) {
         val action = Runnable {
             val view = overlayView ?: return@Runnable
             val params = overlayParams ?: return@Runnable
@@ -239,6 +240,11 @@ class DynamicIslandOverlay(
                 params.height = targetH
                 windowExpanded = expanded
                 runCatching { windowManager?.updateViewLayout(view, params) }
+            }
+            if (onLaidOut != null) {
+                // updateViewLayout 的尺寸生效在下一帧；主动请求重排并等真实 layout 完成后再放行动画。
+                view.requestLayout()
+                view.doOnLayout { onLaidOut() }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -281,16 +287,18 @@ class DynamicIslandOverlay(
                         val state by DynamicIslandController.state.collectAsState()
                         DynamicIslandSurface(
                             state = state,
-                            onToggleExpand = {
-                                val nextExpand = !isStateExpanded(DynamicIslandController.state.value)
-                                if (nextExpand) {
-                                    // 先一次性预扩透明窗口，下一帧再启动单弹簧果冻展开，避免 WMS 重排首帧抖动
-                                    shrinkWindowJob?.cancel()
-                                    applyWindowBounds(expanded = true)
-                                    mainHandler.post { DynamicIslandController.toggleExpanded() }
-                                } else {
-                                    DynamicIslandController.toggleExpanded()
+                            animationExpanded = contentExpanded.value,
+                            onCollapseSettled = {
+                                val latest = DynamicIslandController.state.value
+                                if (latest !is DynamicIslandState.Hidden &&
+                                    !isStateExpanded(latest) &&
+                                    !contentExpanded.value
+                                ) {
+                                    applyWindowBounds(expanded = false)
                                 }
+                            },
+                            onToggleExpand = {
+                                DynamicIslandController.toggleExpanded()
                             },
                             onReturnToCall = {
                                 if ((state as? DynamicIslandState.CallActive)?.isDemo == true) {
@@ -316,8 +324,6 @@ class DynamicIslandOverlay(
                             onDismissTransient = { DynamicIslandController.dismissTransient() },
                             onConfirmFile = { id ->
                                 if (id == "demo-file") {
-                                    shrinkWindowJob?.cancel()
-                                    applyWindowBounds(expanded = true)
                                     DynamicIslandController.showAlert(
                                         title = "演示下载已完成",
                                         message = "符合体积与 Wi-Fi 策略的文件会自动保存，超限时将弹出此确认卡片。",
@@ -376,6 +382,7 @@ class DynamicIslandOverlay(
                 overlayParams = params
                 lifecycleOwner = owner
                 windowExpanded = initialExpanded
+                contentExpanded.value = initialExpanded
                 Log.i(TAG, "Dynamic Island v3.0 attached at y=$topMarginPx size=${initW}x${initH}")
             }.onFailure { err ->
                 owner.onDetach()
@@ -390,6 +397,7 @@ class DynamicIslandOverlay(
             overlayView = null
             overlayParams = null
             windowExpanded = false
+            contentExpanded.value = false
             runCatching { windowManager?.removeViewImmediate(view) }
             runCatching { lifecycleOwner?.onDetach() }
             lifecycleOwner = null
@@ -408,6 +416,8 @@ class DynamicIslandOverlay(
 @Composable
 private fun DynamicIslandSurface(
     state: DynamicIslandState,
+    animationExpanded: Boolean,
+    onCollapseSettled: () -> Unit,
     onToggleExpand: () -> Unit,
     onReturnToCall: () -> Unit,
     onToggleMute: () -> Unit,
@@ -422,48 +432,36 @@ private fun DynamicIslandSurface(
     LaunchedEffect(Unit) { mounted = true }
 
     val visible = mounted && state !is DynamicIslandState.Hidden
-    val isExpanded = when (state) {
-        is DynamicIslandState.CallActive -> state.expanded
-        is DynamicIslandState.Alert -> state.expanded
-        is DynamicIslandState.FilePrompt -> state.expanded
-        is DynamicIslandState.Standby -> state.expanded
-        is DynamicIslandState.Hidden -> false
+    // 宽度目标由宿主握手信号驱动：扩画布并完成 layout 后才展开，弹簧落稳后才缩回画布。
+    val (compactWidth, expandedWidth) = when (state) {
+        is DynamicIslandState.Standby -> 112f to 308f
+        is DynamicIslandState.CallActive -> 156f to 320f
+        is DynamicIslandState.Alert -> 164f to 320f
+        is DynamicIslandState.FilePrompt -> 164f to 320f
+        is DynamicIslandState.Hidden -> 112f to 112f
     }
-
-    // 目标宽度由固定透明画布内的纯 GPU 弹簧驱动，零 relayoutWindow 阻塞
-    val targetWidth = when (state) {
-        is DynamicIslandState.Standby -> if (state.expanded) 308.dp else 112.dp
-        is DynamicIslandState.CallActive -> if (state.expanded) 320.dp else 156.dp
-        is DynamicIslandState.Alert -> if (state.expanded) 320.dp else 164.dp
-        is DynamicIslandState.FilePrompt -> if (state.expanded) 320.dp else 164.dp
-        is DynamicIslandState.Hidden -> 112.dp
+    val targetWidthValue = if (animationExpanded) expandedWidth else compactWidth
+    val animatedWidth = remember { Animatable(targetWidthValue) }
+    LaunchedEffect(targetWidthValue) {
+        animatedWidth.animateTo(
+            targetValue = targetWidthValue,
+            animationSpec = spring(dampingRatio = 0.72f, stiffness = 550f),
+        )
+        if (!animationExpanded) {
+            onCollapseSettled()
+        }
     }
-
-    // 单组协调果冻物理弹簧（阻尼 0.68 / 刚度 600）：快速弹开且仅做一次轻微果冻回弹，彻底消除高频抽搐
-    val animatedWidth by animateDpAsState(
-        targetValue = targetWidth,
-        animationSpec = spring(
-            dampingRatio = 0.68f,
-            stiffness = 600f,
-        ),
-        label = "islandWidth",
-    )
-
-    val cornerRadius by animateDpAsState(
-        targetValue = if (isExpanded) 22.dp else 15.dp,
-        animationSpec = spring(
-            dampingRatio = 0.72f,
-            stiffness = 600f,
-        ),
-        label = "islandCorner",
-    )
+    val cornerRadius = (
+        15f + 7f * ((animatedWidth.value - compactWidth) / (expandedWidth - compactWidth).coerceAtLeast(1f))
+            .coerceIn(0f, 1f)
+    ).dp
 
     // 填满固定尺寸的透明 Window Surface，顶部水平居中；展开态点击卡片外透明区域立刻收起
     Box(
         modifier = Modifier
             .fillMaxSize()
             .then(
-                if (isExpanded) {
+                if (animationExpanded) {
                     Modifier.clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -490,7 +488,7 @@ private fun DynamicIslandSurface(
             ),
         ) {
             val shape = RoundedCornerShape(cornerRadius)
-            val wholeClickModifier = if (!isExpanded) {
+            val wholeClickModifier = if (!animationExpanded) {
                 Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -507,9 +505,9 @@ private fun DynamicIslandSurface(
 
             Box(
                 modifier = Modifier
-                    .width(animatedWidth)
+                    .width(animatedWidth.value.dp)
                     .shadow(
-                        elevation = if (isExpanded) 12.dp else 4.dp,
+                        elevation = if (animationExpanded) 12.dp else 4.dp,
                         shape = shape,
                         ambientColor = Color.Black.copy(alpha = 0.42f),
                         spotColor = Color.Black.copy(alpha = 0.52f),
@@ -518,15 +516,8 @@ private fun DynamicIslandSurface(
                     .background(LiquidColors.IslandBlack.copy(alpha = 0.96f))
                     .border(
                         width = 0.6.dp,
-                        color = Color.White.copy(alpha = if (isExpanded) 0.18f else 0.12f),
+                        color = Color.White.copy(alpha = if (animationExpanded) 0.18f else 0.12f),
                         shape = shape,
-                    )
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = 0.74f,
-                            stiffness = 620f,
-                        ),
-                        alignment = Alignment.TopCenter,
                     )
                     .then(wholeClickModifier),
             ) {
@@ -540,10 +531,10 @@ private fun DynamicIslandSurface(
                     contentKey = {
                         when (it) {
                             is DynamicIslandState.Hidden -> "hidden"
-                            is DynamicIslandState.Standby -> if (it.expanded) "standby_exp" else "standby_cmp"
-                            is DynamicIslandState.CallActive -> if (it.expanded) "call_exp" else "call_cmp"
-                            is DynamicIslandState.Alert -> "alert_${it.id}_${it.expanded}"
-                            is DynamicIslandState.FilePrompt -> "file_${it.transferId}_${it.expanded}"
+                            is DynamicIslandState.Standby -> if (animationExpanded) "standby_exp" else "standby_cmp"
+                            is DynamicIslandState.CallActive -> if (animationExpanded) "call_exp" else "call_cmp"
+                            is DynamicIslandState.Alert -> "alert_${it.id}_${animationExpanded}"
+                            is DynamicIslandState.FilePrompt -> "file_${it.transferId}_${animationExpanded}"
                         }
                     },
                     label = "islandFastContent",
@@ -551,7 +542,7 @@ private fun DynamicIslandSurface(
                     when (current) {
                         is DynamicIslandState.Hidden -> Unit
                         is DynamicIslandState.Standby -> {
-                            if (current.expanded) {
+                            if (animationExpanded) {
                                 ExpandedStandbyIsland(
                                     standby = current,
                                     onCollapse = onToggleExpand,
@@ -563,7 +554,7 @@ private fun DynamicIslandSurface(
                             }
                         }
                         is DynamicIslandState.CallActive -> {
-                            if (current.expanded) {
+                            if (animationExpanded) {
                                 ExpandedCallIsland(
                                     call = current,
                                     onCollapse = onToggleExpand,
@@ -576,7 +567,7 @@ private fun DynamicIslandSurface(
                             }
                         }
                         is DynamicIslandState.Alert -> {
-                            if (current.expanded) {
+                            if (animationExpanded) {
                                 ExpandedAlertIsland(
                                     alert = current,
                                     onCollapse = onToggleExpand,
@@ -588,13 +579,13 @@ private fun DynamicIslandSurface(
                             }
                         }
                         is DynamicIslandState.FilePrompt -> {
-                            if (current.expanded) {
+                            if (animationExpanded) {
                                 ExpandedFileIsland(
                                     prompt = current,
                                     onCollapse = onToggleExpand,
                                     onConfirm = { onConfirmFile(current.transferId) },
                                     onReject = { onRejectFile(current.transferId) },
-                                    onDismiss = onDismissTransient,
+                                    onDismiss = { onRejectFile(current.transferId) },
                                 )
                             } else {
                                 CompactFileIsland(prompt = current)
@@ -626,7 +617,7 @@ private fun CompactStandbyIsland(standby: DynamicIslandState.Standby) {
         )
         Spacer(Modifier.width(7.dp))
         Text(
-            text = "RingAgent",
+            text = "Nexus",
             color = LiquidColors.TextPrimary,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
@@ -664,7 +655,7 @@ private fun ExpandedStandbyIsland(
                         .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
                 )
                 Column {
-                    Text("RingAgent", color = LiquidColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Nexus", color = LiquidColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                     Text(standby.statusText, color = LiquidColors.TextSecondary, fontSize = 11.sp)
                 }
             }
@@ -1138,6 +1129,44 @@ private fun ExpandedFileIsland(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("确认下载", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        } else {
+            // 下载中：给出真实字节进度和可中断出口；总大小未知时只隐藏进度条，保留取消按钮。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val progress = prompt.progress?.coerceIn(0f, 1f)
+                if (progress != null) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progress)
+                                .height(4.dp)
+                                .background(LiquidColors.AccentSky),
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+                Box(
+                    modifier = Modifier
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .bouncyClick(onClick = onReject)
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("取消下载", color = LiquidColors.TextPrimary, fontSize = 12.sp)
                 }
             }
         }

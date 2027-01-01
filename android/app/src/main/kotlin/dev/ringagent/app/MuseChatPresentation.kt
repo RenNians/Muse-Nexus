@@ -1,0 +1,356 @@
+package dev.ringagent.app
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 官方消息里的可交互选项。只展示纯文本选项；选项内容保持服务端原文，提交时原样回传。
+ * pendingSelection 与 sendError 仅用于本机即时反馈，不写回官方状态。
+ */
+data class ChatOptionWidget(
+    val id: String,
+    val options: List<String>,
+    val title: String? = null,
+    val selectedText: String? = null,
+    val stateVersion: Int = 0,
+    val pendingSelection: String? = null,
+    val sendError: String? = null,
+    val retryable: Boolean = false,
+)
+
+/**
+ * 官方 generated image / 展示图片。remotePath 是云端工作区路径，必须经官方加密通道下载；
+ * localPath 是本机缓存副本，仅在本机保存。
+ */
+data class ChatInboundImage(
+    val id: String,
+    val remotePath: String,
+    val mimeType: String? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val byteLength: Long = 0L,
+    val label: String? = null,
+    val localPath: String? = null,
+    val error: String? = null,
+)
+
+/**
+ * 解析 Muse 官方聊天展示事件（message.assistant / delta.presentation）并维护本地序列化。
+ * 本文件不依赖 Android 框架，便于在 JVM 单元测试里覆盖真实网关返回的结构变体。
+ */
+object MuseChatPresentation {
+    private val widgetMarker = Regex("""\[\[hatch_widget:([^\]]+)\]\]""")
+    private val safeRemotePath = Regex("""^workspace/[A-Za-z0-9_./-]+$""")
+    private val userImageMarker = Regex("""\[image:image/[A-Za-z0-9.+-]+\s+(?:sandbox://)?([^\]\s]+)]""")
+
+    /** 去掉官方内部占位符，留下供气泡正文显示的 Markdown。 */
+    fun stripWidgetMarkers(raw: String): String {
+        if (!raw.contains("[[hatch_widget:")) return raw.trim()
+        val withoutMarkers = widgetMarker.replace(raw, "")
+        return withoutMarkers
+            .replace(Regex("""[ \t]+\n"""), "\n")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    fun assistantText(row: JSONObject): String {
+        val payload = row.optJSONObject("payload")
+        val raw = row.optString("display_text", "")
+            .ifBlank { payload?.optString("display_text", "").orEmpty() }
+            .ifBlank { payload?.optString("content", "").orEmpty() }
+        return stripWidgetMarkers(raw)
+    }
+
+    /**
+     * 取官方用户消息的可展示正文。用户附图在官方文本里以 `[image:类型 工作区路径]` 占位，
+     * 只清理确实能对应该消息图片附件的标记；普通文字里手写的相似内容保持原样。
+     */
+    fun userText(row: JSONObject): String {
+        val payload = row.optJSONObject("payload") ?: row
+        val raw = row.optString("display_text", "")
+            .ifBlank { payload.optString("display_text", "").orEmpty() }
+            .ifBlank { row.optString("content", "") }
+            .ifBlank { payload.optString("content", "").orEmpty() }
+        val remotePaths = parseUserImages(row).mapTo(HashSet()) { it.remotePath }
+        if (raw.isBlank() || remotePaths.isEmpty()) return raw.trim()
+        return userImageMarker.replace(raw) { match ->
+            val path = match.groupValues[1].removePrefix("sandbox://")
+            if (path in remotePaths) "" else match.value
+        }
+            .replace(Regex("""[ \t]+\n"""), "\n")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    /**
+     * 解析官方用户消息携带的图片附件。附件清单是首选来源，部分网关变体只在 parts 里
+     * 返回 file_ref；两者都沿用与助手图片相同的路径与 MIME 白名单，并生成稳定的本地 ID。
+     */
+    fun parseUserImages(row: JSONObject): List<ChatInboundImage> {
+        val payload = row.optJSONObject("payload") ?: row
+        val metadata = asObject(row.opt("metadata")) ?: asObject(payload.opt("metadata")) ?: JSONObject()
+        val attachments = parseArray(metadata.opt("attachments"))
+        val result = ArrayList<ChatInboundImage>()
+        if (attachments != null) {
+            for (i in 0 until attachments.length()) {
+                val item = asObject(attachments.opt(i)) ?: continue
+                appendUserImage(item, result)
+            }
+        }
+        if (result.isEmpty()) {
+            val parts = parseArray(metadata.opt("parts"))
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = asObject(parts.opt(i)) ?: continue
+                    if (part.optString("type") == "file_ref") appendUserImage(part, result)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun appendUserImage(item: JSONObject, result: MutableList<ChatInboundImage>) {
+        val mime = item.optString("mime_type", "").ifBlank { item.optString("mime", "") }
+        if (!mime.startsWith("image/", ignoreCase = true)) return
+        val path = item.optString("path", "").removePrefix("sandbox://")
+        if (!safeRemotePath.matches(path) || path.contains("..") || path.contains("//")) return
+        val id = "file:$path"
+        if (result.any { it.id == id }) return
+        result += ChatInboundImage(
+            id = id,
+            remotePath = path,
+            mimeType = mime,
+            width = item.optInt("width", 0).coerceAtLeast(0),
+            height = item.optInt("height", 0).coerceAtLeast(0),
+            byteLength = item.optLong("bytes_len", item.optLong("byte_len", item.optLong("size_bytes", 0L)))
+                .coerceAtLeast(0L),
+            label = item.optString("caption", "").ifBlank { item.optString("label", "") }
+                .takeIf { it.isNotBlank() },
+        )
+    }
+
+    fun isPublicAssistant(row: JSONObject): Boolean {
+        val role = row.optString("role").ifBlank { row.optJSONObject("payload")?.optString("role").orEmpty() }
+        if (role.isNotBlank() && role != "assistant") return false
+        val visibility = row.optString("visibility").ifBlank {
+            row.optJSONObject("payload")?.optString("visibility").orEmpty()
+        }
+        return visibility.isBlank() || visibility == "public"
+    }
+
+    fun eventTimestampMs(row: JSONObject, payload: JSONObject? = row.optJSONObject("payload")): Long {
+        val candidates = listOf(
+            payload?.optLong("display_text_updated_at_ms", 0L) ?: 0L,
+            row.optLong("display_text_updated_at_ms", 0L),
+            row.optLong("occurred_at_ms", 0L),
+            payload?.optLong("occurred_at_ms", 0L) ?: 0L,
+        )
+        return candidates.firstOrNull { it > 0L } ?: System.currentTimeMillis()
+    }
+
+    fun parseOptionWidgets(row: JSONObject): List<ChatOptionWidget> {
+        val payload = row.optJSONObject("payload") ?: row
+        val array = row.optJSONArray("widgets")
+            ?: payload.optJSONArray("widgets")
+            ?: parseArray(payload.opt("widgets"))
+            ?: return emptyList()
+        val result = ArrayList<ChatOptionWidget>()
+        for (i in 0 until array.length()) {
+            val widget = asObject(array.opt(i)) ?: continue
+            if (widget.optString("kind") != "option") continue
+            val id = widget.optString("widget_id").ifBlank { widget.optString("id") }.trim()
+            if (id.isBlank()) continue
+            val data = asObject(widget.opt("data")) ?: JSONObject()
+            // 携带 actions 的复杂选项不是纯文本快捷回答，不能伪装成可提交的普通按钮。
+            val actions = parseArray(data.opt("actions")) ?: parseArray(widget.opt("actions"))
+            if (actions != null && actions.length() > 0) continue
+            val optionArray = parseArray(data.opt("options")) ?: parseArray(widget.opt("options")) ?: continue
+            val options = ArrayList<String>()
+            var valid = optionArray.length() in 1..8
+            for (j in 0 until optionArray.length()) {
+                val label = optionArray.opt(j) as? String ?: ""
+                if (label.isBlank() || label in options || label.length > 512) {
+                    valid = false
+                    break
+                }
+                options += label
+            }
+            if (!valid || options.isEmpty()) continue
+            val state = asObject(widget.opt("state")) ?: JSONObject()
+            val stateData = asObject(state.opt("data")) ?: JSONObject()
+            val selected = stateData.optString("selectedText", "").takeIf { it.isNotBlank() && it in options }
+                ?: state.optString("selectedText", "").takeIf { it.isNotBlank() && it in options }
+            val title = widget.optString("title", "").ifBlank { data.optString("title", "") }
+                .ifBlank { widget.optString("display_text", "") }.takeIf { it.isNotBlank() }
+            result += ChatOptionWidget(
+                id = id,
+                options = options,
+                title = title,
+                selectedText = selected,
+                stateVersion = state.optInt("version", widget.optInt("version", 0)).coerceAtLeast(0),
+            )
+        }
+        return result
+    }
+
+    /** 解析图片展示事件；只接受工作区内的图片路径，拒绝路径穿越与未知协议。 */
+    fun parseImages(row: JSONObject): List<ChatInboundImage> {
+        val payload = row.optJSONObject("payload") ?: row
+        if (payload.optString("kind") != "image") return emptyList()
+        val widgetId = payload.optString("id", "").ifBlank { payload.optString("widget_id", "") }.trim()
+        val data = asObject(payload.opt("data")) ?: JSONObject()
+        val images = parseArray(data.opt("images"))
+            ?: parseArray(payload.opt("images"))
+            ?: return emptyList()
+        val fallbackPath = payload.optString("image_path", "").removePrefix("sandbox://")
+        val result = ArrayList<ChatInboundImage>()
+        for (i in 0 until images.length()) {
+            val item = asObject(images.opt(i)) ?: continue
+            if (item.optBoolean("missing", false)) continue
+            val path = item.optString("path", "").removePrefix("sandbox://")
+                .ifBlank { if (images.length() == 1) fallbackPath else "" }
+            if (!safeRemotePath.matches(path) || path.contains("..") || path.contains("//")) continue
+            val mime = item.optString("mime", "").ifBlank { item.optString("mime_type", "") }
+                .takeIf { it.startsWith("image/") }
+            val label = item.optString("label", "").takeIf { it.isNotBlank() }
+            result += ChatInboundImage(
+                id = if (images.length() == 1) widgetId.ifBlank { path } else "${widgetId.ifBlank { path }}#$i",
+                remotePath = path,
+                mimeType = mime,
+                width = item.optInt("width", 0).coerceAtLeast(0),
+                height = item.optInt("height", 0).coerceAtLeast(0),
+                byteLength = item.optLong("byte_len", item.optLong("size_bytes", 0L)).coerceAtLeast(0L),
+                label = label,
+            )
+        }
+        return result
+    }
+
+    data class WidgetStateUpdate(
+        val widgetId: String,
+        val selectedText: String?,
+        val version: Int,
+    )
+
+    /** widget.state_updated 通常只带 widget_id 与 state；兼容 state 为 JSON 字符串的网关变体。 */
+    fun parseWidgetStateUpdate(row: JSONObject): WidgetStateUpdate? {
+        val payload = row.optJSONObject("payload") ?: row
+        val id = payload.optString("widget_id", "").ifBlank {
+            if (payload.optString("kind") == "option") payload.optString("id") else ""
+        }.trim()
+        if (id.isBlank()) return null
+        val state = asObject(payload.opt("state"))
+            ?: asObject(asObject(payload.opt("data"))?.opt("state"))
+        val stateData = state?.let { asObject(it.opt("data")) }
+        val selected = stateData?.optString("selectedText", "")?.takeIf { it.isNotBlank() }
+            ?: state?.optString("selectedText", "")?.takeIf { it.isNotBlank() }
+        val version = state?.optInt("version", 0) ?: payload.optInt("version", 0)
+        return WidgetStateUpdate(id, selected, version.coerceAtLeast(0))
+    }
+
+    // ------------------------- 本地持久化编解码 -------------------------
+
+    fun encodeWidgets(widgets: List<ChatOptionWidget>): JSONArray {
+        val arr = JSONArray()
+        widgets.forEach { w ->
+            arr.put(
+                JSONObject()
+                    .put("id", w.id)
+                    .put("title", w.title ?: "")
+                    .put("options", JSONArray(w.options))
+                    .put("sel", w.selectedText ?: "")
+                    .put("ver", w.stateVersion)
+                    .put("pending", w.pendingSelection ?: "")
+                    .put("err", w.sendError ?: "")
+                    .put("retry", w.retryable)
+            )
+        }
+        return arr
+    }
+
+    fun decodeWidgets(raw: String?): List<ChatOptionWidget> {
+        val arr = runCatching { JSONArray(raw ?: return emptyList()) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                val optionsArr = o.optJSONArray("options") ?: continue
+                val options = buildList {
+                    for (j in 0 until optionsArr.length()) {
+                        val label = optionsArr.optString(j, "")
+                        if (label.isNotBlank()) add(label)
+                    }
+                }
+                if (id.isBlank() || options.isEmpty()) continue
+                add(
+                    ChatOptionWidget(
+                        id = id,
+                        options = options,
+                        title = o.optString("title", "").ifBlank { null },
+                        selectedText = o.optString("sel", "").ifBlank { null },
+                        stateVersion = o.optInt("ver", 0),
+                        pendingSelection = o.optString("pending", "").ifBlank { null },
+                        sendError = o.optString("err", "").ifBlank { null },
+                        retryable = o.optBoolean("retry", false),
+                    )
+                )
+            }
+        }
+    }
+
+    fun encodeInboundImages(images: List<ChatInboundImage>): JSONArray {
+        val arr = JSONArray()
+        images.forEach { img ->
+            arr.put(
+                JSONObject()
+                    .put("id", img.id)
+                    .put("remote", img.remotePath)
+                    .put("mime", img.mimeType ?: "")
+                    .put("w", img.width)
+                    .put("h", img.height)
+                    .put("bytes", img.byteLength)
+                    .put("label", img.label ?: "")
+                    .put("local", img.localPath ?: "")
+                    .put("err", img.error ?: "")
+            )
+        }
+        return arr
+    }
+
+    fun decodeInboundImages(raw: String?): List<ChatInboundImage> {
+        val arr = runCatching { JSONArray(raw ?: return emptyList()) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                val remote = o.optString("remote", "")
+                if (id.isBlank() || remote.isBlank()) continue
+                add(
+                    ChatInboundImage(
+                        id = id,
+                        remotePath = remote,
+                        mimeType = o.optString("mime", "").ifBlank { null },
+                        width = o.optInt("w", 0),
+                        height = o.optInt("h", 0),
+                        byteLength = o.optLong("bytes", 0L),
+                        label = o.optString("label", "").ifBlank { null },
+                        localPath = o.optString("local", "").ifBlank { null },
+                        error = o.optString("err", "").ifBlank { null },
+                    )
+                )
+            }
+        }
+    }
+
+    private fun asObject(value: Any?): JSONObject? = when (value) {
+        is JSONObject -> value
+        is String -> runCatching { JSONObject(value) }.getOrNull()
+        else -> null
+    }
+
+    private fun parseArray(value: Any?): JSONArray? = when (value) {
+        is JSONArray -> value
+        is String -> runCatching { JSONArray(value) }.getOrNull()
+        else -> null
+    }
+}

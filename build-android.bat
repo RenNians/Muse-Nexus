@@ -5,9 +5,9 @@ python ".\scripts\build_android.py" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 if not "%EXIT_CODE%"=="0" (
-    echo [RingAgent] Build stopped with exit code %EXIT_CODE%.
+    echo [Nexus] Build stopped with exit code %EXIT_CODE%.
 ) else (
-    echo [RingAgent] Build finished!
+    echo [Nexus] Build finished!
 )
 popd
 pause

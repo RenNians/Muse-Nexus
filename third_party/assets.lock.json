@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "description": "第三方模型下载清单。路径相对仓库根目录，下载后必须同时匹配 size 与 sha256。",
+  "files": [
+    {
+      "id": "silero-vad",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+      "path": "android/app/src/main/assets/models/silero_vad.onnx",
+      "size": 643854,
+      "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+    },
+    {
+      "id": "3d-speaker-campplus",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+      "path": "android/app/src/main/assets/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+      "size": 28281139,
+      "sha256": "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+    }
+  ],
+  "archives": [
+    {
+      "id": "sherpa-kws-wenetspeech",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",
+      "cacheName": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",
+      "size": 32654866,
+      "sha256": "b2f7c89690dc8ce4c6ed6afeab7cd800c36ad1421fb6b6302b4a4b194cf7f35f",
+      "members": [
+        {
+          "member": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+          "path": "android/app/src/main/assets/models/kws/encoder.int8.onnx",
+          "size": 4777666,
+          "sha256": "dd784973fc9d2fabb3b800d6dcd20fc3b0ca84f8e2415afe54b032878e447f4d"
+        },
+        {
+          "member": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+          "path": "android/app/src/main/assets/models/kws/decoder.onnx",
+          "size": 675349,
+          "sha256": "fb581d6734511676e246e0dff2fea01b31b0913176cb3ca64576dbab0a177774"
+        },
+        {
+          "member": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+          "path": "android/app/src/main/assets/models/kws/joiner.int8.onnx",
+          "size": 65242,
+          "sha256": "f79760052b87239e325f0567c752ad3130b30d92effb847d4307743c20c59a24"
+        },
+        {
+          "member": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt",
+          "path": "android/app/src/main/assets/models/kws/tokens.txt",
+          "size": 1627,
+          "sha256": "72316508d9119696145abc6f1f8cdc46287535c34e5ce7e595f845cb1499cf2e"
+        }
+      ]
+    }
+  ]
+}
