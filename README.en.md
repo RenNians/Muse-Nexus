@@ -8,12 +8,13 @@
 
 Nexus is an open-source Android companion for Meta Muse. It uses the official **Muse Gadget SDK** to let cloud Muse call the phone, send voice messages, surface reminders and use a small set of phone tools. Conversations, memory and reasoning stay in the cloud; the device handles permissions, UI and local capabilities. No self-hosted relay is required.
 
-> **v0.7.0-beta** is the current public pre-release. APIs, UI details and data formats may change during beta.
+> **v0.7.1-beta** is the current public pre-release. APIs, UI details and data formats may change during beta.
 
 ## Features
 
 - **Official connection**: official SDK token, BLE pairing, encrypted transport, real-time voice and native voice bubbles.
-- **Chat timeline**: streaming text, official option widgets, official image cards, message status/retry, draft recovery and unread state.
+- **Chat timeline**: streaming text, official option widgets, official image cards, message status/retry, draft recovery and unread state. Thinking, replying, tool activity and background tasks follow official receipts and `MuseTurn` state instead of a local pretend-thinking timer.
+- **Voice controls**: official Muse reply audio can be paused, resumed, scrubbed and played at 0.75×–2×. Text returned with a voice reply is labelled as a transcript, not on-device speech recognition. Real-time voice calls remain a separate channel.
 - **Stage images before sending**: pick multiple photos in the system picker; selected thumbnails stay above the composer where you can add a caption, remove one, or send with the text. Nothing is uploaded before you press Send. Oversized images are compressed locally to the official attachment limit.
 - **Eight phone tools** in the `nexus.*` namespace: ring, send voice bubble, status, dynamic-island alert, system alarm, open app, clipboard, and file delivery to the phone. See the [tool manual](docs/muse-tools.md) (Chinese).
 - **Notifications and focus**: forwarding is opt-in per app and channel; verification codes and financial secrets are filtered on-device first.

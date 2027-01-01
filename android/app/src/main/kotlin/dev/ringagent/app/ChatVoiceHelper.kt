@@ -9,6 +9,8 @@ import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -169,59 +171,248 @@ class ChatVoiceRecorder(private val context: Context) {
 }
 
 /**
- * 聊天语音条单实例播放器（支持点击播放/停止、自动释放与蓝牙 A2DP 媒体声道播放）。
+ * 聊天语音的统一播放状态。官方音频附件与 Muse 回复朗读共用同一套
+ * 播放、暂停、进度和倍速控制，activeId 对应当前正在操作的音频或消息 ID。
  */
+data class InboundVoicePlaybackState(
+    val activeId: String? = null,
+    val isPlaying: Boolean = false,
+    val isPaused: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val speed: Float = 1f,
+)
+
 object ChatVoicePlayer {
     private const val TAG = "ChatVoicePlayer"
+    private const val PROGRESS_UPDATE_INTERVAL_MS = 80L
+    val PLAYBACK_SPEEDS = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+    val INBOUND_SPEEDS = PLAYBACK_SPEEDS
 
     private val _playingMessageId = MutableStateFlow<String?>(null)
     val playingMessageId: StateFlow<String?> = _playingMessageId.asStateFlow()
+    private val _inboundState = MutableStateFlow(InboundVoicePlaybackState())
+    val inboundState: StateFlow<InboundVoicePlaybackState> = _inboundState.asStateFlow()
 
     private var player: MediaPlayer? = null
+    private var progressHandler: Handler? = null
+    private var progressRunnable: Runnable? = null
 
     @Synchronized
     fun playFile(messageId: String, file: File, onError: (String) -> Unit = {}) {
+        val current = _inboundState.value
+        val speed = if (_playingMessageId.value == messageId && current.activeId == messageId) {
+            current.speed
+        } else {
+            1f
+        }
+        togglePlayback(
+            audioId = messageId,
+            file = file,
+            speed = speed,
+            durationHintMs = 0L,
+            onError = onError,
+            ttsMessageId = messageId,
+        )
+    }
+
+    /**
+     * 官方生成语音的播放/暂停/继续。同一音频再次点击会在暂停与继续之间切换；
+     * 点击另一段时停止上一段并从新文件开始。仅使用 MediaPlayer 原生能力，不自行合成音频。
+     */
+    @Synchronized
+    fun toggleInbound(
+        audioId: String,
+        file: File,
+        speed: Float = 1f,
+        durationHintMs: Long = 0L,
+        onError: (String) -> Unit = {},
+    ) {
+        togglePlayback(audioId, file, speed, durationHintMs, onError, ttsMessageId = null)
+    }
+
+    /**
+     * 单实例播放核心。ttsMessageId 非空表示 Muse 回复朗读，为空表示官方音频附件。
+     * 同一段语音再次点击时切换播放/暂停；点击另一段时释放上一段再从头播放。
+     */
+    @Synchronized
+    private fun togglePlayback(
+        audioId: String,
+        file: File,
+        speed: Float,
+        durationHintMs: Long,
+        onError: (String) -> Unit,
+        ttsMessageId: String?,
+    ) {
         if (!file.exists() || file.length() <= 0L) {
             onError("语音文件不存在")
             return
         }
-        val wasSame = _playingMessageId.value == messageId
-        stop()
-        if (wasSame) return
-
-        runCatching {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setDataSource(file.absolutePath)
-                setOnCompletionListener { stop() }
-                setOnErrorListener { _, what, extra ->
-                    Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-                    stop()
-                    true
+        val current = _inboundState.value
+        val mp = player
+        if (mp != null && current.activeId == audioId) {
+            val safeSpeed = normalizeSpeed(speed)
+            runCatching {
+                if (current.isPlaying) {
+                    mp.pause()
+                    cancelProgressUpdates()
+                    _inboundState.value = current.copy(
+                        isPlaying = false,
+                        isPaused = true,
+                        positionMs = mp.currentPosition.toLong().coerceAtLeast(0L),
+                        speed = safeSpeed,
+                    )
+                } else {
+                    applySpeed(mp, safeSpeed)
+                    mp.start()
+                    _inboundState.value = current.copy(
+                        isPlaying = true,
+                        isPaused = false,
+                        speed = safeSpeed,
+                    )
+                    scheduleProgressUpdates(audioId)
                 }
-                prepare()
-                start()
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to toggle inbound audio: ${err.message}", err)
+                releasePlayer()
+                onError("无法继续播放这段语音")
             }
-            player = mp
-            _playingMessageId.value = messageId
-        }.onFailure { err ->
-            Log.e(TAG, "Failed to play tts audio: ${err.message}", err)
-            stop()
-            onError("播放语音失败：${err.message ?: "格式异常"}")
+            return
         }
+
+        stop()
+        val safeSpeed = normalizeSpeed(speed)
+        runCatching {
+            val created = MediaPlayer()
+            // MediaPlayer() 一旦创建就登记到单实例字段；后续 prepare、倍速或 start 抛错时，
+            // onFailure 的 releasePlayer() 才能释放它，避免失败设备上残留未释放的底层解码器。
+            player = created
+            created.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            created.setDataSource(file.absolutePath)
+            created.setOnCompletionListener {
+                if (_inboundState.value.activeId == audioId) releasePlayer()
+            }
+            created.setOnErrorListener { _, what, extra ->
+                Log.e(TAG, "Inbound MediaPlayer error what=$what extra=$extra")
+                if (_inboundState.value.activeId == audioId) {
+                    releasePlayer()
+                    onError("这段语音无法播放，文件可能不受支持")
+                }
+                true
+            }
+            created.prepare()
+            applySpeed(created, safeSpeed)
+            created.start()
+            _playingMessageId.value = ttsMessageId
+            val duration = created.duration.toLong().coerceAtLeast(0L).let { if (it > 0L) it else durationHintMs }
+            _inboundState.value = InboundVoicePlaybackState(
+                activeId = audioId,
+                isPlaying = true,
+                isPaused = false,
+                positionMs = created.currentPosition.toLong().coerceAtLeast(0L),
+                durationMs = duration,
+                speed = safeSpeed,
+            )
+            scheduleProgressUpdates(audioId)
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to play chat voice: ${err.message}", err)
+            releasePlayer()
+            onError(if (ttsMessageId != null) "播放语音失败，请稍后重试" else "这段语音无法播放，文件可能不受支持")
+        }
+    }
+
+    /** 拖动聊天语音的播放进度（毫秒）；仅对当前已激活的语音生效。 */
+    @Synchronized
+    fun seekInbound(audioId: String, positionMs: Long) {
+        val mp = player ?: return
+        val current = _inboundState.value
+        if (current.activeId != audioId) return
+        val duration = current.durationMs.coerceAtLeast(0L)
+        val target = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        runCatching {
+            mp.seekTo(target.toInt())
+            _inboundState.value = current.copy(positionMs = target)
+        }.onFailure { Log.w(TAG, "seekInbound failed: ${it.message}") }
+    }
+
+    /** 切换当前聊天语音的倍速，暂停状态下保持暂停。 */
+    @Synchronized
+    fun setInboundSpeed(audioId: String, speed: Float) {
+        val mp = player ?: return
+        val current = _inboundState.value
+        if (current.activeId != audioId) return
+        val safeSpeed = normalizeSpeed(speed)
+        runCatching {
+            val wasPlaying = current.isPlaying
+            applySpeed(mp, safeSpeed)
+            // Android 部分版本设置 PlaybackParams 会隐式 start，因此暂停态要显式恢复暂停。
+            if (!wasPlaying) mp.pause()
+            _inboundState.value = current.copy(speed = safeSpeed)
+        }.onFailure { Log.w(TAG, "setInboundSpeed failed: ${it.message}") }
     }
 
     @Synchronized
     fun stop() {
-        runCatching { player?.stop() }
-        runCatching { player?.release() }
+        releasePlayer()
+    }
+
+    @Synchronized
+    private fun releasePlayer() {
+        cancelProgressUpdates()
+        player?.let { mp ->
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.release() }
+        }
         player = null
         _playingMessageId.value = null
+        _inboundState.value = InboundVoicePlaybackState()
+    }
+
+    private fun normalizeSpeed(speed: Float): Float {
+        if (!speed.isFinite()) return 1f
+        return PLAYBACK_SPEEDS.minByOrNull { kotlin.math.abs(it - speed) } ?: 1f
+    }
+
+    private fun applySpeed(mp: MediaPlayer, speed: Float) {
+        val params = mp.playbackParams
+        params.setSpeed(speed)
+        mp.playbackParams = params
+    }
+
+    private fun scheduleProgressUpdates(audioId: String) {
+        cancelProgressUpdates()
+        val handler = Handler(Looper.getMainLooper())
+        progressHandler = handler
+        val ticker = object : Runnable {
+            override fun run() {
+                synchronized(this@ChatVoicePlayer) {
+                    val mp = player ?: return
+                    val current = _inboundState.value
+                    if (current.activeId != audioId || !current.isPlaying) return
+                    val duration = mp.duration.toLong().coerceAtLeast(0L).let {
+                        if (it > 0L) it else current.durationMs
+                    }
+                    _inboundState.value = current.copy(
+                        positionMs = mp.currentPosition.toLong().coerceAtLeast(0L),
+                        durationMs = duration,
+                    )
+                    handler.postDelayed(this, PROGRESS_UPDATE_INTERVAL_MS)
+                }
+            }
+        }
+        progressRunnable = ticker
+        handler.postDelayed(ticker, PROGRESS_UPDATE_INTERVAL_MS)
+    }
+
+    private fun cancelProgressUpdates() {
+        progressRunnable?.let { progressHandler?.removeCallbacks(it) }
+        progressRunnable = null
+        progressHandler = null
     }
 
     /** 读取本地语音文件的真实播放时长（秒），至少返回 1 秒。 */

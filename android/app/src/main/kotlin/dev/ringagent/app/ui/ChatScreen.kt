@@ -64,18 +64,21 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,6 +111,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.ChatRole
 import dev.ringagent.app.ChatAttachmentPolicy
+import dev.ringagent.app.ChatInboundAudio
 import dev.ringagent.app.ChatDeliveryStatus
 import dev.ringagent.app.ChatDraft
 import dev.ringagent.app.ChatDraftPolicy
@@ -116,6 +120,9 @@ import dev.ringagent.app.ChatOptionWidget
 import dev.ringagent.app.ChatTimeline
 import dev.ringagent.app.ChatUnread
 import dev.ringagent.app.ChatUiMessage
+import dev.ringagent.app.ChatVoicePlayer
+import dev.ringagent.app.InboundVoicePlaybackState
+import dev.ringagent.app.MuseTurnState
 import dev.ringagent.app.PendingChatImage
 import dev.ringagent.app.PendingChatImageState
 import dev.ringagent.app.RingChatAndFeedStore
@@ -130,6 +137,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.io.File
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -234,7 +242,8 @@ fun ChatScreen(
 
     // 用户停在底部时，新消息/流式增量自动贴底；用户主动上滑阅读历史后不抢滚动位置。
     // 自己发出的消息始终跳回最新一条。
-    LaunchedEffect(reversedMessages.firstOrNull()?.id, reversedMessages.firstOrNull()?.text?.length) {
+    val newestMessage = reversedMessages.firstOrNull()
+    LaunchedEffect(newestMessage?.id, newestMessage?.text?.length, newestMessage?.inboundAudios?.size) {
         val newest = reversedMessages.firstOrNull() ?: return@LaunchedEffect
         if (followNewest || newest.role == ChatRole.USER) {
             listState.scrollToItem(0, 0)
@@ -285,7 +294,7 @@ fun ChatScreen(
             museOnline = museOnline,
             isPaired = ui.museUi.isPaired,
             callActive = ui.museCallActive,
-            isCloudTyping = ui.isCloudTyping,
+            turnState = ui.cloudTurnState,
             pendingCount = ui.pendingChatCount,
             onCallClick = actions.onStartMuseDirectCall,
             onHeaderClick = onJumpToConnectionSettings,
@@ -352,7 +361,7 @@ fun ChatScreen(
                             msg.role == ChatRole.USER &&
                                 (!msg.localImagePath.isNullOrBlank() || msg.inboundImages.isNotEmpty()) -> "user_image"
                             msg.isVoiceMessage -> "assistant_voice"
-                            msg.inboundImages.isNotEmpty() || msg.widgets.isNotEmpty() -> "assistant_rich"
+                            msg.inboundImages.isNotEmpty() || msg.widgets.isNotEmpty() || msg.inboundAudios.isNotEmpty() -> "assistant_rich"
                             msg.role == ChatRole.USER -> "user_text"
                             else -> "assistant_text"
                         }
@@ -362,12 +371,18 @@ fun ChatScreen(
                         message = msg,
                         assistantName = displayName,
                         timeDividerLabel = timeline.marksById[msg.id]?.takeIf { it.showDivider }?.label,
-                        isPlayingTts = ui.playingTtsMessageId == msg.id,
                         isLoadingTts = ui.loadingTtsMessageId == msg.id,
+                        inboundPlayback = ui.inboundPlayback,
                         onPlayVoice = { actions.onPlayMessageTts(msg) },
+                        onSeekVoice = { positionMs -> actions.onSeekMessageTts(msg.id, positionMs) },
+                        onSetVoiceSpeed = { speed -> actions.onSetMessageTtsSpeed(msg.id, speed) },
                         onRetry = { actions.onRetryChatMessage(msg) },
                         onSubmitWidget = actions.onSubmitWidgetSelection,
                         onRetryInboundImage = actions.onRetryInboundImage,
+                        onToggleInboundAudio = { audio -> actions.onToggleInboundAudio(msg, audio) },
+                        onSeekInboundAudio = actions.onSeekInboundAudio,
+                        onSetInboundAudioSpeed = actions.onSetInboundAudioSpeed,
+                        onRetryInboundAudio = actions.onRetryInboundAudio,
                         onReply = { replyToId.value = msg.id },
                         onCopy = {
                             if (msg.text.isNotBlank()) {
@@ -555,7 +570,7 @@ private fun ChatTopNavigationBar(
     museOnline: Boolean,
     isPaired: Boolean,
     callActive: Boolean,
-    isCloudTyping: Boolean,
+    turnState: MuseTurnState,
     pendingCount: Int,
     onCallClick: () -> Unit,
     onHeaderClick: () -> Unit,
@@ -563,15 +578,15 @@ private fun ChatTopNavigationBar(
     val theme = LocalRingTheme.current
     val statusText = when {
         callActive -> "语音通话中"
-        isCloudTyping -> "对方正在输入..."
+        turnState.active -> turnState.label ?: "正在处理..."
         pendingCount > 0 -> "消息发送中..."
         museOnline -> "在线 · 官方加密通道"
         isPaired -> "已配对 · 连接中"
         else -> "未配对"
     }
     val dotColor = when {
-        callActive || museOnline -> theme.accentEmerald
-        isPaired || pendingCount > 0 -> theme.accentAmber
+        callActive || (museOnline && !turnState.active) -> theme.accentEmerald
+        turnState.active || isPaired || pendingCount > 0 -> theme.accentAmber
         else -> theme.textMuted
     }
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
@@ -679,12 +694,18 @@ private fun ChatBubbleRow(
     message: ChatUiMessage,
     assistantName: String,
     timeDividerLabel: String?,
-    isPlayingTts: Boolean,
     isLoadingTts: Boolean,
+    inboundPlayback: InboundVoicePlaybackState,
     onPlayVoice: () -> Unit,
+    onSeekVoice: (Long) -> Unit,
+    onSetVoiceSpeed: (Float) -> Unit,
     onRetry: () -> Unit,
     onSubmitWidget: (cloudMessageId: String, widgetId: String, label: String) -> Unit,
     onRetryInboundImage: (cloudMessageId: String, imageId: String) -> Unit,
+    onToggleInboundAudio: (ChatInboundAudio) -> Unit,
+    onSeekInboundAudio: (audioId: String, positionMs: Long) -> Unit,
+    onSetInboundAudioSpeed: (audioId: String, speed: Float) -> Unit,
+    onRetryInboundAudio: (cloudMessageId: String, audioId: String) -> Unit,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onClickQuote: (String) -> Unit,
@@ -1017,62 +1038,29 @@ private fun ChatBubbleRow(
                                         )
                                     }
 
+                                    if (message.inboundAudios.isNotEmpty()) {
+                                        InboundAudioStack(
+                                            audios = message.inboundAudios,
+                                            cloudMessageId = message.cloudMessageId,
+                                            playback = inboundPlayback,
+                                            onToggle = onToggleInboundAudio,
+                                            onSeek = onSeekInboundAudio,
+                                            onSetSpeed = onSetInboundAudioSpeed,
+                                            onRetry = onRetryInboundAudio,
+                                        )
+                                    }
+
                                     if (message.isVoiceMessage) {
-                                        // 真正的 Muse 语音消息气泡（声波 + 时长 + 可选字幕）
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(9.dp),
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (isPlayingTts) theme.accentEmerald
-                                                        else theme.accentPrimary
-                                                    ),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                if (isLoadingTts) {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(14.dp),
-                                                        strokeWidth = 1.8.dp,
-                                                        color = Color.White,
-                                                    )
-                                                } else {
-                                                    Icon(
-                                                        imageVector = if (isPlayingTts) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                                        contentDescription = "播放语音",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(17.dp),
-                                                    )
-                                                }
-                                            }
-                                            Icon(
-                                                imageVector = Icons.Rounded.GraphicEq,
-                                                contentDescription = null,
-                                                tint = if (isPlayingTts) theme.accentEmerald else theme.accentPrimary,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                            Text(
-                                                text = if (isPlayingTts) {
-                                                    "正在播放..."
-                                                } else {
-                                                    "语音消息 · ${message.voiceDurationSec ?: 1}\""
-                                                },
-                                                color = theme.textPrimary,
-                                                fontSize = 13.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                            )
-                                        }
-                                        if (message.text.isNotBlank() && message.text != "语音消息") {
-                                            Text(
-                                                text = message.text,
-                                                color = theme.textSecondary,
-                                                fontSize = 12.5.sp,
-                                                lineHeight = 18.sp,
-                                            )
-                                        }
+                                        // 官方回复原声只播放 streamTts 返回的音频；随回复返回的文字作为文字稿展示。
+                                        TtsVoiceBubble(
+                                            isLoading = isLoadingTts,
+                                            playback = inboundPlayback.takeIf { it.activeId == message.id },
+                                            durationHintMs = (message.voiceDurationSec ?: 1).coerceAtLeast(1) * 1000L,
+                                            transcript = message.text.takeIf { it.isNotBlank() && it != "语音消息" },
+                                            onToggle = onPlayVoice,
+                                            onSeek = onSeekVoice,
+                                            onSetSpeed = onSetVoiceSpeed,
+                                        )
                                     } else if (message.streaming && message.text.isBlank()) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1137,6 +1125,176 @@ private fun ChatBubbleRow(
                     }
                 }
                 ChatRole.SYSTEM -> Unit
+            }
+        }
+    }
+}
+
+/**
+ * 官方回复原声控件：音频始终来自 Muse `streamTts`，不在本机另行合成。
+ * 播放、暂停、拖动进度和倍速共用 [ChatVoicePlayer] 的单实例播放器；正文是随回复返回的
+ * 原始文字稿，并非对音频做本机语音识别，因此不把它标成识别结果。
+ */
+@Composable
+private fun TtsVoiceBubble(
+    isLoading: Boolean,
+    playback: InboundVoicePlaybackState?,
+    durationHintMs: Long,
+    transcript: String?,
+    onToggle: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onSetSpeed: (Float) -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val active = playback != null
+    val isPlaying = active && playback?.isPlaying == true
+    val isPaused = active && playback?.isPaused == true
+    var dragging by remember { mutableStateOf(false) }
+    var draggedMs by remember { mutableLongStateOf(0L) }
+    var speedMenuExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (!active) dragging = false
+    }
+
+    val durationMs = (if (active) playback?.durationMs?.takeIf { it > 0L } ?: durationHintMs else durationHintMs)
+        .coerceAtLeast(0L)
+    val currentMs = if (active) playback?.positionMs?.coerceIn(0L, durationMs) ?: 0L else 0L
+    val shownMs = if (dragging && active) draggedMs.coerceIn(0L, durationMs) else currentMs
+    val speed = if (active) playback?.speed ?: 1f else 1f
+
+    Column(
+        modifier = Modifier.width(250.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(if (isPlaying) theme.accentEmerald else theme.accentPrimary)
+                    .clickable(enabled = !isLoading, onClick = onToggle),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 1.8.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = when {
+                            isPlaying -> "暂停官方语音"
+                            isPaused -> "继续播放官方语音"
+                            else -> "播放官方语音"
+                        },
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        isLoading -> "正在获取官方语音…"
+                        isPlaying -> "正在播放官方语音"
+                        isPaused -> "已暂停 · 官方语音"
+                        else -> "Muse 官方语音"
+                    },
+                    color = theme.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (isLoading) "由官方语音合成" else "${formatPlaybackClock(shownMs)} / ${formatPlaybackClock(durationMs)}",
+                    color = theme.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            Box {
+                Text(
+                    text = formatPlaybackSpeed(speed),
+                    color = if (active) theme.accentPrimary else theme.textMuted,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(theme.glassSurface.copy(alpha = if (theme.isDark) 0.46f else 0.78f))
+                        .clickable(enabled = active && !isLoading) { speedMenuExpanded = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+                DropdownMenu(
+                    expanded = speedMenuExpanded,
+                    onDismissRequest = { speedMenuExpanded = false },
+                ) {
+                    ChatVoicePlayer.PLAYBACK_SPEEDS.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = formatPlaybackSpeed(option),
+                                    color = if (option == speed) theme.accentPrimary else theme.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (option == speed) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = {
+                                speedMenuExpanded = false
+                                onSetSpeed(option)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        Slider(
+            value = shownMs.toFloat(),
+            onValueChange = { value ->
+                dragging = true
+                draggedMs = value.toLong()
+            },
+            onValueChangeFinished = {
+                dragging = false
+                onSeek(draggedMs)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp),
+            enabled = active && !isLoading && durationMs > 0L,
+            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+            colors = SliderDefaults.colors(
+                thumbColor = theme.accentPrimary,
+                activeTrackColor = theme.accentPrimary,
+                inactiveTrackColor = theme.divider,
+                disabledThumbColor = theme.textMuted,
+                disabledActiveTrackColor = theme.divider,
+                disabledInactiveTrackColor = theme.divider.copy(alpha = 0.55f),
+            ),
+        )
+        if (!transcript.isNullOrBlank()) {
+            Column(
+                modifier = Modifier.padding(top = 3.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "语音文字稿",
+                    color = theme.accentPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = transcript,
+                    color = theme.textSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
             }
         }
     }
@@ -1231,6 +1389,248 @@ private fun OptionWidgetCard(
         }
     }
 }
+
+@Composable
+private fun InboundAudioStack(
+    audios: List<ChatInboundAudio>,
+    cloudMessageId: String?,
+    playback: InboundVoicePlaybackState,
+    onToggle: (ChatInboundAudio) -> Unit,
+    onSeek: (String, Long) -> Unit,
+    onSetSpeed: (String, Float) -> Unit,
+    onRetry: (cloudMessageId: String, audioId: String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        audios.forEach { audio ->
+            InboundAudioPlayerCard(
+                audio = audio,
+                cloudMessageId = cloudMessageId,
+                playback = playback,
+                onToggle = { onToggle(audio) },
+                onSeek = { positionMs -> onSeek(audio.id, positionMs) },
+                onSetSpeed = { speed -> onSetSpeed(audio.id, speed) },
+                onRetry = onRetry,
+            )
+        }
+    }
+}
+
+/**
+ * Muse 云端生成的音频附件：只播放官方原文件，提供暂停、拖动进度和倍速。
+ * 下载失败时保留重试入口；不用本地合成音替代官方资源。
+ */
+@Composable
+private fun InboundAudioPlayerCard(
+    audio: ChatInboundAudio,
+    cloudMessageId: String?,
+    playback: InboundVoicePlaybackState,
+    onToggle: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onSetSpeed: (Float) -> Unit,
+    onRetry: (cloudMessageId: String, audioId: String) -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val active = playback.activeId == audio.id
+    val isPlaying = active && playback.isPlaying
+    val isPaused = active && playback.isPaused
+    val readyFile = audio.localPath?.let { path -> File(path).let { it.isFile && it.length() > 0L } } == true
+
+    if (!readyFile) {
+        Column(
+            modifier = Modifier
+                .width(248.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.12f else 0.07f))
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (audio.localPath == null && audio.error == null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 1.8.dp,
+                        color = theme.accentPrimary,
+                    )
+                    Text(
+                        text = "正在加载官方语音…",
+                        color = theme.textSecondary,
+                        fontSize = 12.5.sp,
+                    )
+                }
+            } else {
+                Text(
+                    text = audio.error?.let { "语音加载失败：$it" } ?: "语音文件不可用，请重新获取",
+                    color = theme.accentRed,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+                val cloudId = cloudMessageId
+                if (!cloudId.isNullOrBlank()) {
+                    Text(
+                        text = "重试",
+                        color = theme.accentPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onRetry(cloudId, audio.id) }
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    var dragging by remember(audio.id) { mutableStateOf(false) }
+    var draggedMs by remember(audio.id) { mutableLongStateOf(0L) }
+    var speedMenuExpanded by remember(audio.id) { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (!active) dragging = false
+    }
+
+    val durationMs = (if (active && playback.durationMs > 0L) playback.durationMs else audio.durationMs)
+        .coerceAtLeast(0L)
+    val currentMs = if (active) playback.positionMs.coerceIn(0L, durationMs) else 0L
+    val shownMs = if (dragging && active) draggedMs.coerceIn(0L, durationMs) else currentMs
+    val speed = if (active) playback.speed else 1f
+    val controlShape = RoundedCornerShape(12.dp)
+
+    Column(
+        modifier = Modifier
+            .width(248.dp)
+            .clip(controlShape)
+            .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.12f else 0.07f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(if (isPlaying) theme.accentEmerald else theme.accentPrimary)
+                    .clickable(onClick = onToggle),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = when {
+                        isPlaying -> "暂停语音"
+                        isPaused -> "继续播放语音"
+                        else -> "播放语音"
+                    },
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        isPlaying -> "正在播放官方语音"
+                        isPaused -> "已暂停"
+                        else -> "官方语音"
+                    },
+                    color = theme.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${formatPlaybackClock(shownMs)} / ${formatPlaybackClock(durationMs)}",
+                    color = theme.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            Box {
+                Text(
+                    text = formatPlaybackSpeed(speed),
+                    color = if (active) theme.accentPrimary else theme.textMuted,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(theme.glassSurface.copy(alpha = if (theme.isDark) 0.46f else 0.78f))
+                        .clickable(enabled = active) { speedMenuExpanded = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+                DropdownMenu(
+                    expanded = speedMenuExpanded,
+                    onDismissRequest = { speedMenuExpanded = false },
+                ) {
+                    ChatVoicePlayer.INBOUND_SPEEDS.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = formatPlaybackSpeed(option),
+                                    color = if (option == speed) theme.accentPrimary else theme.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (option == speed) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = {
+                                speedMenuExpanded = false
+                                onSetSpeed(option)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        if (!audio.label.isNullOrBlank()) {
+            Text(
+                text = audio.label,
+                color = theme.textSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(start = 2.dp, top = 2.dp),
+            )
+        }
+        Slider(
+            value = shownMs.toFloat(),
+            onValueChange = { value ->
+                dragging = true
+                draggedMs = value.toLong()
+            },
+            onValueChangeFinished = {
+                dragging = false
+                onSeek(draggedMs)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp),
+            enabled = active && durationMs > 0L,
+            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+            colors = SliderDefaults.colors(
+                thumbColor = theme.accentPrimary,
+                activeTrackColor = theme.accentPrimary,
+                inactiveTrackColor = theme.divider,
+                disabledThumbColor = theme.textMuted,
+                disabledActiveTrackColor = theme.divider,
+                disabledInactiveTrackColor = theme.divider.copy(alpha = 0.55f),
+            ),
+        )
+    }
+}
+
+private fun formatPlaybackClock(ms: Long): String {
+    val totalSeconds = (ms.coerceAtLeast(0L) / 1000L)
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return "%02d:%02d".format(Locale.US, minutes, seconds)
+}
+
+private fun formatPlaybackSpeed(speed: Float): String =
+    if (speed == speed.toInt().toFloat()) "${speed.toInt()}x" else "${speed}x"
 
 @Composable
 private fun InboundImageStack(

@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** 聊天消息角色。 */
 enum class ChatRole {
@@ -43,6 +44,8 @@ data class ChatUiMessage(
     val widgets: List<ChatOptionWidget> = emptyList(),
     /** 官方用户附件或助手展示图片；下载副本保存在本机私有目录。 */
     val inboundImages: List<ChatInboundImage> = emptyList(),
+    /** 官方助手消息附带的生成音频；与旧版 TTS 气泡相互独立，可一条消息带多段。 */
+    val inboundAudios: List<ChatInboundAudio> = emptyList(),
 )
 
 /** 本机外发消息的可靠状态常量。 */
@@ -221,6 +224,7 @@ object RingChatAndFeedStore {
         ttsAudioPath: String? = null,
         widgets: List<ChatOptionWidget>? = null,
         inboundImages: List<ChatInboundImage>? = null,
+        inboundAudios: List<ChatInboundAudio>? = null,
         timestampMs: Long? = null,
     ): ChatUiMessage {
         val current = _messages.value
@@ -237,6 +241,8 @@ object RingChatAndFeedStore {
                 widgets = if (widgets.isNullOrEmpty()) prev.widgets else mergeWidgets(prev.widgets, widgets),
                 inboundImages = if (inboundImages.isNullOrEmpty()) prev.inboundImages
                     else mergeInboundImages(prev.inboundImages, inboundImages),
+                inboundAudios = if (inboundAudios.isNullOrEmpty()) prev.inboundAudios
+                    else mergeInboundAudios(prev.inboundAudios, inboundAudios),
             )
             current.toMutableList().apply { set(existingIdx, updatedMsg) }
         } else {
@@ -252,6 +258,7 @@ object RingChatAndFeedStore {
                 ttsAudioPath = ttsAudioPath,
                 widgets = widgets.orEmpty(),
                 inboundImages = inboundImages.orEmpty(),
+                inboundAudios = inboundAudios.orEmpty(),
             )
             (current + updatedMsg).takeLast(MAX_CHAT_ITEMS)
         }
@@ -490,6 +497,48 @@ object RingChatAndFeedStore {
         saveMessages(next)
     }
 
+    /** 保存官方生成音频的下载结果；只更新对应条目，不打断其他音频或聊天状态。 */
+    @Synchronized
+    fun attachInboundAudio(cloudMessageId: String, audioId: String, localPath: String? = null, error: String? = null) {
+        val current = _messages.value
+        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        if (msgIdx < 0) return
+        val msg = current[msgIdx]
+        var changed = false
+        val audios = msg.inboundAudios.map { audio ->
+            if (audio.id != audioId) audio
+            else {
+                changed = true
+                if (localPath != null) audio.copy(localPath = localPath, error = null)
+                else audio.copy(error = error ?: "语音暂时无法加载")
+            }
+        }
+        if (!changed) return
+        val next = current.toMutableList().apply { set(msgIdx, msg.copy(inboundAudios = audios)) }
+        _messages.value = next
+        saveMessages(next)
+    }
+
+    /** 清除对应生成音频的错误态与失效缓存路径，用于用户点击重试。 */
+    @Synchronized
+    fun clearInboundAudioError(cloudMessageId: String, audioId: String) {
+        val current = _messages.value
+        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        if (msgIdx < 0) return
+        val msg = current[msgIdx]
+        var changed = false
+        val audios = msg.inboundAudios.map { audio ->
+            if (audio.id == audioId && (audio.localPath != null || audio.error != null)) {
+                changed = true
+                audio.copy(localPath = null, error = null)
+            } else audio
+        }
+        if (!changed) return
+        val next = current.toMutableList().apply { set(msgIdx, msg.copy(inboundAudios = audios)) }
+        _messages.value = next
+        saveMessages(next)
+    }
+
     private fun mergeWidgets(previous: List<ChatOptionWidget>, incoming: List<ChatOptionWidget>): List<ChatOptionWidget> {
         val oldById = previous.associateBy { it.id }
         return incoming.map { fresh ->
@@ -513,6 +562,24 @@ object RingChatAndFeedStore {
         return incoming.map { fresh ->
             val old = oldById[fresh.id]
             if (old?.localPath != null) fresh.copy(localPath = old.localPath, error = null) else fresh
+        }
+    }
+
+    private fun mergeInboundAudios(previous: List<ChatInboundAudio>, incoming: List<ChatInboundAudio>): List<ChatInboundAudio> {
+        val oldById = previous.associateBy { it.id }
+        return incoming.map { fresh ->
+            val old = oldById[fresh.id]
+            val cachedFile = old?.localPath?.let { File(it) }
+            if (old?.localPath != null && cachedFile?.isFile == true && cachedFile.length() > 0L) {
+                fresh.copy(
+                    localPath = old.localPath,
+                    error = null,
+                    durationMs = if (fresh.durationMs > 0L) fresh.durationMs else old.durationMs,
+                )
+            } else {
+                // 缓存被用户或系统清理后不再沿用旧路径，让界面重新下载而不是卡在失效文件上。
+                fresh.copy(localPath = null, error = null)
+            }
         }
     }
 
@@ -657,6 +724,9 @@ object RingChatAndFeedStore {
                         if (msg.inboundImages.isNotEmpty()) {
                             put("inboundImages", MuseChatPresentation.encodeInboundImages(msg.inboundImages))
                         }
+                        if (msg.inboundAudios.isNotEmpty()) {
+                            put("inboundAudios", MuseChatPresentation.encodeInboundAudios(msg.inboundAudios))
+                        }
                     }
             )
         }
@@ -726,6 +796,9 @@ object RingChatAndFeedStore {
                             widgets = MuseChatPresentation.decodeWidgets(obj.optJSONArray("widgets")?.toString()),
                             inboundImages = MuseChatPresentation.decodeInboundImages(
                                 obj.optJSONArray("inboundImages")?.toString()
+                            ),
+                            inboundAudios = MuseChatPresentation.decodeInboundAudios(
+                                obj.optJSONArray("inboundAudios")?.toString()
                             ),
                         )
                     )

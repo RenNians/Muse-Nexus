@@ -163,12 +163,13 @@ class MainActivity : ComponentActivity() {
             ) {
                 val museCallActive by NexusForegroundService.museCallActive.collectAsState()
                 val museUi by museController.uiState.collectAsState()
-                val isCloudTyping by museController.cloudTyping.collectAsState()
+                val cloudTurnState by museController.cloudTurnState.collectAsState()
                 val kwsLiveStatus by OfflineWakeWordController.liveStatus.collectAsState()
                 val chatMessages by RingChatAndFeedStore.messages.collectAsState()
                 val pendingChatImages by PendingChatImageStore.images.collectAsState()
                 val feedItems by RingChatAndFeedStore.feed.collectAsState()
                 val playingTtsMessageId by ChatVoicePlayer.playingMessageId.collectAsState()
+                val inboundPlayback by ChatVoicePlayer.inboundState.collectAsState()
 
                 LaunchedEffect(Unit) {
                     PendingChatImageStore.notices.collect { notice ->
@@ -292,7 +293,7 @@ class MainActivity : ComponentActivity() {
                     museUi = museUi,
                     chatMessages = chatMessages,
                     pendingChatCount = pendingChatCount,
-                    isCloudTyping = isCloudTyping,
+                    cloudTurnState = cloudTurnState,
                     isRecordingChatVoice = isRecordingChatVoice,
                     isPreparingChatVoice = isPreparingChatVoice,
                     chatVoiceDurationSec = chatVoiceDurationSec,
@@ -300,6 +301,7 @@ class MainActivity : ComponentActivity() {
                     pendingChatImages = pendingChatImages,
                     playingTtsMessageId = playingTtsMessageId,
                     loadingTtsMessageId = loadingTtsMessageId,
+                    inboundPlayback = inboundPlayback,
                     feedItems = feedItems,
                     hasOverlayPermission = hasOverlayPermission,
                     hasFullScreenPermission = hasFullScreenPermission,
@@ -542,6 +544,34 @@ class MainActivity : ComponentActivity() {
                     onRemovePendingChatImage = { id -> PendingChatImageStore.remove(id) },
                     onPlayMessageTts = { msg ->
                         playOrSynthesizeTts(msg)
+                    },
+                    onSeekMessageTts = { messageId, positionMs ->
+                        ChatVoicePlayer.seekInbound(messageId, positionMs)
+                    },
+                    onSetMessageTtsSpeed = { messageId, speed ->
+                        ChatVoicePlayer.setInboundSpeed(messageId, speed)
+                    },
+                    onToggleInboundAudio = { _, audio ->
+                        val path = audio.localPath
+                        if (!path.isNullOrBlank()) {
+                            val sameAudio = inboundPlayback.activeId == audio.id
+                            ChatVoicePlayer.toggleInbound(
+                                audioId = audio.id,
+                                file = File(path),
+                                speed = if (sameAudio) inboundPlayback.speed else 1f,
+                                durationHintMs = audio.durationMs,
+                                onError = { err -> chatVoiceHint = err },
+                            )
+                        }
+                    },
+                    onSeekInboundAudio = { audioId, positionMs ->
+                        ChatVoicePlayer.seekInbound(audioId, positionMs)
+                    },
+                    onSetInboundAudioSpeed = { audioId, speed ->
+                        ChatVoicePlayer.setInboundSpeed(audioId, speed)
+                    },
+                    onRetryInboundAudio = { cloudMessageId, audioId ->
+                        museController.retryInboundAudio(cloudMessageId, audioId)
                     },
                     onSubmitWidgetSelection = { cloudMessageId, widgetId, label ->
                         museController.submitWidgetSelection(cloudMessageId, widgetId, label)

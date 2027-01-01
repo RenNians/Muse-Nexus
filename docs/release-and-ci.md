@@ -21,9 +21,9 @@ Android 单元测试不模拟真机麦克风/蓝牙；发布前仍须在真实�
 
 ## 3. CD（版本标签）
 
-`.github/workflows/release.yml` 只在 `v*.*.*` 标签（如 `v0.7.0-beta`）触发，或维护者手动确认该标签的 workflow_dispatch。流程先严格校验：标签去 `v` 必须等于 `android/app/build.gradle.kts` 的 `versionName`，`CHANGELOG.md` 必须有对应条目，带 `-` 的标签自动标记 prerelease，正式标签要求稳定 SemVer。未通过不发布。
+`.github/workflows/release.yml` 只在 `v*.*.*` 标签（如 `v0.7.1-beta`）触发，或维护者手动确认该标签的 workflow_dispatch。流程先严格校验：标签去 `v` 必须等于 `android/app/build.gradle.kts` 的 `versionName`，`CHANGELOG.md` 必须有对应条目，带 `-` 的标签自动标记 prerelease，正式标签要求稳定 SemVer。未通过不发布。
 
-发布签名：工作流从 GitHub Actions 加密 Secrets 读取 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，只在 runner 临时目录解码 `.jks`，Gradle 通过环境变量读取，不写进仓库、日志或构建产物以外位置。缺失或签名校验失败即中止。`v0.7.0-beta` 为延续早期安装的升级签名或经维护者明确选择的密钥；测试 debug 签名不应当作最终商业发行密钥，后续稳定版要建立专用 release key 的备份与轮换公告。
+发布签名：工作流从 GitHub Actions 加密 Secrets 读取 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，只在 runner 临时目录解码 `.jks`，Gradle 通过环境变量读取，不写进仓库、日志或构建产物以外位置。缺失或签名校验失败即中止。`v0.7.0-beta` 与沿用同一升级链的 `v0.7.1-beta` 使用维护者早期安装的升级签名；测试 debug 签名不应当作最终商业发行密钥，后续稳定版要建立专用 release key 的备份与轮换公告。
 
 门禁通过后构建带签名的 release APK，用 Android Build Tools 的 `apksigner verify` 验证，生成 `SHA256SUMS.txt`，再用 `gh release create --prerelease` 发布 APK、校验和、许可证与第三方声明。Release、Tag 与源码一一对应。禁止 force-push/移动已发布 tag；如发布错误，撤回 release 并递增版本，不覆盖同一版本。
 

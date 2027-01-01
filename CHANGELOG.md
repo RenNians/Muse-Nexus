@@ -2,6 +2,36 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.7.1-beta] - 2027-01-01
+
+在 v0.7.0-beta 之后补强真实回复状态、官方语音控制与发布文档；沿用同一升级签名，可直接覆盖安装，不需要清除数据。
+
+### 新增 / Added
+
+- **真实生成阶段**：聊天页订阅官方回执与 `MuseTurn`，展示正在思考、正在回复、工具/后台任务活动等状态；只绑定本机当前会话的有效回执，不把账号内其他任务误认成当前回复，也不用本地计时器伪造“思考中”。
+- **Muse 回复语音增强**：官方 TTS 音频支持暂停/续播、拖动进度与 0.75×、1×、1.25×、1.5×、2× 倍速；与官方入站音频共用单实例播放器。随回复返回的文字稿单独标注为“语音文字稿”，不是本机语音识别，也不改变官方实时通话和声纹锁链路。
+- **开源与更新信息保持一致**：README、架构、路线图、发布说明和更新日志同步记录 v0.7.1-beta；说明官方语音、端侧声学前端与文字稿各自边界。
+
+### 验证 / Verification
+
+- 新增 `MuseTurnActivityTrackerTest` 等 JVM 回归；本机全量 100 项单测通过，Debug Kotlin 与发布包编译通过。
+- 当前构建机没有可用的真机连接或可用麦克风环境；真实 TTS 音质、蓝牙/扬声器播放、滑动手势以及不同网络抖动下的官方状态事件仍需在手机上复核。未验证的部分不作为已验收结论。
+
+### 已知限制 / Known limitations
+
+- 回复状态的细粒度活动由官方事件决定；事件暂缺时仅做有限兜底，不会无限显示“思考中”。
+- 语音播放控制依赖 Android 媒体能力；不同厂商对倍速与音频焦点的处理可能有差异，遇到问题请附机型与系统版本反馈。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.7.1-beta (public pre-release)
+
+Follow-up pre-release to v0.7.0-beta with official-receipt and `MuseTurn`-driven reply status, single-player controls for official Muse reply audio (pause, resume, seek and 0.75×–2× speed), and clearly labelled official reply transcripts that are not on-device speech recognition. Reuses the same upgrade signing chain, so existing v0.7.0-beta installs can update in place; no data wipe is required. JVM unit tests and compilation pass, while real-device TTS playback, gestures and network-jitter status behavior remain to be verified on hardware.
+
+---
+
 ## [0.7.0-beta] - 2027-01-01
 
 首个以 **Nexus / Muse-Nexus** 品牌公开的 Beta，基于官方 Muse Gadget SDK，零自建中转。

@@ -35,6 +35,21 @@ data class ChatInboundImage(
 )
 
 /**
+ * 官方消息资源里生成的音频（语音讲解、朗读等）。文件只经官方加密通道下载到应用私有目录，
+ * 不把资源路径当作公网 URL，也不在本地自行合成替代音频。
+ */
+data class ChatInboundAudio(
+    val id: String,
+    val remotePath: String,
+    val mimeType: String? = null,
+    val byteLength: Long = 0L,
+    val durationMs: Long = 0L,
+    val label: String? = null,
+    val localPath: String? = null,
+    val error: String? = null,
+)
+
+/**
  * 解析 Muse 官方聊天展示事件（message.assistant / delta.presentation）并维护本地序列化。
  * 本文件不依赖 Android 框架，便于在 JVM 单元测试里覆盖真实网关返回的结构变体。
  */
@@ -42,6 +57,12 @@ object MuseChatPresentation {
     private val widgetMarker = Regex("""\[\[hatch_widget:([^\]]+)\]\]""")
     private val safeRemotePath = Regex("""^workspace/[A-Za-z0-9_./-]+$""")
     private val userImageMarker = Regex("""\[image:image/[A-Za-z0-9.+-]+\s+(?:sandbox://)?([^\]\s]+)]""")
+    private val supportedAudioMimes = setOf(
+        "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave",
+        "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac", "audio/ogg",
+        "audio/opus", "audio/flac", "audio/x-flac", "audio/webm",
+    )
+    private val audioExtensions = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "webm")
 
     /** 去掉官方内部占位符，留下供气泡正文显示的 Markdown。 */
     fun stripWidgetMarkers(raw: String): String {
@@ -226,6 +247,130 @@ object MuseChatPresentation {
         return result
     }
 
+    /**
+     * 解析助手消息携带的官方生成音频。历史消息与实时帧都可能在顶层 resources、payload.resources
+     * 或 delta.presentation 的 data.audio / data.audios 中给出；只接受工作区音频文件。
+     */
+    fun parseAudios(row: JSONObject): List<ChatInboundAudio> {
+        val payload = row.optJSONObject("payload") ?: row
+        val result = ArrayList<ChatInboundAudio>()
+        appendAudioContainer(row.opt("resources"), result, allowBareAudio = false)
+        appendAudioContainer(payload.opt("resources"), result, allowBareAudio = false)
+        appendAudioContainer(payload.opt("audio"), result, allowBareAudio = true)
+        appendAudioContainer(payload.opt("audios"), result, allowBareAudio = false)
+        val data = asObject(payload.opt("data"))
+        if (data != null) {
+            appendAudioContainer(data.opt("audio"), result, allowBareAudio = true)
+            appendAudioContainer(data.opt("audios"), result, allowBareAudio = false)
+            // 展示事件的 kind 明确标为 audio/voice 时，data 本身也可能是单个音频描述。
+            val kind = payload.optString("kind", "").lowercase()
+            if (kind == "audio" || kind == "voice" || kind == "voice_note" || kind == "generated_audio") {
+                appendAudioContainer(data, result, allowBareAudio = true)
+            }
+        }
+        return result
+    }
+
+    private fun appendAudioContainer(value: Any?, result: MutableList<ChatInboundAudio>, allowBareAudio: Boolean) {
+        when (value) {
+            null -> Unit
+            is JSONArray -> for (i in 0 until value.length()) {
+                when (val item = value.opt(i)) {
+                    is JSONObject -> appendAudioItem(item, result, allowBareAudio)
+                    is String -> parseArray(item)?.let { appendAudioContainer(it, result, allowBareAudio) }
+                }
+            }
+            is JSONObject -> appendAudioItem(value, result, allowBareAudio)
+            is String -> parseArray(value)?.let { appendAudioContainer(it, result, allowBareAudio) }
+                ?: asObject(value)?.let { appendAudioItem(it, result, allowBareAudio) }
+                ?: if (allowBareAudio) {
+                    // 兼容 data.audio 直接给工作区路径字符串的网关变体；仍走同一套路径与类型校验。
+                    appendAudioItem(JSONObject().put("path", value), result, allowBareAudio = true)
+                } else {
+                    Unit
+                }
+        }
+    }
+
+    private fun appendAudioItem(item: JSONObject, result: MutableList<ChatInboundAudio>, allowBareAudio: Boolean) {
+        if (item.optBoolean("missing", false)) return
+        val type = listOf("type", "kind", "resource_type", "media_type")
+            .map { item.optString(it, "").lowercase() }
+            .firstOrNull { it.isNotBlank() }
+        val rawMime = listOf("mime", "mime_type", "content_type")
+            .map { item.optString(it, "").lowercase().substringBefore(';').trim() }
+            .firstOrNull { it.isNotBlank() }
+        val audioEvidence = rawMime?.startsWith("audio/") == true ||
+            type in setOf("audio", "voice", "voice_note", "generated_audio", "audio_resource")
+        if (!audioEvidence && !allowBareAudio) return
+
+        val rawPath = listOf("path", "remote_path", "file_path", "uri", "sandbox_path")
+            .map { item.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() }
+            ?.removePrefix("sandbox://")
+            ?: return
+        if (!safeRemotePath.matches(rawPath) || rawPath.contains("..") || rawPath.contains("//")) return
+
+        val extension = rawPath.substringAfterLast('.', "").lowercase()
+        val mime = if (rawMime != null) {
+            // 明确声明了非音频 MIME（例如 text/html）时不能仅凭扩展名伪装成可播放音频。
+            rawMime.takeIf { it in supportedAudioMimes }
+        } else {
+            if (extension in audioExtensions) audioMimeForExtension(extension) else null
+        } ?: return
+        val inferredTypeAudio = allowBareAudio ||
+            type in setOf("audio", "voice", "voice_note", "generated_audio", "audio_resource")
+        if (!inferredTypeAudio && rawMime == null) return
+
+        val bytes = firstPositiveLong(item, "byte_len", "bytes_len", "size_bytes", "size", "bytes")
+        val durationMs = parseDurationMs(item)
+        val explicitId = listOf("id", "resource_id", "widget_id")
+            .map { item.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() && it.length <= 160 }
+        val id = explicitId?.let { "audio:$it" } ?: "audio:$rawPath"
+        if (result.any { it.id == id || it.remotePath == rawPath }) return
+        val label = listOf("label", "caption", "title", "name")
+            .map { item.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() && it.length <= 160 }
+        result += ChatInboundAudio(
+            id = id,
+            remotePath = rawPath,
+            mimeType = mime,
+            byteLength = bytes.coerceAtLeast(0L),
+            durationMs = durationMs,
+            label = label,
+        )
+    }
+
+    private fun audioMimeForExtension(extension: String): String? = when (extension) {
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg" -> "audio/ogg"
+        "opus" -> "audio/opus"
+        "flac" -> "audio/flac"
+        "webm" -> "audio/webm"
+        else -> null
+    }
+
+    private fun firstPositiveLong(obj: JSONObject, vararg keys: String): Long {
+        for (key in keys) {
+            if (!obj.has(key) || obj.isNull(key)) continue
+            val value = obj.optDouble(key, 0.0)
+            if (value.isFinite() && value > 0.0 && value <= Long.MAX_VALUE.toDouble()) return value.toLong()
+        }
+        return 0L
+    }
+
+    private fun parseDurationMs(item: JSONObject): Long {
+        val direct = firstPositiveLong(item, "duration_ms", "durationMs")
+        if (direct > 0L) return direct
+        val seconds = item.optDouble("duration_sec", item.optDouble("duration", 0.0))
+        if (seconds.isFinite() && seconds > 0.0 && seconds <= 86_400.0) return (seconds * 1000.0).toLong()
+        return 0L
+    }
+
     data class WidgetStateUpdate(
         val widgetId: String,
         val selectedText: String?,
@@ -333,6 +478,48 @@ object MuseChatPresentation {
                         width = o.optInt("w", 0),
                         height = o.optInt("h", 0),
                         byteLength = o.optLong("bytes", 0L),
+                        label = o.optString("label", "").ifBlank { null },
+                        localPath = o.optString("local", "").ifBlank { null },
+                        error = o.optString("err", "").ifBlank { null },
+                    )
+                )
+            }
+        }
+    }
+
+    fun encodeInboundAudios(audios: List<ChatInboundAudio>): JSONArray {
+        val arr = JSONArray()
+        audios.forEach { audio ->
+            arr.put(
+                JSONObject()
+                    .put("id", audio.id)
+                    .put("remote", audio.remotePath)
+                    .put("mime", audio.mimeType ?: "")
+                    .put("bytes", audio.byteLength)
+                    .put("dur", audio.durationMs)
+                    .put("label", audio.label ?: "")
+                    .put("local", audio.localPath ?: "")
+                    .put("err", audio.error ?: "")
+            )
+        }
+        return arr
+    }
+
+    fun decodeInboundAudios(raw: String?): List<ChatInboundAudio> {
+        val arr = runCatching { JSONArray(raw ?: return emptyList()) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                val remote = o.optString("remote", "")
+                if (id.isBlank() || remote.isBlank()) continue
+                add(
+                    ChatInboundAudio(
+                        id = id,
+                        remotePath = remote,
+                        mimeType = o.optString("mime", "").ifBlank { null },
+                        byteLength = o.optLong("bytes", 0L).coerceAtLeast(0L),
+                        durationMs = o.optLong("dur", 0L).coerceAtLeast(0L),
                         label = o.optString("label", "").ifBlank { null },
                         localPath = o.optString("local", "").ifBlank { null },
                         error = o.optString("err", "").ifBlank { null },

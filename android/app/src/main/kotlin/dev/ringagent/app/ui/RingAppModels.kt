@@ -3,7 +3,9 @@ package dev.ringagent.app.ui
 import dev.ringagent.app.ActivityFeedItem
 import dev.ringagent.app.ChatUiMessage
 import dev.ringagent.app.FileTransferSettings
+import dev.ringagent.app.InboundVoicePlaybackState
 import dev.ringagent.app.LocalVoiceprintStatus
+import dev.ringagent.app.MuseTurnState
 import dev.ringagent.app.MuseSdkUiState
 import dev.ringagent.app.PendingChatImage
 import dev.ringagent.app.WakeEngineMode
@@ -38,7 +40,8 @@ data class RingAppUiState(
     val museUi: MuseSdkUiState,
     val chatMessages: List<ChatUiMessage>,
     val pendingChatCount: Int,
-    val isCloudTyping: Boolean,
+    /** 云端整轮任务的实时阶段；直到所有后台任务结束才退出工作态。 */
+    val cloudTurnState: MuseTurnState,
     val isRecordingChatVoice: Boolean,
     val isPreparingChatVoice: Boolean,
     val chatVoiceDurationSec: Float,
@@ -47,6 +50,7 @@ data class RingAppUiState(
     val pendingChatImages: List<PendingChatImage>,
     val playingTtsMessageId: String?,
     val loadingTtsMessageId: String?,
+    val inboundPlayback: InboundVoicePlaybackState,
     val feedItems: List<ActivityFeedItem>,
     val hasOverlayPermission: Boolean,
     val hasFullScreenPermission: Boolean,
@@ -84,6 +88,12 @@ data class RingAppActions(
     val onPickChatImages: (List<android.net.Uri>) -> Unit,
     val onRemovePendingChatImage: (String) -> Unit,
     val onPlayMessageTts: (ChatUiMessage) -> Unit,
+    val onSeekMessageTts: (messageId: String, positionMs: Long) -> Unit,
+    val onSetMessageTtsSpeed: (messageId: String, speed: Float) -> Unit,
+    val onToggleInboundAudio: (ChatUiMessage, dev.ringagent.app.ChatInboundAudio) -> Unit,
+    val onSeekInboundAudio: (audioId: String, positionMs: Long) -> Unit,
+    val onSetInboundAudioSpeed: (audioId: String, speed: Float) -> Unit,
+    val onRetryInboundAudio: (cloudMessageId: String, audioId: String) -> Unit,
     val onSubmitWidgetSelection: (cloudMessageId: String, widgetId: String, label: String) -> Unit,
     val onRetryInboundImage: (cloudMessageId: String, imageId: String) -> Unit,
     val onClearChat: () -> Unit,

@@ -263,4 +263,149 @@ class MuseChatPresentationTest {
         assertTrue(MuseChatPresentation.parseUserImages(textOnly).isEmpty())
         assertEquals("普通消息", MuseChatPresentation.userText(textOnly))
     }
+
+    @Test
+    fun parsesOfficialAssistantAudioResourcesAndKeepsOptionalDurationAndLabel() {
+        val row = JSONObject(
+            """
+            {
+              "event_name": "message.assistant",
+              "role": "assistant",
+              "resources": [
+                {
+                  "type": "audio",
+                  "mime_type": "audio/mpeg",
+                  "path": "sandbox://workspace/generated/podcast-episode.mp3",
+                  "byte_len": 1234567,
+                  "duration": 13.5,
+                  "label": "科技播客示例"
+                },
+                {
+                  "type": "image",
+                  "mime_type": "image/png",
+                  "path": "sandbox://workspace/generated/cover.png"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val audios = MuseChatPresentation.parseAudios(row)
+        assertEquals(1, audios.size)
+        with(audios.single()) {
+            assertEquals("audio:workspace/generated/podcast-episode.mp3", id)
+            assertEquals("workspace/generated/podcast-episode.mp3", remotePath)
+            assertEquals("audio/mpeg", mimeType)
+            assertEquals(1234567L, byteLength)
+            assertEquals(13500L, durationMs)
+            assertEquals("科技播客示例", label)
+            assertNull(localPath)
+            assertNull(error)
+        }
+    }
+
+    @Test
+    fun parsesGeneratedAudioPresentationVariantsWithoutInventingMetadata() {
+        val nested = JSONObject(
+            """
+            {
+              "event_name": "delta.presentation",
+              "payload": {
+                "id": "voice-widget-1",
+                "kind": "generated_audio",
+                "data": {
+                  "audio": {
+                    "path": "workspace/generated/chapter-one.m4a",
+                    "content_type": "audio/mp4",
+                    "size_bytes": 4567,
+                    "duration_ms": 75567,
+                    "title": "第一章"
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val nestedAudio = MuseChatPresentation.parseAudios(nested).single()
+        assertEquals("audio:workspace/generated/chapter-one.m4a", nestedAudio.id)
+        assertEquals("audio/mp4", nestedAudio.mimeType)
+        assertEquals(4567L, nestedAudio.byteLength)
+        assertEquals(75567L, nestedAudio.durationMs)
+        assertEquals("第一章", nestedAudio.label)
+
+        val bareData = JSONObject(
+            """
+            {
+              "event_name": "delta.presentation",
+              "payload": {
+                "kind": "voice_note",
+                "data": {
+                  "path": "sandbox://workspace/generated/note.wav",
+                  "durationMs": 2500,
+                  "bytes_len": 32000
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        with(MuseChatPresentation.parseAudios(bareData).single()) {
+            assertEquals("workspace/generated/note.wav", remotePath)
+            assertEquals("audio/wav", mimeType)
+            assertEquals(2500L, durationMs)
+            assertEquals(32000L, byteLength)
+            assertNull(label)
+        }
+
+        val barePath = JSONObject(
+            """{"event_name":"delta.presentation","payload":{"audio":"workspace/generated/part.opus"}}""",
+        )
+        with(MuseChatPresentation.parseAudios(barePath).single()) {
+            assertEquals("workspace/generated/part.opus", remotePath)
+            assertEquals("audio/opus", mimeType)
+            assertEquals(0L, durationMs)
+            assertEquals(0L, byteLength)
+        }
+    }
+
+    @Test
+    fun rejectsUnsafeOrNonAudioResourcesAndPersistsAudioStateRoundTrip() {
+        val row = JSONObject(
+            """
+            {
+              "payload": {
+                "resources": [
+                  {"type":"audio","mime_type":"audio/mpeg","path":"workspace/../secret.mp3"},
+                  {"type":"audio","mime_type":"audio/mpeg","path":"https://example.com/a.mp3"},
+                  {"type":"file","mime_type":"application/octet-stream","path":"workspace/generated/a.exe"},
+                  {"type":"audio","mime_type":"text/html","path":"workspace/generated/page.mp3"},
+                  {"type":"audio","mime_type":"audio/mpeg","path":"workspace/generated/missing.mp3","missing":true},
+                  {"type":"audio","mime_type":"audio/mpeg","path":"workspace/generated/ok.mp3","id":"one"},
+                  {"type":"audio","mime_type":"audio/mpeg","path":"workspace/generated/ok.mp3","id":"duplicate"}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val parsed = MuseChatPresentation.parseAudios(row)
+        // text/html 不是受支持的音频类型，即使扩展名伪装成 mp3 也不接收。
+        assertEquals(listOf("audio:one"), parsed.map { it.id })
+
+        val stored = listOf(
+            ChatInboundAudio(
+                id = "audio:voice-widget-1",
+                remotePath = "workspace/generated/chapter-one.mp3",
+                mimeType = "audio/mpeg",
+                byteLength = 4567L,
+                durationMs = 75567L,
+                label = "第一章",
+                localPath = "/data/user/0/dev.ringagent.app/no_backup/muse_generated_audio/abc.mp3",
+                error = "读取失败",
+            ),
+        )
+        val restored = MuseChatPresentation.decodeInboundAudios(
+            MuseChatPresentation.encodeInboundAudios(stored).toString(),
+        )
+        assertEquals(stored, restored)
+        assertTrue(MuseChatPresentation.decodeInboundAudios("not-json").isEmpty())
+    }
 }
