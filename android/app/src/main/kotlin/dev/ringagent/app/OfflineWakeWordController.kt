@@ -10,33 +10,57 @@ import android.media.MediaRecorder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import dev.ringagent.wakeup.WakeupEvent
 import dev.ringagent.wakeup.WakeupProvider
 import jp.nuits.muse.wakeword.WakeSensitivity
 import jp.nuits.muse.wakeword.WakeWordDetector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
+/** 端侧离线语音唤醒引擎类型。 */
+enum class WakeEngineMode(val wireValue: String, val label: String) {
+    OFFICIAL_HEY_MUSE("hey_muse", "官方 Hey Muse"),
+    CUSTOM_CHINESE_KWS("custom_kws", "自定义中文唤醒词");
+
+    companion object {
+        fun fromWireValue(value: String?): WakeEngineMode =
+            entries.firstOrNull { it.wireValue == value } ?: OFFICIAL_HEY_MUSE
+    }
+}
+
 /**
- * 端侧离线关键词唤醒门卫（基于官方 `muse-gadget-android:wakeword` "Hey Muse" 离线引擎）。
+ * 端侧离线双引擎关键词唤醒门卫：
+ * 1. 官方引擎（`muse-gadget-android:wakeword`）：超轻量离线识别 `"Hey Muse"`；
+ * 2. 自定义中文引擎（`sherpa-onnx` `KeywordSpotter`）：基于 3.3M 轻量中文模型，
+ *    支持用户自由输入任意中文唤醒词（如「你好灵响」「小管家」等），自动按内置音素表转换为声母韵母离线识别。
  *
- * 特点：
- * 1. 全程离线推理，不上传录音、不消耗 API 费用，仅当门口保安；
- * 2. 默认开启「仅亮屏时监听」省电保护，息屏自动释放麦克风；
- * 3. 通话期间自动暂停让出麦克风，挂断后无缝恢复待命。
+ * 特点：全程纯本地推理不联网不花钱；支持「仅亮屏时监听」省电保护；通话期间自动让出麦克风，挂断后无缝恢复。
  */
 class OfflineWakeWordController(context: Context) : WakeupProvider {
 
-    override val providerId: String = "kws_hey_muse"
+    override val providerId: String = "offline_kws_dual"
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("ringagent_p0_prefs", Context.MODE_PRIVATE)
     private val powerManager = appContext.getSystemService(PowerManager::class.java)
+    private val kwsModelDir = File(appContext.filesDir, "models/kws")
 
     private val running = AtomicBoolean(false)
     private val pausedForCall = AtomicBoolean(false)
+
     @Volatile
     private var workerThread: Thread? = null
+
     @Volatile
     private var callback: ((WakeupEvent) -> Unit)? = null
 
@@ -44,6 +68,9 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
     fun setEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(PREF_KWS_ENABLED, enabled).apply()
+        if (!enabled) {
+            _liveStatus.value = "未开启"
+        }
     }
 
     fun isScreenOnOnly(): Boolean = prefs.getBoolean(PREF_KWS_SCREEN_ON_ONLY, true)
@@ -52,31 +79,72 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         prefs.edit().putBoolean(PREF_KWS_SCREEN_ON_ONLY, screenOnOnly).apply()
     }
 
+    fun getEngineMode(): WakeEngineMode =
+        WakeEngineMode.fromWireValue(prefs.getString(PREF_KWS_ENGINE_MODE, WakeEngineMode.OFFICIAL_HEY_MUSE.wireValue))
+
+    fun setEngineMode(mode: WakeEngineMode) {
+        prefs.edit().putString(PREF_KWS_ENGINE_MODE, mode.wireValue).apply()
+    }
+
+    fun getCustomPhrases(): String =
+        prefs.getString(PREF_KWS_CUSTOM_PHRASES, DEFAULT_CUSTOM_PHRASE)?.ifBlank { DEFAULT_CUSTOM_PHRASE }
+            ?: DEFAULT_CUSTOM_PHRASE
+
+    fun setCustomPhrases(raw: String) {
+        val cleaned = raw.trim().ifBlank { DEFAULT_CUSTOM_PHRASE }
+        prefs.edit().putString(PREF_KWS_CUSTOM_PHRASES, cleaned).apply()
+    }
+
+    /** 重启监听以使新切换的引擎或新编辑的自定义唤醒词立即生效。 */
+    fun restartIfEnabled() {
+        val cb = callback
+        stop()
+        if (isEnabled() && cb != null) {
+            start(cb)
+        }
+    }
+
     override fun start(onTriggered: (WakeupEvent) -> Unit) {
         callback = onTriggered
-        if (!isEnabled() || pausedForCall.get()) return
+        if (!isEnabled()) {
+            _liveStatus.value = "未开启"
+            return
+        }
+        if (pausedForCall.get()) {
+            _liveStatus.value = "通话中自动暂停"
+            return
+        }
         val hasMic = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
+            _liveStatus.value = "缺少麦克风权限，无法监听"
             Log.w(TAG, "RECORD_AUDIO missing, cannot start offline wake-word listener")
             return
         }
         if (!running.compareAndSet(false, true)) return
 
+        val mode = getEngineMode()
         workerThread = thread(start = true, name = "RingAgent-OfflineKWS") {
-            runLoop()
+            when (mode) {
+                WakeEngineMode.OFFICIAL_HEY_MUSE -> runOfficialHeyMuseLoop()
+                WakeEngineMode.CUSTOM_CHINESE_KWS -> runCustomSherpaKwsLoop()
+            }
         }
     }
 
     override fun stop() {
         running.set(false)
-        runCatching { workerThread?.join(600) }
+        runCatching { workerThread?.join(700) }
         workerThread = null
+        if (!isEnabled()) {
+            _liveStatus.value = "未开启"
+        }
     }
 
     /** 通话开始前立刻暂停并释放麦克风，避免与实时语音通话冲突。 */
     fun pauseForCall() {
         pausedForCall.set(true)
+        _liveStatus.value = "通话中自动暂停"
         stop()
     }
 
@@ -90,9 +158,12 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
     }
 
     @SuppressLint("MissingPermission")
-    private fun runLoop() {
+    private fun runOfficialHeyMuseLoop() {
         val detector = runCatching { WakeWordDetector(WakeSensitivity.DEFAULT) }
-            .onFailure { Log.e(TAG, "Failed to init WakeWordDetector: ${it.message}", it) }
+            .onFailure {
+                Log.e(TAG, "Failed to init WakeWordDetector: ${it.message}", it)
+                _liveStatus.value = "官方唤醒引擎初始化失败：${it.message}"
+            }
             .getOrNull() ?: run {
                 running.set(false)
                 return
@@ -107,7 +178,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         ).coerceAtLeast(frameShorts.size * 4)
 
         try {
-            Log.i(TAG, "Offline KWS listener started (Hey Muse)")
+            Log.i(TAG, "Offline KWS listener started (Official Hey Muse)")
             while (running.get()) {
                 val shouldListen = !isScreenOnOnly() || (powerManager?.isInteractive == true)
                 if (!shouldListen) {
@@ -116,6 +187,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                         recorder = null
                         detector.reset()
                     }
+                    _liveStatus.value = "已暂停（息屏省电中）"
                     Thread.sleep(600L)
                     continue
                 }
@@ -130,11 +202,13 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                     )
                     if (created.state != AudioRecord.STATE_INITIALIZED) {
                         created.release()
+                        _liveStatus.value = "麦克风被占用，等待重试..."
                         Thread.sleep(1000L)
                         continue
                     }
                     created.startRecording()
                     recorder = created
+                    _liveStatus.value = "监听中 · 对手机说「Hey Muse」"
                 }
 
                 val read = recorder.read(frameShorts, 0, frameShorts.size)
@@ -145,6 +219,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                         releaseRecorder(recorder)
                         recorder = null
                         running.set(false)
+                        _liveStatus.value = "已唤醒：Hey Muse"
                         callback?.invoke(WakeupEvent(source = "kws", keyword = "Hey Muse"))
                         break
                     }
@@ -160,6 +235,213 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun runCustomSherpaKwsLoop() {
+        val phrasesRaw = getCustomPhrases()
+        val prepared = prepareCustomKwsFiles(phrasesRaw)
+        if (prepared == null) {
+            _liveStatus.value = "自定义唤醒模型未就绪或唤醒词不含有效汉字"
+            running.set(false)
+            return
+        }
+        val (encoderPath, decoderPath, joinerPath, tokensPath, keywordsFilePath, displayLabels) = prepared
+
+        val spotter = runCatching {
+            val cfg = KeywordSpotterConfig(
+                featConfig = FeatureConfig(sampleRate = 16_000, featureDim = 80),
+                modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = encoderPath,
+                        decoder = decoderPath,
+                        joiner = joinerPath,
+                    ),
+                    tokens = tokensPath,
+                    numThreads = 2,
+                    debug = false,
+                    provider = "cpu",
+                ),
+                maxActivePaths = 4,
+                keywordsFile = keywordsFilePath,
+                keywordsScore = 1.5f,
+                keywordsThreshold = 0.25f,
+                numTrailingBlanks = 1,
+            )
+            KeywordSpotter(assetManager = null, config = cfg)
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to init sherpa-onnx KeywordSpotter: ${err.message}", err)
+            _liveStatus.value = "自定义唤醒引擎初始化失败：${err.message}"
+        }.getOrNull() ?: run {
+            running.set(false)
+            return
+        }
+
+        val stream = spotter.createStream()
+        var recorder: AudioRecord? = null
+        val frameShorts = ShortArray(1600) // 100ms @ 16kHz
+        val frameFloats = FloatArray(frameShorts.size)
+        val minBuf = AudioRecord.getMinBufferSize(
+            16_000,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(frameShorts.size * 4)
+
+        try {
+            Log.i(TAG, "Custom KWS listener started: labels=$displayLabels")
+            while (running.get()) {
+                val shouldListen = !isScreenOnOnly() || (powerManager?.isInteractive == true)
+                if (!shouldListen) {
+                    if (recorder != null) {
+                        releaseRecorder(recorder)
+                        recorder = null
+                        spotter.reset(stream)
+                    }
+                    _liveStatus.value = "已暂停（息屏省电中）"
+                    Thread.sleep(600L)
+                    continue
+                }
+
+                if (recorder == null) {
+                    val created = AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        16_000,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2,
+                    )
+                    if (created.state != AudioRecord.STATE_INITIALIZED) {
+                        created.release()
+                        _liveStatus.value = "麦克风被占用，等待重试..."
+                        Thread.sleep(1000L)
+                        continue
+                    }
+                    created.startRecording()
+                    recorder = created
+                    _liveStatus.value = "监听中 · 自定义词：$displayLabels"
+                }
+
+                val read = recorder.read(frameShorts, 0, frameShorts.size)
+                if (read > 0) {
+                    for (i in 0 until read) {
+                        frameFloats[i] = frameShorts[i] / 32768.0f
+                    }
+                    val slice = if (read == frameFloats.size) frameFloats else frameFloats.copyOf(read)
+                    stream.acceptWaveform(slice, 16_000)
+                    while (spotter.isReady(stream)) {
+                        spotter.decode(stream)
+                    }
+                    val kw = spotter.getResult(stream).keyword.trim()
+                    if (kw.isNotEmpty()) {
+                        Log.i(TAG, "Custom KWS wake-word triggered: $kw")
+                        spotter.reset(stream)
+                        releaseRecorder(recorder)
+                        recorder = null
+                        running.set(false)
+                        _liveStatus.value = "已唤醒：$kw"
+                        callback?.invoke(WakeupEvent(source = "custom_kws", keyword = kw))
+                        break
+                    }
+                }
+            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "Custom KWS loop stopped: ${err.message}")
+        } finally {
+            releaseRecorder(recorder)
+            runCatching { stream.release() }
+            runCatching { spotter.release() }
+            running.set(false)
+            Log.i(TAG, "Custom KWS listener stopped")
+        }
+    }
+
+    private data class PreparedKwsFiles(
+        val encoderPath: String,
+        val decoderPath: String,
+        val joinerPath: String,
+        val tokensPath: String,
+        val keywordsFilePath: String,
+        val displayLabels: String,
+    )
+
+    private fun prepareCustomKwsFiles(rawPhrases: String): PreparedKwsFiles? {
+        val encoderFile = File(kwsModelDir, "encoder.int8.onnx")
+        val decoderFile = File(kwsModelDir, "decoder.onnx")
+        val joinerFile = File(kwsModelDir, "joiner.int8.onnx")
+        val tokensFile = File(kwsModelDir, "tokens.txt")
+        val hanziMapFile = File(kwsModelDir, "hanzi_tokens.tsv")
+
+        val ok = ensureAssetCopied("models/kws/encoder.int8.onnx", encoderFile) &&
+            ensureAssetCopied("models/kws/decoder.onnx", decoderFile) &&
+            ensureAssetCopied("models/kws/joiner.int8.onnx", joinerFile) &&
+            ensureAssetCopied("models/kws/tokens.txt", tokensFile) &&
+            ensureAssetCopied("models/kws/hanzi_tokens.tsv", hanziMapFile)
+        if (!ok) {
+            Log.w(TAG, "Custom KWS model assets missing in assets/models/kws/")
+            return null
+        }
+
+        val charToTokens = HashMap<Char, String>(22_000)
+        hanziMapFile.forEachLine(Charsets.UTF_8) { line ->
+            val tab = line.indexOf('\t')
+            if (tab == 1 && line.length > 2) {
+                charToTokens[line[0]] = line.substring(2).trim()
+            }
+        }
+
+        val phrases = rawPhrases
+            .split('\n', ',', '，', ';', '；', '/', '|')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(8)
+
+        val keywordLines = mutableListOf<String>()
+        val acceptedLabels = mutableListOf<String>()
+        for (phrase in phrases) {
+            val tokenParts = mutableListOf<String>()
+            for (ch in phrase) {
+                val mapped = charToTokens[ch]
+                if (mapped != null) {
+                    tokenParts.add(mapped)
+                }
+            }
+            // 至少包含 2 个汉字音节以避免误唤醒
+            if (tokenParts.size >= 2) {
+                keywordLines.add("${tokenParts.joinToString(" ")} @$phrase")
+                acceptedLabels.add(phrase)
+            }
+        }
+
+        if (keywordLines.isEmpty()) {
+            Log.w(TAG, "No valid >=2-char Chinese wake phrases from input: $rawPhrases")
+            return null
+        }
+
+        val keywordsFile = File(kwsModelDir, "keywords_custom.txt")
+        keywordsFile.writeText(keywordLines.joinToString("\n") + "\n", Charsets.UTF_8)
+
+        return PreparedKwsFiles(
+            encoderPath = encoderFile.absolutePath,
+            decoderPath = decoderFile.absolutePath,
+            joinerPath = joinerFile.absolutePath,
+            tokensPath = tokensFile.absolutePath,
+            keywordsFilePath = keywordsFile.absolutePath,
+            displayLabels = acceptedLabels.joinToString(" / "),
+        )
+    }
+
+    private fun ensureAssetCopied(assetPath: String, target: File): Boolean {
+        if (target.exists() && target.length() > 0L) return true
+        return runCatching {
+            target.parentFile?.mkdirs()
+            appContext.assets.open(assetPath).use { input ->
+                FileOutputStream(target).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            target.exists() && target.length() > 0L
+        }.getOrDefault(false)
+    }
+
     private fun releaseRecorder(rec: AudioRecord?) {
         if (rec == null) return
         runCatching {
@@ -172,5 +454,11 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         private const val TAG = "OfflineKWS"
         const val PREF_KWS_ENABLED = "kws_hey_muse_enabled"
         const val PREF_KWS_SCREEN_ON_ONLY = "kws_screen_on_only"
+        const val PREF_KWS_ENGINE_MODE = "kws_engine_mode"
+        const val PREF_KWS_CUSTOM_PHRASES = "kws_custom_phrases"
+        const val DEFAULT_CUSTOM_PHRASE = "你好灵响"
+
+        private val _liveStatus = MutableStateFlow("未开启")
+        val liveStatus: StateFlow<String> = _liveStatus.asStateFlow()
     }
 }

@@ -48,7 +48,28 @@ class CallAudioRouter(context: Context) {
             am.mode = AudioManager.MODE_IN_COMMUNICATION
         }
         val preferred = if (isBluetoothAvailable()) CallAudioRoute.BLUETOOTH else CallAudioRoute.SPEAKER
-        return setRoute(preferred)
+        val applied = setRoute(preferred)
+        logAudioDiagnostics("startCallAudio(preferred=$preferred, applied=$applied)")
+        return applied
+    }
+
+    /** 输出当前通信音频路由、设备列表与通话音量诊断信息，便于真机排查无声问题。 */
+    fun logAudioDiagnostics(stage: String) {
+        val am = audioManager ?: return
+        runCatching {
+            val mode = am.mode
+            val voiceVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val voiceMax = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val commDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val active = am.communicationDevice
+                val avail = am.availableCommunicationDevices.joinToString { "${it.type}:${it.productName}" }
+                "active=${active?.type}:${active?.productName} avail=[$avail]"
+            } else {
+                "scoOn=${am.isBluetoothScoOn} spkOn=${am.isSpeakerphoneOn}"
+            }
+            Log.i(TAG, "[$stage] mode=$mode route=$currentRoute voiceVol=$voiceVol/$voiceMax musicVol=$musicVol $commDesc")
+        }
     }
 
     /** 检查当前是否存在可用的蓝牙通话耳机（SCO 或 BLE Audio）。 */
@@ -67,9 +88,10 @@ class CallAudioRouter(context: Context) {
      */
     fun reapplyCurrentRoute(): CallAudioRoute {
         val am = audioManager ?: return currentRoute
+        val modeOk = am.mode == AudioManager.MODE_IN_COMMUNICATION
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val active = am.communicationDevice
-            val matches = when (currentRoute) {
+            val matches = modeOk && when (currentRoute) {
                 CallAudioRoute.BLUETOOTH -> active != null && isBluetoothDevice(active)
                 CallAudioRoute.SPEAKER -> active?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
                 CallAudioRoute.EARPIECE -> active?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
@@ -77,7 +99,9 @@ class CallAudioRouter(context: Context) {
             if (matches) {
                 return currentRoute
             }
-            Log.i(TAG, "Audio route drifted (active=${active?.type}, expected=$currentRoute), reapplying...")
+            Log.i(TAG, "Audio route/mode drifted (mode=${am.mode}, active=${active?.type}, expected=$currentRoute), reapplying...")
+        } else if (!modeOk) {
+            Log.i(TAG, "Audio mode drifted (mode=${am.mode}), reapplying...")
         }
         return setRoute(currentRoute)
     }

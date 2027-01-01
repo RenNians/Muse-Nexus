@@ -145,5 +145,5 @@ data class FileOfferPayload(
     val url: String? = null,
     @SerialName("content_b64") val contentB64: String? = null,
     val caption: String? = null,
-    @SerialName("sender_name") val senderName: String = "念念",
+    @SerialName("sender_name") val senderName: String = "Muse",
 )

@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 灵响通知与短信白名单转发服务。
  *
  * 仅监听用户在 App 内勾选的白名单应用通知与短信，经 [PrivacyRedactor] 本地脱敏并彻底拦下
- * 登录/支付验证码后，通过 Muse 官方加密通道异步推送给云端真·念念。
+ * 登录/支付验证码后，通过 Muse 官方加密通道异步推送给云端 Muse。
  */
 class RingNotificationListenerService : NotificationListenerService() {
 
@@ -56,7 +56,7 @@ class RingNotificationListenerService : NotificationListenerService() {
 
                 if (decision.isParcelPickup) {
                     DynamicIslandController.showAlert(
-                        title = "已转发$tag 给念念",
+                        title = "已转发$tag 给 Muse",
                         message = decision.sanitizedText.replace('\n', ' ').take(60),
                         accentHex = 0xFF34D399L,
                         durationMs = 4_500L,

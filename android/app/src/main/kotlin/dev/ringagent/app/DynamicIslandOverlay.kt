@@ -165,10 +165,10 @@ class DynamicIslandOverlay(
                         shrinkWindowJob?.cancel()
                         applyWindowBounds(expanded = true)
                     } else {
-                        // 收起时先让内部果冻回弹动画丝滑播完，再一次性缩回紧凑窗口以透传两侧触摸
+                        // 收起时等单弹簧果冻动画彻底落稳（320ms）后，再一次性缩回紧凑窗口透传两侧触摸
                         shrinkWindowJob?.cancel()
                         shrinkWindowJob = scope.launch {
-                            delay(240L)
+                            delay(320L)
                             val latest = DynamicIslandController.state.value
                             if (latest !is DynamicIslandState.Hidden && !isStateExpanded(latest)) {
                                 applyWindowBounds(expanded = false)
@@ -284,11 +284,13 @@ class DynamicIslandOverlay(
                             onToggleExpand = {
                                 val nextExpand = !isStateExpanded(DynamicIslandController.state.value)
                                 if (nextExpand) {
-                                    // 点击同一帧立即预扩窗口，消除任何等待帧延迟
+                                    // 先一次性预扩透明窗口，下一帧再启动单弹簧果冻展开，避免 WMS 重排首帧抖动
                                     shrinkWindowJob?.cancel()
                                     applyWindowBounds(expanded = true)
+                                    mainHandler.post { DynamicIslandController.toggleExpanded() }
+                                } else {
+                                    DynamicIslandController.toggleExpanded()
                                 }
-                                DynamicIslandController.toggleExpanded()
                             },
                             onReturnToCall = {
                                 if ((state as? DynamicIslandState.CallActive)?.isDemo == true) {
@@ -437,11 +439,12 @@ private fun DynamicIslandSurface(
         is DynamicIslandState.Hidden -> 112.dp
     }
 
+    // 单组协调果冻物理弹簧（阻尼 0.68 / 刚度 600）：快速弹开且仅做一次轻微果冻回弹，彻底消除高频抽搐
     val animatedWidth by animateDpAsState(
         targetValue = targetWidth,
         animationSpec = spring(
-            dampingRatio = 0.56f,
-            stiffness = 1350f,
+            dampingRatio = 0.68f,
+            stiffness = 600f,
         ),
         label = "islandWidth",
     )
@@ -449,49 +452,11 @@ private fun DynamicIslandSurface(
     val cornerRadius by animateDpAsState(
         targetValue = if (isExpanded) 22.dp else 15.dp,
         animationSpec = spring(
-            dampingRatio = 0.62f,
-            stiffness = 1200f,
+            dampingRatio = 0.72f,
+            stiffness = 600f,
         ),
         label = "islandCorner",
     )
-
-    // 高刚度低阻尼果冻 DuangDuang 弹跳微形变（纯 GPU graphicsLayer 渲染，120fps 瞬间弹开回弹）
-    val jellyScaleX = remember { Animatable(1f) }
-    val jellyScaleY = remember { Animatable(1f) }
-    var initializedExpand by remember { mutableStateOf(false) }
-    LaunchedEffect(isExpanded) {
-        if (!initializedExpand) {
-            initializedExpand = true
-            return@LaunchedEffect
-        }
-        if (isExpanded) {
-            jellyScaleX.snapTo(0.86f)
-            jellyScaleY.snapTo(0.78f)
-            launch {
-                jellyScaleX.animateTo(
-                    targetValue = 1f,
-                    animationSpec = spring(dampingRatio = 0.44f, stiffness = 1280f),
-                )
-            }
-            jellyScaleY.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.42f, stiffness = 1180f),
-            )
-        } else {
-            jellyScaleX.snapTo(1.07f)
-            jellyScaleY.snapTo(0.88f)
-            launch {
-                jellyScaleX.animateTo(
-                    targetValue = 1f,
-                    animationSpec = spring(dampingRatio = 0.48f, stiffness = 1380f),
-                )
-            }
-            jellyScaleY.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.50f, stiffness = 1380f),
-            )
-        }
-    }
 
     // 填满固定尺寸的透明 Window Surface，顶部水平居中；展开态点击卡片外透明区域立刻收起
     Box(
@@ -543,11 +508,6 @@ private fun DynamicIslandSurface(
             Box(
                 modifier = Modifier
                     .width(animatedWidth)
-                    .graphicsLayer {
-                        scaleX = jellyScaleX.value
-                        scaleY = jellyScaleY.value
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                    }
                     .shadow(
                         elevation = if (isExpanded) 12.dp else 4.dp,
                         shape = shape,
@@ -563,19 +523,19 @@ private fun DynamicIslandSurface(
                     )
                     .animateContentSize(
                         animationSpec = spring(
-                            dampingRatio = 0.56f,
-                            stiffness = 1350f,
+                            dampingRatio = 0.74f,
+                            stiffness = 620f,
                         ),
                         alignment = Alignment.TopCenter,
                     )
                     .then(wholeClickModifier),
             ) {
-                // 仅做极速淡入淡出切换，尺寸与果冻弹性完全由外层固定画布内的纯 GPU 弹簧控制
+                // 轻量淡入淡出切换，与外层单组果冻弹簧完全协同、无冲突震荡
                 AnimatedContent(
                     targetState = state,
                     contentAlignment = Alignment.TopCenter,
                     transitionSpec = {
-                        fadeIn(tween(75)) togetherWith fadeOut(tween(45))
+                        fadeIn(tween(110)) togetherWith fadeOut(tween(65))
                     },
                     contentKey = {
                         when (it) {

@@ -5,9 +5,11 @@ import dev.ringagent.app.ChatUiMessage
 import dev.ringagent.app.FileTransferSettings
 import dev.ringagent.app.LocalVoiceprintStatus
 import dev.ringagent.app.MuseSdkUiState
+import dev.ringagent.app.WakeEngineMode
 import dev.ringagent.app.WhitelistAppPreset
 import dev.ringagent.call.RingAppearanceConfig
 import dev.ringagent.network.ConnectionState
+import dev.ringagent.root.RootGuardRule
 import dev.ringagent.root.RootStatus
 
 /** 方案 B 底部三标签主导航。 */
@@ -36,6 +38,7 @@ data class RingAppUiState(
     val museUi: MuseSdkUiState,
     val chatMessages: List<ChatUiMessage>,
     val pendingChatCount: Int,
+    val isCloudTyping: Boolean,
     val isRecordingChatVoice: Boolean,
     val chatVoiceDurationSec: Float,
     val chatVoiceHint: String,
@@ -51,7 +54,11 @@ data class RingAppUiState(
     val notifStats: Pair<Int, Int>,
     val kwsEnabled: Boolean,
     val kwsScreenOnOnly: Boolean,
+    val kwsEngineMode: WakeEngineMode,
+    val kwsCustomPhrases: String,
+    val kwsLiveStatus: String,
     val rootStatus: RootStatus?,
+    val rootRuleStates: Map<RootGuardRule, Boolean>,
     val rootActionMsg: String,
     val rootRunning: Boolean,
     val rootForceUnmute: Boolean,
@@ -69,7 +76,7 @@ data class RingAppUiState(
 
 /** 全应用交互回调集合。 */
 data class RingAppActions(
-    val onSendChatMessage: (String) -> Unit,
+    val onSendChatMessage: (String, ChatUiMessage?) -> Unit,
     val onStartChatVoiceRecord: () -> Unit,
     val onStopAndSendChatVoice: () -> Unit,
     val onCancelChatVoiceRecord: () -> Unit,
@@ -96,7 +103,11 @@ data class RingAppActions(
     val onToggleNotifPreset: (WhitelistAppPreset, Boolean) -> Unit,
     val onToggleKws: (Boolean) -> Unit,
     val onToggleKwsScreenOnOnly: (Boolean) -> Unit,
+    val onChangeKwsEngineMode: (WakeEngineMode) -> Unit,
+    val onSaveKwsCustomPhrases: (String) -> Unit,
     val onApplyRootGuard: () -> Unit,
+    val onToggleRootRule: (RootGuardRule, Boolean) -> Unit,
+    val onRefreshRootRules: () -> Unit,
     val onToggleRootForceUnmute: (Boolean) -> Unit,
     val onMuseSdkTokenInputChange: (String) -> Unit,
     val onSaveMuseSdkToken: () -> Unit,

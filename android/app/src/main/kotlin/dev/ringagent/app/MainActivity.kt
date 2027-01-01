@@ -32,6 +32,7 @@ import dev.ringagent.app.ui.RingAppActions
 import dev.ringagent.app.ui.RingAppShell
 import dev.ringagent.app.ui.RingAppUiState
 import dev.ringagent.root.RootGuardManager
+import dev.ringagent.root.RootGuardRule
 import dev.ringagent.root.RootStatus
 import kotlinx.coroutines.launch
 import java.io.File
@@ -153,6 +154,8 @@ class MainActivity : ComponentActivity() {
                 val connectionState by RingAgentForegroundService.connectionState.collectAsState()
                 val museCallActive by RingAgentForegroundService.museCallActive.collectAsState()
                 val museUi by museController.uiState.collectAsState()
+                val isCloudTyping by museController.cloudTyping.collectAsState()
+                val kwsLiveStatus by OfflineWakeWordController.liveStatus.collectAsState()
                 val chatMessages by RingChatAndFeedStore.messages.collectAsState()
                 val feedItems by RingChatAndFeedStore.feed.collectAsState()
                 val playingTtsMessageId by ChatVoicePlayer.playingMessageId.collectAsState()
@@ -181,7 +184,10 @@ class MainActivity : ComponentActivity() {
                 var notifStats by remember { mutableStateOf(NotificationForwardingStore.getStats(this)) }
                 var kwsEnabled by remember { mutableStateOf(wakeWordController.isEnabled()) }
                 var kwsScreenOnOnly by remember { mutableStateOf(wakeWordController.isScreenOnOnly()) }
+                var kwsEngineMode by remember { mutableStateOf(wakeWordController.getEngineMode()) }
+                var kwsCustomPhrases by remember { mutableStateOf(wakeWordController.getCustomPhrases()) }
                 var rootStatus by remember { mutableStateOf<RootStatus?>(null) }
+                var rootRuleStates by remember { mutableStateOf<Map<RootGuardRule, Boolean>>(emptyMap()) }
                 var rootActionMsg by remember { mutableStateOf("") }
                 var rootRunning by remember { mutableStateOf(false) }
                 var rootForceUnmute by remember { mutableStateOf(RootGuardManager.isForceUnmuteAlarmEnabled(this)) }
@@ -239,6 +245,18 @@ class MainActivity : ComponentActivity() {
                     ContextCompat.startForegroundService(this, intent)
                 }
 
+                val notifComponent = "$packageName/${RingNotificationListenerService::class.java.name}"
+
+                fun refreshRootRulesState() {
+                    scope.launch {
+                        val st = RootGuardManager.checkRootStatus()
+                        rootStatus = st
+                        if (st.available) {
+                            rootRuleStates = RootGuardManager.inspectRuleStates(packageName, notifComponent)
+                        }
+                    }
+                }
+
                 LaunchedEffect(Unit) {
                     refreshLocalVoiceprintStatus()
                     museController.refreshState()
@@ -252,7 +270,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         ensureCoreServiceRunning()
                     }
-                    rootStatus = RootGuardManager.checkRootStatus()
+                    refreshRootRulesState()
                 }
 
                 val uiState = RingAppUiState(
@@ -263,6 +281,7 @@ class MainActivity : ComponentActivity() {
                     museUi = museUi,
                     chatMessages = chatMessages,
                     pendingChatCount = pendingChatCount,
+                    isCloudTyping = isCloudTyping,
                     isRecordingChatVoice = isRecordingChatVoice,
                     chatVoiceDurationSec = chatVoiceDurationSec,
                     chatVoiceHint = chatVoiceHint,
@@ -278,7 +297,11 @@ class MainActivity : ComponentActivity() {
                     notifStats = notifStats,
                     kwsEnabled = kwsEnabled,
                     kwsScreenOnOnly = kwsScreenOnOnly,
+                    kwsEngineMode = kwsEngineMode,
+                    kwsCustomPhrases = kwsCustomPhrases,
+                    kwsLiveStatus = kwsLiveStatus,
                     rootStatus = rootStatus,
+                    rootRuleStates = rootRuleStates,
                     rootActionMsg = rootActionMsg,
                     rootRunning = rootRunning,
                     rootForceUnmute = rootForceUnmute,
@@ -294,88 +317,69 @@ class MainActivity : ComponentActivity() {
                     recordingSec = recordingSec,
                 )
 
-                fun playOrSynthesizeTts(messageId: String, text: String, existingPath: String?) {
-                    val cached = existingPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                fun playOrSynthesizeTts(msg: ChatUiMessage) {
+                    val cached = msg.ttsAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
                     if (cached != null) {
-                        ChatVoicePlayer.playFile(messageId, cached) { err -> chatVoiceHint = err }
+                        ChatVoicePlayer.playFile(msg.id, cached) { err -> chatVoiceHint = err }
                         return
                     }
-                    if (loadingTtsMessageId == messageId) return
-                    loadingTtsMessageId = messageId
+                    val cloudId = msg.cloudMessageId
+                    if (cloudId.isNullOrBlank()) {
+                        chatVoiceHint = "该历史消息无云端语音 ID，新回复支持官方原声朗读"
+                        return
+                    }
+                    if (loadingTtsMessageId == msg.id) return
+                    loadingTtsMessageId = msg.id
                     chatVoiceHint = ""
                     scope.launch {
-                        val outFile = File(File(cacheDir, "tts"), "$messageId.mp3")
-                        museController.synthesizeReplySpeech(text, outFile)
+                        val outFile = File(File(cacheDir, "tts"), "${msg.id}.mp3")
+                        museController.synthesizeReplySpeech(cloudId, outFile)
                             .onSuccess { file ->
-                                RingChatAndFeedStore.attachTtsAudio(messageId, file.absolutePath)
-                                ChatVoicePlayer.playFile(messageId, file) { err -> chatVoiceHint = err }
+                                val dur = ChatVoicePlayer.readAudioDurationSec(file)
+                                RingChatAndFeedStore.attachTtsAudio(msg.id, file.absolutePath, dur, asVoiceBubble = msg.isVoiceMessage)
+                                ChatVoicePlayer.playFile(msg.id, file) { err -> chatVoiceHint = err }
                             }
                             .onFailure { err ->
-                                chatVoiceHint = err.message ?: "语音合成失败"
+                                chatVoiceHint = err.message ?: "语音拉取失败"
                             }
-                        if (loadingTtsMessageId == messageId) {
+                        if (loadingTtsMessageId == msg.id) {
                             loadingTtsMessageId = null
                         }
                     }
                 }
 
                 val actions = RingAppActions(
-                    onSendChatMessage = { text ->
-                        // 支持连续发送多条消息：每条消息独立异步走官方通道，不锁死输入框
+                    onSendChatMessage = { text, replyTo ->
+                        // 非阻塞多条连发：消息即时入列发送至云端同一会话，不再每条插假占位框，
+                        // 回复由常驻 /chat/subscribe 流式推送，完整支持连发 2 条/多条一起阅读。
                         val now = System.currentTimeMillis()
                         val rand = (100..999).random()
                         chatVoiceHint = ""
+                        val assistantLabel = museUi.museName?.ifBlank { "Muse" } ?: "Muse"
+                        val quotedSender = replyTo?.let { if (it.role == ChatRole.USER) "我" else assistantLabel }
+                        val quotedPreview = replyTo?.text?.replace('\n', ' ')?.take(90)
                         RingChatAndFeedStore.appendMessage(
                             ChatUiMessage(
                                 id = "u_${now}_$rand",
                                 role = ChatRole.USER,
                                 text = text,
                                 timestampMs = now,
+                                replyToId = replyTo?.id,
+                                replyToSender = quotedSender,
+                                replyToPreview = quotedPreview,
                             )
                         )
-                        val replyId = "a_${now}_$rand"
-                        RingChatAndFeedStore.appendMessage(
-                            ChatUiMessage(
-                                id = replyId,
-                                role = ChatRole.ASSISTANT,
-                                text = "",
-                                timestampMs = now + 1,
-                                streaming = true,
-                            )
-                        )
+                        val wireText = if (replyTo != null && !quotedPreview.isNullOrBlank()) {
+                            "[引用回复 ${quotedSender ?: "消息"}：「$quotedPreview」]\n$text"
+                        } else {
+                            text
+                        }
                         pendingChatCount += 1
                         scope.launch {
-                            val res = museController.sendTextChatToMuse(
-                                messageText = text,
-                                onPartialReply = { partial ->
-                                    RingChatAndFeedStore.updateMessage(
-                                        id = replyId,
-                                        text = partial,
-                                        streaming = true,
-                                    )
-                                },
-                            )
-                            res.onSuccess { reply ->
-                                RingChatAndFeedStore.updateMessage(
-                                    id = replyId,
-                                    text = reply,
-                                    streaming = false,
-                                )
-                                if (!isInForeground) {
-                                    DynamicIslandController.showAlert(
-                                        title = "${museUi.museName ?: "Muse"} 回复了消息",
-                                        message = reply,
-                                        accentHex = 0xFF0A84FFL,
-                                        actionLabel = "打开对话",
-                                    )
+                            museController.sendTextChatNonBlocking(wireText)
+                                .onFailure { err ->
+                                    chatVoiceHint = err.message ?: "发送失败，请检查网络或配对状态"
                                 }
-                            }.onFailure { err ->
-                                RingChatAndFeedStore.updateMessage(
-                                    id = replyId,
-                                    text = err.message ?: "发送失败，请检查网络或配对状态",
-                                    streaming = false,
-                                )
-                            }
                             pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
                         }
                     },
@@ -416,43 +420,12 @@ class MainActivity : ComponentActivity() {
                                 voiceDurationSec = durationSec,
                             )
                         )
-                        val replyId = "av_${now}_$rand"
-                        RingChatAndFeedStore.appendMessage(
-                            ChatUiMessage(
-                                id = replyId,
-                                role = ChatRole.ASSISTANT,
-                                text = "",
-                                timestampMs = now + 1,
-                                streaming = true,
-                            )
-                        )
                         pendingChatCount += 1
                         scope.launch {
-                            val res = museController.sendVoiceChatToMuse(
-                                wavBytes = wavBytes,
-                                onPartialReply = { partial ->
-                                    RingChatAndFeedStore.updateMessage(
-                                        id = replyId,
-                                        text = partial,
-                                        streaming = true,
-                                    )
-                                },
-                            )
-                            res.onSuccess { reply ->
-                                RingChatAndFeedStore.updateMessage(
-                                    id = replyId,
-                                    text = reply,
-                                    streaming = false,
-                                )
-                                // 用语音发送消息后，自动用官方原声播报云端回复
-                                playOrSynthesizeTts(replyId, reply, null)
-                            }.onFailure { err ->
-                                RingChatAndFeedStore.updateMessage(
-                                    id = replyId,
-                                    text = err.message ?: "语音发送失败，请检查网络或配对状态",
-                                    streaming = false,
-                                )
-                            }
+                            museController.sendVoiceChatNonBlocking(wavBytes)
+                                .onFailure { err ->
+                                    chatVoiceHint = err.message ?: "语音发送失败，请检查网络或配对状态"
+                                }
                             pendingChatCount = (pendingChatCount - 1).coerceAtLeast(0)
                         }
                     },
@@ -462,7 +435,7 @@ class MainActivity : ComponentActivity() {
                         chatVoiceDurationSec = 0f
                     },
                     onPlayMessageTts = { msg ->
-                        playOrSynthesizeTts(msg.id, msg.text, msg.ttsAudioPath)
+                        playOrSynthesizeTts(msg)
                     },
                     onClearChat = {
                         ChatVoicePlayer.stop()
@@ -557,21 +530,70 @@ class MainActivity : ComponentActivity() {
                         kwsScreenOnOnly = screenOnOnly
                         wakeWordController.setScreenOnOnly(screenOnOnly)
                     },
+                    onChangeKwsEngineMode = { mode ->
+                        kwsEngineMode = mode
+                        wakeWordController.setEngineMode(mode)
+                        if (kwsEnabled) {
+                            ContextCompat.startForegroundService(
+                                this,
+                                Intent(this, RingAgentForegroundService::class.java).apply {
+                                    action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                                },
+                            )
+                        }
+                    },
+                    onSaveKwsCustomPhrases = { phrases ->
+                        val cleaned = phrases.trim().ifBlank { OfflineWakeWordController.DEFAULT_CUSTOM_PHRASE }
+                        kwsCustomPhrases = cleaned
+                        wakeWordController.setCustomPhrases(cleaned)
+                        if (kwsEnabled && kwsEngineMode == WakeEngineMode.CUSTOM_CHINESE_KWS) {
+                            ContextCompat.startForegroundService(
+                                this,
+                                Intent(this, RingAgentForegroundService::class.java).apply {
+                                    action = RingAgentForegroundService.ACTION_SYNC_WAKEWORD
+                                },
+                            )
+                        }
+                    },
                     onApplyRootGuard = {
                         scope.launch {
                             rootRunning = true
-                            rootActionMsg = "正在通过 KernelSU / Root 下发满血守护规则..."
+                            rootActionMsg = "正在通过 KernelSU / Root 下发全部 7 项守护规则..."
                             val report = RootGuardManager.applyFullBloodGuard(
                                 packageName = packageName,
-                                notifListenerComponent = "$packageName/${RingNotificationListenerService::class.java.name}",
+                                notifListenerComponent = notifComponent,
                             )
                             rootActionMsg = report.summary
+                            rootRuleStates = RootGuardManager.inspectRuleStates(packageName, notifComponent)
                             hasOverlayPermission = Settings.canDrawOverlays(this@MainActivity)
                             hasNotificationListenerPermission = NotificationManagerCompat
                                 .getEnabledListenerPackages(this@MainActivity)
                                 .contains(packageName)
                             rootRunning = false
                         }
+                    },
+                    onToggleRootRule = { rule, enabled ->
+                        scope.launch {
+                            rootRunning = true
+                            rootActionMsg = "${if (enabled) "正在开启" else "正在撤销"}「${rule.title}」..."
+                            RootGuardManager.setRuleEnabled(rule, enabled, packageName, notifComponent)
+                                .onSuccess {
+                                    rootActionMsg = "已${if (enabled) "开启" else "撤销"}「${rule.title}」"
+                                }
+                                .onFailure { err ->
+                                    rootActionMsg = err.message ?: "操作失败"
+                                }
+                            rootRuleStates = RootGuardManager.inspectRuleStates(packageName, notifComponent)
+                            hasOverlayPermission = Settings.canDrawOverlays(this@MainActivity)
+                            hasNotificationListenerPermission = NotificationManagerCompat
+                                .getEnabledListenerPackages(this@MainActivity)
+                                .contains(packageName)
+                            rootRunning = false
+                        }
+                    },
+                    onRefreshRootRules = {
+                        rootActionMsg = "已刷新各项系统实时状态"
+                        refreshRootRulesState()
                     },
                     onToggleRootForceUnmute = { enabled ->
                         rootForceUnmute = enabled
@@ -692,6 +714,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        isActivityInForeground = true
         val prevOverlay = hasOverlayPermission
         hasOverlayPermission = Settings.canDrawOverlays(this)
         hasNotificationListenerPermission = NotificationManagerCompat
@@ -719,6 +742,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         isInForeground = false
+        isActivityInForeground = false
         super.onPause()
     }
 
@@ -727,5 +751,10 @@ class MainActivity : ComponentActivity() {
         chatVoiceRecorder.cancel()
         ChatVoicePlayer.stop()
         super.onDestroy()
+    }
+
+    companion object {
+        @Volatile
+        var isActivityInForeground: Boolean = false
     }
 }

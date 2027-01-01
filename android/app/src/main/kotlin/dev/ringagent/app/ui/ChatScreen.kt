@@ -1,18 +1,22 @@
 package dev.ringagent.app.ui
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -38,15 +43,20 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,15 +70,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.ChatRole
@@ -81,17 +98,17 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
- * 简洁克制的「对话」主页面（BETA 0.4 完整通讯体验版）。
+ * 简洁克制的「对话」主页面（v0.6 IM 级通讯体验版）。
  *
- * 新增与修复亮点：
- * 1. Markdown 原生渲染（标题、加粗、斜体、列表、行内代码与可复制代码块）；
- * 2. 支持连续发送多条消息，不因云端正在生成而锁死输入框；
- * 3. 回车/输入法发送键直接发送，旁置轻量换行键支持多行输入；
- * 4. 聊天框双向语音：左侧一键录语音发送给云端 Muse，助手每条回复均可点击播放官方原声语音；
- * 5. 默认定位至最新消息 + 离开底部时自动淡出「回到底部」悬浮按钮（到达底部自动隐藏）；
- * 6. 键盘弹起时由外层 Shell 自动收起底栏，输入框严丝合缝贴紧键盘无多余空隙。
+ * 核心体验修复与升级：
+ * 1. 采用 IM 工业标准 `LazyColumn(reverseLayout = true)`，最新一条消息固定锚定 index=0 最底像素，
+ *    彻底根除“进入不显示最新一条 / 分批跳动 / 点回到底部滚不到底”顽疾；
+ * 2. 支持任意消息**左滑快捷引用**与**长按菜单（回复 / 复制 / 官方原声朗读）**，气泡顶部展示可点击跳回的引用块；
+ * 3. 接入常驻 `/chat/subscribe` 与非阻塞连续发送，支持连发多条消息由云端 Muse 原生合并阅读；
+ * 4. 去除每条文字气泡下常驻的语音播放按钮，仅将真正的语音消息渲染为简洁声波气泡。
  */
 @Composable
 fun ChatScreen(
@@ -102,49 +119,53 @@ fun ChatScreen(
 ) {
     val theme = LocalRingTheme.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = (ui.chatMessages.size - 1).coerceAtLeast(0),
-    )
+    val clipboard = LocalClipboardManager.current
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = 0)
+
     var draftText by rememberSaveable { mutableStateOf("") }
-    var hasInitializedScroll by remember { mutableStateOf(false) }
+    var replyTarget by remember { mutableStateOf<ChatUiMessage?>(null) }
 
     val museOnline = ui.museUi.connectedVmId != null
     val bridgeOnline = ui.connectionState == ConnectionState.CONNECTED_AUTHED
     val displayName = ui.museUi.museName?.ifBlank { "Muse" } ?: "Muse"
 
-    // 自动检测列表是否处于底部附近；仅当用户向上翻阅历史记录时才显示「回到底部」按钮
+    // 反序供 reverseLayout=true 使用：index=0 永远是最新一条消息的底部
+    val reversedMessages = remember(ui.chatMessages) { ui.chatMessages.asReversed() }
+
     val isAtBottom by remember {
         derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            if (total <= 1) return@derivedStateOf true
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= total - 2
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 90
         }
     }
     val showScrollToBottom by remember {
-        derivedStateOf { ui.chatMessages.size > 2 && !isAtBottom }
+        derivedStateOf { reversedMessages.size > 1 && !isAtBottom }
     }
 
-    // 首次进入直接定位到最底最新消息；后续仅在用户处于底部附近时自动平滑跟滚
-    LaunchedEffect(ui.chatMessages.size, ui.chatMessages.lastOrNull()?.text?.length) {
-        val lastIdx = ui.chatMessages.lastIndex
-        if (lastIdx < 0) return@LaunchedEffect
-        if (!hasInitializedScroll) {
-            listState.scrollToItem(lastIdx)
-            hasInitializedScroll = true
-        } else if (isAtBottom) {
-            listState.animateScrollToItem(lastIdx)
+    // 仅当用户本来就停在底部时，新消息到达自动保持严丝合缝贴底
+    LaunchedEffect(reversedMessages.firstOrNull()?.id, reversedMessages.firstOrNull()?.text?.length) {
+        if (reversedMessages.isNotEmpty() && isAtBottom) {
+            listState.scrollToItem(0, 0)
         }
     }
 
     fun submitDraft() {
         val content = draftText.trim()
         if (content.isNotEmpty()) {
+            val quoted = replyTarget
             draftText = ""
-            actions.onSendChatMessage(content)
+            replyTarget = null
+            actions.onSendChatMessage(content, quoted)
             scope.launch {
-                val target = ui.chatMessages.size
-                if (target > 0) listState.animateScrollToItem(target)
+                listState.animateScrollToItem(0, 0)
+            }
+        }
+    }
+
+    fun jumpToMessageById(targetId: String) {
+        val idx = reversedMessages.indexOfFirst { it.id == targetId || it.cloudMessageId == targetId }
+        if (idx >= 0) {
+            scope.launch {
+                listState.animateScrollToItem(idx)
             }
         }
     }
@@ -157,7 +178,7 @@ fun ChatScreen(
             bridgeOnline = bridgeOnline,
             isPaired = ui.museUi.isPaired,
             callActive = ui.museCallActive,
-            pendingCount = ui.pendingChatCount,
+            isCloudTyping = ui.isCloudTyping || ui.pendingChatCount > 0,
             onCallClick = actions.onStartMuseDirectCall,
             onHeaderClick = onJumpToConnectionSettings,
         )
@@ -201,7 +222,7 @@ fun ChatScreen(
             }
         }
 
-        // 2. 消息流 + 自动显隐的「跳至最新消息」悬浮按钮
+        // 2. reverseLayout=true 消息流（首帧即钉死在最新一条消息底部，零分批跳动）
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -209,26 +230,34 @@ fun ChatScreen(
         ) {
             LazyColumn(
                 state = listState,
+                reverseLayout = true,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom),
             ) {
-                items(ui.chatMessages, key = { it.id }) { msg ->
+                items(reversedMessages, key = { it.id }) { msg ->
                     ChatBubbleRow(
                         message = msg,
                         assistantName = displayName,
                         isPlayingTts = ui.playingTtsMessageId == msg.id,
                         isLoadingTts = ui.loadingTtsMessageId == msg.id,
-                        onPlayTts = { actions.onPlayMessageTts(msg) },
+                        onPlayVoice = { actions.onPlayMessageTts(msg) },
+                        onReply = { replyTarget = msg },
+                        onCopy = {
+                            if (msg.text.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(msg.text))
+                            }
+                        },
+                        onClickQuote = { qid -> jumpToMessageById(qid) },
                     )
                 }
             }
 
-            // 自动检测显隐的「回到底部」悬浮按钮（平时隐藏，仅在离开底部时平滑淡出）
+            // 自动检测显隐的「回到底部」悬浮按钮（点一下 100% 精准落回 index=0 最底像素）
             androidx.compose.animation.AnimatedVisibility(
                 visible = showScrollToBottom,
-                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)),
-                exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150)),
+                enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.85f, animationSpec = tween(160)),
+                exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.85f, animationSpec = tween(140)),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = 12.dp),
@@ -242,8 +271,7 @@ fun ChatScreen(
                         .border(0.6.dp, theme.divider, CircleShape)
                         .bouncyClick {
                             scope.launch {
-                                val last = ui.chatMessages.lastIndex
-                                if (last >= 0) listState.animateScrollToItem(last)
+                                listState.animateScrollToItem(0, 0)
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -258,7 +286,7 @@ fun ChatScreen(
             }
         }
 
-        // 录音状态错误或提示条
+        // 录音或语音提示条
         if (ui.chatVoiceHint.isNotBlank()) {
             Text(
                 text = ui.chatVoiceHint,
@@ -268,7 +296,27 @@ fun ChatScreen(
             )
         }
 
-        // 3. 紧贴底栏/键盘上沿的清爽输入栏（支持语音条录音、回车直接发送、轻量换行、连发不锁死）
+        // 3. 选中引用回复时，在输入框正上方平滑展示紧凑引用预览条
+        AnimatedVisibility(
+            visible = replyTarget != null,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(110)),
+        ) {
+            val target = replyTarget
+            if (target != null) {
+                ReplyPreviewStrip(
+                    sender = if (target.role == ChatRole.USER) "我" else displayName,
+                    preview = if (target.isVoiceMessage || target.voiceDurationSec != null) {
+                        "[语音消息 ${target.voiceDurationSec ?: 1}\"] ${target.text}".trim()
+                    } else {
+                        target.text
+                    },
+                    onCancel = { replyTarget = null },
+                )
+            }
+        }
+
+        // 4. 紧贴底栏/键盘上沿的清爽输入栏（支持语音条录音、回车直接发送、轻量换行、连发不锁死）
         ChatComposerBar(
             value = draftText,
             isRecordingVoice = ui.isRecordingChatVoice,
@@ -287,27 +335,83 @@ fun ChatScreen(
 }
 
 @Composable
+private fun ReplyPreviewStrip(
+    sender: String,
+    preview: String,
+    onCancel: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val bgAlpha = if (theme.appearance.hasWallpaper) 0.88f else 0.96f
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(theme.navBarBg.copy(alpha = bgAlpha))
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(28.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(theme.accentPrimary),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "回复 $sender",
+                color = theme.accentPrimary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                text = preview.replace('\n', ' '),
+                color = theme.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "取消引用",
+                tint = theme.textMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChatTopNavigationBar(
     name: String,
     museOnline: Boolean,
     bridgeOnline: Boolean,
     isPaired: Boolean,
     callActive: Boolean,
-    pendingCount: Int,
+    isCloudTyping: Boolean,
     onCallClick: () -> Unit,
     onHeaderClick: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
     val statusText = when {
         callActive -> "语音通话中"
-        pendingCount > 0 -> "正在回复中..."
-        museOnline && bridgeOnline -> "在线 · 官方通道与桥接"
+        isCloudTyping -> "对方正在输入..."
         museOnline -> "在线 · 官方加密通道"
+        bridgeOnline -> "在线 · 桥接通道"
         isPaired -> "已配对 · 连接中"
         else -> "未配对"
     }
     val dotColor = when {
-        callActive || museOnline -> theme.accentEmerald
+        callActive || museOnline || bridgeOnline -> theme.accentEmerald
         isPaired -> theme.accentAmber
         else -> theme.textMuted
     }
@@ -410,227 +514,470 @@ private fun ChatTopNavigationBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubbleRow(
     message: ChatUiMessage,
     assistantName: String,
     isPlayingTts: Boolean,
     isLoadingTts: Boolean,
-    onPlayTts: () -> Unit,
+    onPlayVoice: () -> Unit,
+    onReply: () -> Unit,
+    onCopy: () -> Unit,
+    onClickQuote: (String) -> Unit,
 ) {
     val theme = LocalRingTheme.current
-    var appeared by remember(message.id) { mutableStateOf(false) }
-    LaunchedEffect(message.id) { appeared = true }
+    val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val density = LocalDensity.current
 
-    AnimatedVisibility(
-        visible = appeared,
-        enter = fadeIn(tween(170)) + slideInVertically(
-            initialOffsetY = { it / 6 },
-            animationSpec = tween(190, easing = FastOutSlowInEasing),
-        ),
+    if (message.role == ChatRole.SYSTEM) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = message.text,
+                color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
+                fontSize = 11.5.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        theme.glassSurface.copy(
+                            alpha = if (theme.appearance.hasWallpaper) 0.78f else 0.90f
+                        )
+                    )
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        return
+    }
+
+    var menuExpanded by remember(message.id) { mutableStateOf(false) }
+    val swipeOffsetPx = remember(message.id) { Animatable(0f) }
+    val maxSwipePx = with(density) { 64.dp.toPx() }
+    val triggerSwipePx = with(density) { 42.dp.toPx() }
+    var hapticFired by remember(message.id) { mutableStateOf(false) }
+
+    val swipeModifier = Modifier.pointerInput(message.id) {
+        detectHorizontalDragGestures(
+            onDragEnd = {
+                val triggered = swipeOffsetPx.value <= -triggerSwipePx
+                hapticFired = false
+                if (triggered) {
+                    onReply()
+                }
+                scope.launch {
+                    swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
+                }
+            },
+            onDragCancel = {
+                hapticFired = false
+                scope.launch {
+                    swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
+                }
+            },
+            onHorizontalDrag = { _, dragAmount ->
+                val next = (swipeOffsetPx.value + dragAmount * 0.65f).coerceIn(-maxSwipePx, 0f)
+                if (!hapticFired && next <= -triggerSwipePx) {
+                    hapticFired = true
+                    runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                }
+                scope.launch { swipeOffsetPx.snapTo(next) }
+            },
+        )
+    }
+
+    val swipeFraction = (-swipeOffsetPx.value / triggerSwipePx).coerceIn(0f, 1f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(swipeModifier),
     ) {
-        when (message.role) {
-            ChatRole.SYSTEM -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = message.text,
-                        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
-                        fontSize = 11.5.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                theme.glassSurface.copy(
-                                    alpha = if (theme.appearance.hasWallpaper) 0.78f else 0.90f
-                                )
-                            )
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
+        // 左滑时右侧淡入回复图标
+        if (swipeFraction > 0.08f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 6.dp)
+                    .size(30.dp)
+                    .alpha(swipeFraction)
+                    .clip(CircleShape)
+                    .background(theme.accentPrimary.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                    contentDescription = "引用回复",
+                    tint = theme.accentPrimary,
+                    modifier = Modifier.size(17.dp),
+                )
             }
-            ChatRole.USER -> {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.End,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .widthIn(max = 280.dp)
-                            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 5.dp))
-                            .background(theme.bubbleUserStart)
-                            .padding(horizontal = 13.dp, vertical = 9.dp),
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(swipeOffsetPx.value.roundToInt(), 0) },
+        ) {
+            when (message.role) {
+                ChatRole.USER -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.End,
                     ) {
-                        if (message.voiceDurationSec != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.GraphicEq,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = "语音消息 · ${message.voiceDurationSec}\"",
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = message.text,
-                                color = theme.bubbleUserText,
-                                fontSize = 14.5.sp,
-                                lineHeight = 20.sp,
+                        Box {
+                            val bubbleShape = RoundedCornerShape(
+                                topStart = 16.dp,
+                                topEnd = 16.dp,
+                                bottomStart = 16.dp,
+                                bottomEnd = 5.dp,
                             )
-                        }
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = formatShortTime(message.timestampMs),
-                        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
-                        fontSize = 10.5.sp,
-                        modifier = if (theme.appearance.hasWallpaper) {
-                            Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(theme.glassSurface.copy(alpha = 0.70f))
-                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                        } else {
-                            Modifier.padding(end = 2.dp)
-                        },
-                    )
-                }
-            }
-            ChatRole.ASSISTANT -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = assistantName.take(1).ifBlank { "M" },
-                            color = theme.accentPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.widthIn(max = 282.dp)) {
-                        val bubbleShape = RoundedCornerShape(
-                            topStart = 16.dp,
-                            topEnd = 16.dp,
-                            bottomStart = 5.dp,
-                            bottomEnd = 16.dp,
-                        )
-                        val bubbleAlpha = if (theme.appearance.hasWallpaper) {
-                            (theme.appearance.glassOpacity + 0.08f).coerceIn(0.42f, 0.94f)
-                        } else {
-                            1f
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(bubbleShape)
-                                .background(theme.bubbleAssistantBg.copy(alpha = bubbleAlpha))
-                                .border(0.6.dp, theme.divider, bubbleShape)
-                                .padding(horizontal = 13.dp, vertical = 9.dp),
-                        ) {
-                            if (message.streaming && message.text.isBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(13.dp),
-                                        strokeWidth = 1.8.dp,
-                                        color = theme.accentPrimary,
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(max = 280.dp)
+                                    .clip(bubbleShape)
+                                    .background(theme.bubbleUserStart)
+                                    .combinedClickable(
+                                        onClick = {},
+                                        onLongClick = { menuExpanded = true },
                                     )
-                                    Text(
-                                        text = "正在等待云端回复...",
-                                        color = theme.textSecondary,
-                                        fontSize = 13.sp,
+                                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (!message.replyToPreview.isNullOrBlank()) {
+                                    QuotedBubbleBlock(
+                                        sender = message.replyToSender ?: "消息",
+                                        preview = message.replyToPreview,
+                                        onUserBubble = true,
+                                        onClick = { message.replyToId?.let(onClickQuote) },
                                     )
                                 }
-                            } else {
-                                MarkdownText(
-                                    markdown = message.text,
-                                    textColor = theme.textPrimary,
-                                )
-                            }
-                        }
-
-                        // 底部时间 + 官方原声语音朗读按钮（壁纸模式下加柔底确保高对比可读）
-                        Row(
-                            modifier = Modifier
-                                .padding(top = 4.dp, start = 2.dp)
-                                .then(
-                                    if (theme.appearance.hasWallpaper) {
-                                        Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(theme.glassSurface.copy(alpha = 0.72f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    } else {
-                                        Modifier
-                                    }
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = formatShortTime(message.timestampMs),
-                                color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
-                                fontSize = 10.5.sp,
-                            )
-                            if (!message.streaming && message.text.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable(enabled = !isLoadingTts, onClick = onPlayTts)
-                                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    if (isLoadingTts) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(11.dp),
-                                            strokeWidth = 1.6.dp,
-                                            color = theme.accentPrimary,
-                                        )
-                                        Text("合成语音中...", color = theme.accentPrimary, fontSize = 11.sp)
-                                    } else {
+                                if (message.voiceDurationSec != null) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
                                         Icon(
-                                            imageVector = if (isPlayingTts) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
-                                            contentDescription = "播放语音",
-                                            tint = if (isPlayingTts) theme.accentEmerald else theme.textSecondary,
-                                            modifier = Modifier.size(13.dp),
+                                            imageVector = Icons.Rounded.GraphicEq,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp),
                                         )
                                         Text(
-                                            text = if (isPlayingTts) "停止播放" else "语音播放",
-                                            color = if (isPlayingTts) theme.accentEmerald else theme.textSecondary,
-                                            fontSize = 11.sp,
+                                            text = "语音消息 · ${message.voiceDurationSec}\"",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = message.text,
+                                        color = theme.bubbleUserText,
+                                        fontSize = 14.5.sp,
+                                        lineHeight = 20.sp,
+                                    )
+                                }
+                            }
+
+                            BubbleContextMenu(
+                                expanded = menuExpanded,
+                                onDismiss = { menuExpanded = false },
+                                canPlayTts = false,
+                                onReply = {
+                                    menuExpanded = false
+                                    onReply()
+                                },
+                                onCopy = {
+                                    menuExpanded = false
+                                    onCopy()
+                                },
+                                onPlayTts = { menuExpanded = false },
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        TimeStampLabel(timestampMs = message.timestampMs, alignEnd = true)
+                    }
+                }
+                ChatRole.ASSISTANT -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Start,
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = assistantName.take(1).ifBlank { "M" },
+                                color = theme.accentPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.widthIn(max = 282.dp)) {
+                            Box {
+                                val bubbleShape = RoundedCornerShape(
+                                    topStart = 16.dp,
+                                    topEnd = 16.dp,
+                                    bottomStart = 5.dp,
+                                    bottomEnd = 16.dp,
+                                )
+                                val bubbleAlpha = if (theme.appearance.hasWallpaper) {
+                                    (theme.appearance.glassOpacity + 0.08f).coerceIn(0.42f, 0.94f)
+                                } else {
+                                    1f
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .clip(bubbleShape)
+                                        .background(theme.bubbleAssistantBg.copy(alpha = bubbleAlpha))
+                                        .border(0.6.dp, theme.divider, bubbleShape)
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (message.isVoiceMessage && !isLoadingTts) {
+                                                    onPlayVoice()
+                                                }
+                                            },
+                                            onLongClick = { menuExpanded = true },
+                                        )
+                                        .padding(horizontal = 13.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (!message.replyToPreview.isNullOrBlank()) {
+                                        QuotedBubbleBlock(
+                                            sender = message.replyToSender ?: "消息",
+                                            preview = message.replyToPreview,
+                                            onUserBubble = false,
+                                            onClick = { message.replyToId?.let(onClickQuote) },
+                                        )
+                                    }
+
+                                    if (message.isVoiceMessage) {
+                                        // 真正的 Muse 语音消息气泡（声波 + 时长 + 可选字幕）
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isPlayingTts) theme.accentEmerald
+                                                        else theme.accentPrimary
+                                                    ),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (isLoadingTts) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(14.dp),
+                                                        strokeWidth = 1.8.dp,
+                                                        color = Color.White,
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = if (isPlayingTts) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                                        contentDescription = "播放语音",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(17.dp),
+                                                    )
+                                                }
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Rounded.GraphicEq,
+                                                contentDescription = null,
+                                                tint = if (isPlayingTts) theme.accentEmerald else theme.accentPrimary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = if (isPlayingTts) {
+                                                    "正在播放..."
+                                                } else {
+                                                    "语音消息 · ${message.voiceDurationSec ?: 1}\""
+                                                },
+                                                color = theme.textPrimary,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                        if (message.text.isNotBlank() && message.text != "语音消息") {
+                                            Text(
+                                                text = message.text,
+                                                color = theme.textSecondary,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 18.sp,
+                                            )
+                                        }
+                                    } else if (message.streaming && message.text.isBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = theme.accentPrimary,
+                                            )
+                                            Text(
+                                                text = "正在接收回复...",
+                                                color = theme.textSecondary,
+                                                fontSize = 13.sp,
+                                            )
+                                        }
+                                    } else {
+                                        MarkdownText(
+                                            markdown = message.text,
+                                            textColor = theme.textPrimary,
                                         )
                                     }
                                 }
+
+                                BubbleContextMenu(
+                                    expanded = menuExpanded,
+                                    onDismiss = { menuExpanded = false },
+                                    canPlayTts = !message.streaming && (!message.cloudMessageId.isNullOrBlank() || !message.ttsAudioPath.isNullOrBlank()),
+                                    onReply = {
+                                        menuExpanded = false
+                                        onReply()
+                                    },
+                                    onCopy = {
+                                        menuExpanded = false
+                                        onCopy()
+                                    },
+                                    onPlayTts = {
+                                        menuExpanded = false
+                                        onPlayVoice()
+                                    },
+                                )
                             }
+
+                            Spacer(Modifier.height(3.dp))
+                            TimeStampLabel(timestampMs = message.timestampMs, alignEnd = false)
                         }
                     }
                 }
+                ChatRole.SYSTEM -> Unit
             }
         }
     }
+}
+
+@Composable
+private fun QuotedBubbleBlock(
+    sender: String,
+    preview: String,
+    onUserBubble: Boolean,
+    onClick: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val bg = if (onUserBubble) Color.White.copy(alpha = 0.16f) else theme.divider.copy(alpha = 0.45f)
+    val barColor = if (onUserBubble) Color.White.copy(alpha = 0.85f) else theme.accentPrimary
+    val titleColor = if (onUserBubble) Color.White.copy(alpha = 0.92f) else theme.accentPrimary
+    val textColor = if (onUserBubble) Color.White.copy(alpha = 0.80f) else theme.textSecondary
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.5.dp)
+                .height(24.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(barColor),
+        )
+        Column {
+            Text(
+                text = sender,
+                color = titleColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                text = preview.replace('\n', ' '),
+                color = textColor,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BubbleContextMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    canPlayTts: Boolean,
+    onReply: () -> Unit,
+    onCopy: () -> Unit,
+    onPlayTts: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        modifier = Modifier.background(theme.canvasElevated),
+    ) {
+        DropdownMenuItem(
+            text = { Text("回复这条消息", color = theme.textPrimary, fontSize = 13.5.sp) },
+            leadingIcon = {
+                Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
+            },
+            onClick = onReply,
+        )
+        DropdownMenuItem(
+            text = { Text("复制全文", color = theme.textPrimary, fontSize = 13.5.sp) },
+            leadingIcon = {
+                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = theme.textSecondary, modifier = Modifier.size(17.dp))
+            },
+            onClick = onCopy,
+        )
+        if (canPlayTts) {
+            DropdownMenuItem(
+                text = { Text("官方原声朗读", color = theme.textPrimary, fontSize = 13.5.sp) },
+                leadingIcon = {
+                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = theme.accentEmerald, modifier = Modifier.size(18.dp))
+                },
+                onClick = onPlayTts,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimeStampLabel(timestampMs: Long, alignEnd: Boolean) {
+    val theme = LocalRingTheme.current
+    Text(
+        text = formatShortTime(timestampMs),
+        color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
+        fontSize = 10.5.sp,
+        modifier = if (theme.appearance.hasWallpaper) {
+            Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(theme.glassSurface.copy(alpha = 0.72f))
+                .padding(horizontal = 6.dp, vertical = 1.dp)
+        } else {
+            if (alignEnd) Modifier.padding(end = 2.dp) else Modifier.padding(start = 2.dp)
+        },
+    )
 }
 
 @Composable
@@ -670,7 +1017,6 @@ private fun ChatComposerBar(
             label = "composerMode",
         ) { recording ->
             if (recording) {
-                // 语音录制状态条
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -737,7 +1083,6 @@ private fun ChatComposerBar(
                     }
                 }
             } else {
-                // 文字 + 换行 + 语音入口输入栏（绝不因等待回复而锁死，支持连续发送）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -745,7 +1090,6 @@ private fun ChatComposerBar(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    // 录制语音消息按钮
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -801,7 +1145,6 @@ private fun ChatComposerBar(
                             )
                         }
 
-                        // 轻量换行辅助键（因为键盘回车已绑定直接发送，点此可随时插入换行）
                         if (value.isNotEmpty()) {
                             Box(
                                 modifier = Modifier

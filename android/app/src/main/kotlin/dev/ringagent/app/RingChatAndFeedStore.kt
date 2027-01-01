@@ -14,7 +14,7 @@ enum class ChatRole {
     SYSTEM,
 }
 
-/** 对话流中的消息实体（支持文本、Markdown、发送的语音条与助手官方原声语音缓存）。 */
+/** 对话流中的消息实体（支持文本、Markdown、引用回复、云端消息 ID 与原生语音消息气泡）。 */
 data class ChatUiMessage(
     val id: String,
     val role: ChatRole,
@@ -24,6 +24,11 @@ data class ChatUiMessage(
     val badge: String? = null,
     val voiceDurationSec: Int? = null,
     val ttsAudioPath: String? = null,
+    val cloudMessageId: String? = null,
+    val replyToId: String? = null,
+    val replyToSender: String? = null,
+    val replyToPreview: String? = null,
+    val isVoiceMessage: Boolean = false,
 )
 
 /** 「动态」事件分类。 */
@@ -97,6 +102,9 @@ object RingChatAndFeedStore {
         streaming: Boolean,
         badge: String? = null,
         ttsAudioPath: String? = null,
+        cloudMessageId: String? = null,
+        voiceDurationSec: Int? = null,
+        isVoiceMessage: Boolean? = null,
     ) {
         val next = _messages.value.map { item ->
             if (item.id == id) {
@@ -105,6 +113,9 @@ object RingChatAndFeedStore {
                     streaming = streaming,
                     badge = badge ?: item.badge,
                     ttsAudioPath = ttsAudioPath ?: item.ttsAudioPath,
+                    cloudMessageId = cloudMessageId ?: item.cloudMessageId,
+                    voiceDurationSec = voiceDurationSec ?: item.voiceDurationSec,
+                    isVoiceMessage = isVoiceMessage ?: item.isVoiceMessage,
                 )
             } else {
                 item
@@ -116,9 +127,64 @@ object RingChatAndFeedStore {
         }
     }
 
-    fun attachTtsAudio(id: String, audioPath: String) {
+    /**
+     * 按云端 `cloudMessageId` 流式插入或更新助手消息（由 `/chat/subscribe` 常驻订阅驱动，
+     * 自动去重并支持多条连发后的合并回复与云端主动消息推送）。
+     */
+    @Synchronized
+    fun upsertCloudAssistantMessage(
+        cloudMessageId: String,
+        text: String,
+        streaming: Boolean,
+        isVoiceMessage: Boolean = false,
+        voiceDurationSec: Int? = null,
+        ttsAudioPath: String? = null,
+    ): ChatUiMessage {
+        val current = _messages.value
+        val existingIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val updatedMsg: ChatUiMessage
+        val next = if (existingIdx >= 0) {
+            val prev = current[existingIdx]
+            updatedMsg = prev.copy(
+                text = text,
+                streaming = streaming,
+                isVoiceMessage = isVoiceMessage || prev.isVoiceMessage,
+                voiceDurationSec = voiceDurationSec ?: prev.voiceDurationSec,
+                ttsAudioPath = ttsAudioPath ?: prev.ttsAudioPath,
+            )
+            current.toMutableList().apply { set(existingIdx, updatedMsg) }
+        } else {
+            updatedMsg = ChatUiMessage(
+                id = "cloud_$cloudMessageId",
+                role = ChatRole.ASSISTANT,
+                text = text,
+                timestampMs = System.currentTimeMillis(),
+                streaming = streaming,
+                cloudMessageId = cloudMessageId,
+                isVoiceMessage = isVoiceMessage,
+                voiceDurationSec = voiceDurationSec,
+                ttsAudioPath = ttsAudioPath,
+            )
+            (current + updatedMsg).takeLast(MAX_CHAT_ITEMS)
+        }
+        _messages.value = next
+        if (!streaming) {
+            saveMessages(next)
+        }
+        return updatedMsg
+    }
+
+    fun attachTtsAudio(id: String, audioPath: String, durationSec: Int? = null, asVoiceBubble: Boolean = false) {
         val next = _messages.value.map { item ->
-            if (item.id == id) item.copy(ttsAudioPath = audioPath) else item
+            if (item.id == id) {
+                item.copy(
+                    ttsAudioPath = audioPath,
+                    voiceDurationSec = durationSec ?: item.voiceDurationSec,
+                    isVoiceMessage = asVoiceBubble || item.isVoiceMessage,
+                )
+            } else {
+                item
+            }
         }
         _messages.value = next
         saveMessages(next)
@@ -185,6 +251,11 @@ object RingChatAndFeedStore {
                     .put("badge", msg.badge ?: "")
                     .put("vsec", msg.voiceDurationSec ?: 0)
                     .put("tts", msg.ttsAudioPath ?: "")
+                    .put("cid", msg.cloudMessageId ?: "")
+                    .put("rid", msg.replyToId ?: "")
+                    .put("rsender", msg.replyToSender ?: "")
+                    .put("rprev", msg.replyToPreview ?: "")
+                    .put("isv", msg.isVoiceMessage)
             )
         }
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -224,6 +295,11 @@ object RingChatAndFeedStore {
                         .getOrDefault(ChatRole.ASSISTANT)
                     val vsec = obj.optInt("vsec", 0).takeIf { it > 0 }
                     val ttsPath = obj.optString("tts", "").ifBlank { null }
+                    val cid = obj.optString("cid", "").ifBlank { null }
+                    val rid = obj.optString("rid", "").ifBlank { null }
+                    val rsender = obj.optString("rsender", "").ifBlank { null }
+                    val rprev = obj.optString("rprev", "").ifBlank { null }
+                    val isv = obj.optBoolean("isv", false)
                     add(
                         ChatUiMessage(
                             id = obj.optString("id", "m_$i"),
@@ -234,6 +310,11 @@ object RingChatAndFeedStore {
                             badge = obj.optString("badge", "").ifBlank { null },
                             voiceDurationSec = vsec,
                             ttsAudioPath = ttsPath,
+                            cloudMessageId = cid,
+                            replyToId = rid,
+                            replyToSender = rsender,
+                            replyToPreview = rprev,
+                            isVoiceMessage = isv,
                         )
                     )
                 }

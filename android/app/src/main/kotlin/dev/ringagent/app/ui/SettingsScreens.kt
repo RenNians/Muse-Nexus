@@ -1,6 +1,7 @@
 package dev.ringagent.app.ui
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,6 +37,8 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
@@ -60,6 +63,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -74,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ringagent.app.NotificationForwardingStore
 import dev.ringagent.app.RingAgentForegroundService
+import dev.ringagent.app.WakeEngineMode
 import dev.ringagent.call.LiquidColors
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
@@ -81,6 +89,7 @@ import dev.ringagent.call.RingThemeMode
 import dev.ringagent.call.bouncyClick
 import dev.ringagent.call.rememberWallpaperBitmap
 import dev.ringagent.network.ConnectionState
+import dev.ringagent.root.RootGuardRule
 
 private val VOICEPRINT_PROMPTS = listOf(
     "示例 1：「你好灵响，请帮我查看今天的日程安排」",
@@ -178,7 +187,7 @@ fun SettingsHomeScreen(
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = buildString {
-                                append("v0.5.0-beta · ")
+                                append("v0.6.0-beta · ")
                                 append(if (museOnline) "官方通道在线" else if (ui.museUi.isPaired) "已配对" else "未配对")
                                 if (bridgeOnline) append(" · 桥接在线")
                             },
@@ -808,6 +817,7 @@ private fun ConnectionSubContent(
         }
     }
 
+    var showAdvancedBridge by remember { mutableStateOf(ui.connectionState == ConnectionState.CONNECTED_AUTHED) }
     LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
         Column(
             modifier = Modifier
@@ -816,69 +826,87 @@ private fun ConnectionSubContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showAdvancedBridge = !showAdvancedBridge },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
                     Icon(Icons.Rounded.Cloud, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
-                    Text("桥接服务端（可选）", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                    Column {
+                        Text("高级：自建桥接服务端（无需开启）", color = theme.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) "已连接自建桥接" else "日常直连 Muse 官方通道，零 VPS 即可使用全部功能",
+                            color = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) theme.accentEmerald else theme.textSecondary,
+                            fontSize = 11.5.sp,
+                        )
+                    }
                 }
-                Text(
-                    text = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) "已连接" else "未连接",
-                    color = if (ui.connectionState == ConnectionState.CONNECTED_AUTHED) theme.accentEmerald else theme.textMuted,
-                    fontSize = 12.sp,
+                Icon(
+                    imageVector = if (showAdvancedBridge) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = theme.textMuted,
+                    modifier = Modifier.size(20.dp),
                 )
             }
-            Text(
-                text = "日常对话、官方语音通话、常驻灵动岛与设备技能均直连官方通道，无需配置此项；仅在使用自定义第三方音色时才需连接自建桥接服务。",
-                color = theme.textSecondary,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-            )
-            OutlinedTextField(
-                value = ui.wsUrl,
-                onValueChange = actions.onWsUrlChange,
-                label = { Text("WebSocket 地址") },
-                singleLine = true,
-                colors = RingTextFieldColors(),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = ui.deviceId,
-                onValueChange = actions.onDeviceIdChange,
-                label = { Text("设备标识（device_id）") },
-                singleLine = true,
-                colors = RingTextFieldColors(),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = ui.deviceToken,
-                onValueChange = actions.onDeviceTokenChange,
-                label = { Text("设备令牌（device_token）") },
-                singleLine = true,
-                colors = RingTextFieldColors(),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = actions.onConnectBridge,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = RingPrimaryButtonColors(),
-                ) {
-                    Text("连接桥接", fontSize = 13.sp)
-                }
-                OutlinedButton(
-                    onClick = actions.onDisconnectBridge,
-                    shape = RoundedCornerShape(10.dp),
-                    border = RingOutlinedButtonBorder(),
-                    colors = OutlinedButtonDefaultsColor(),
-                ) {
-                    Text("断开桥接", fontSize = 13.sp)
+            AnimatedVisibility(visible = showAdvancedBridge) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "仅当你打算接入第三方克隆音色（如自定义 TTS）或自建非 Muse 智能体时才需要配置此项。",
+                        color = theme.textSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    OutlinedTextField(
+                        value = ui.wsUrl,
+                        onValueChange = actions.onWsUrlChange,
+                        label = { Text("WebSocket 地址") },
+                        singleLine = true,
+                        colors = RingTextFieldColors(),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = ui.deviceId,
+                        onValueChange = actions.onDeviceIdChange,
+                        label = { Text("设备标识（device_id）") },
+                        singleLine = true,
+                        colors = RingTextFieldColors(),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = ui.deviceToken,
+                        onValueChange = actions.onDeviceTokenChange,
+                        label = { Text("设备令牌（device_token）") },
+                        singleLine = true,
+                        colors = RingTextFieldColors(),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = actions.onConnectBridge,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = RingPrimaryButtonColors(),
+                        ) {
+                            Text("连接桥接", fontSize = 13.sp)
+                        }
+                        OutlinedButton(
+                            onClick = actions.onDisconnectBridge,
+                            shape = RoundedCornerShape(10.dp),
+                            border = RingOutlinedButtonBorder(),
+                            colors = OutlinedButtonDefaultsColor(),
+                        ) {
+                            Text("断开桥接", fontSize = 13.sp)
+                        }
+                    }
                 }
             }
         }
@@ -936,6 +964,8 @@ private fun VoiceAndWakeSubContent(
         }
     }
 
+    var customPhrasesDraft by remember(ui.kwsCustomPhrases) { mutableStateOf(ui.kwsCustomPhrases) }
+    var customPhrasesSavedHint by remember { mutableStateOf("") }
     LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
         Column(
             modifier = Modifier
@@ -943,13 +973,33 @@ private fun VoiceAndWakeSubContent(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("离线唤醒与快捷方式", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("启用离线「Hey Muse」唤醒", color = theme.textPrimary, fontSize = 13.5.sp)
+                Text("离线唤醒与快捷方式", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = ui.kwsLiveStatus,
+                    color = if (ui.kwsLiveStatus.startsWith("监听中")) theme.accentEmerald else theme.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = "• 离线唤醒：本地跑极轻模型不联网不花钱，喊出唤醒词即震动弹出灵动岛接通 Muse 语音。\n" +
+                    "• 快捷方式：设为「默认数字助理」后可长按电源键 / 蓝牙耳机键 0 耗电唤醒；下拉控制中心可添加「呼叫 Muse」磁贴。",
+                color = theme.textSecondary,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("启用离线语音唤醒", color = theme.textPrimary, fontSize = 13.5.sp)
                 Switch(checked = ui.kwsEnabled, onCheckedChange = actions.onToggleKws, colors = RingSwitchColors())
             }
             Row(
@@ -957,7 +1007,7 @@ private fun VoiceAndWakeSubContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("仅亮屏时监听（省电）", color = theme.textSecondary, fontSize = 13.sp)
+                Text("仅亮屏时监听（息屏释放麦克风省电）", color = theme.textSecondary, fontSize = 13.sp)
                 Switch(
                     checked = ui.kwsScreenOnOnly,
                     onCheckedChange = actions.onToggleKwsScreenOnOnly,
@@ -965,6 +1015,66 @@ private fun VoiceAndWakeSubContent(
                     colors = RingSwitchColors(),
                 )
             }
+
+            // 双唤醒引擎切换：官方 Hey Muse / 自定义中文离线唤醒词
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (theme.isDark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ModeSegmentChip(
+                    label = WakeEngineMode.OFFICIAL_HEY_MUSE.label,
+                    selected = ui.kwsEngineMode == WakeEngineMode.OFFICIAL_HEY_MUSE,
+                    onClick = { actions.onChangeKwsEngineMode(WakeEngineMode.OFFICIAL_HEY_MUSE) },
+                    modifier = Modifier.weight(1f),
+                )
+                ModeSegmentChip(
+                    label = WakeEngineMode.CUSTOM_CHINESE_KWS.label,
+                    selected = ui.kwsEngineMode == WakeEngineMode.CUSTOM_CHINESE_KWS,
+                    onClick = { actions.onChangeKwsEngineMode(WakeEngineMode.CUSTOM_CHINESE_KWS) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (ui.kwsEngineMode == WakeEngineMode.CUSTOM_CHINESE_KWS) {
+                OutlinedTextField(
+                    value = customPhrasesDraft,
+                    onValueChange = {
+                        customPhrasesDraft = it
+                        customPhrasesSavedHint = ""
+                    },
+                    label = { Text("自定义中文唤醒词（逗号分隔，建议 3~4 字）") },
+                    placeholder = { Text("例如：你好灵响, 嘿小助手") },
+                    singleLine = false,
+                    maxLines = 2,
+                    colors = RingTextFieldColors(),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = {
+                            actions.onSaveKwsCustomPhrases(customPhrasesDraft)
+                            customPhrasesSavedHint = "已保存并重启离线唤醒词监听"
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = RingPrimaryButtonColors(),
+                    ) {
+                        Text("保存并生效", fontSize = 12.5.sp)
+                    }
+                    if (customPhrasesSavedHint.isNotBlank()) {
+                        Text(customPhrasesSavedHint, color = theme.accentEmerald, fontSize = 11.5.sp)
+                    }
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = actions.onStartMuseDirectCall,
@@ -1210,7 +1320,7 @@ private fun FilesAndNotifsSubContent(
     }
 }
 
-/** 二级页 6：系统保活与 Root 增强。 */
+/** 二级页 6：系统保活与透明 Root 增强独立开关。 */
 @Composable
 private fun RootGuardSubContent(
     ui: RingAppUiState,
@@ -1234,32 +1344,103 @@ private fun RootGuardSubContent(
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Root 能力独立隔离于 feature-root 模块。无 Root 设备可正常使用全部基础功能；已 Root 设备支持一键应用后台保活与免打扰白名单。",
+                text = "所有 Root 操作均独立隔离于 feature-root 并完全透明。下方每一项均可单独开启或撤销，开关状态实时读取自当前系统配置。",
                 color = theme.textSecondary,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
             )
-            Button(
-                onClick = actions.onApplyRootGuard,
-                enabled = rootAvailable && !ui.rootRunning,
-                shape = RoundedCornerShape(10.dp),
-                colors = RingPrimaryButtonColors(),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (ui.rootRunning) "正在应用规则..." else "一键配置后台保活与权限规则", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = actions.onApplyRootGuard,
+                    enabled = rootAvailable && !ui.rootRunning,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = RingPrimaryButtonColors(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (ui.rootRunning) "正在执行..." else "一键全部开启", fontSize = 13.sp)
+                }
+                OutlinedButton(
+                    onClick = actions.onRefreshRootRules,
+                    enabled = !ui.rootRunning,
+                    shape = RoundedCornerShape(10.dp),
+                    border = RingOutlinedButtonBorder(),
+                    colors = OutlinedButtonDefaultsColor(),
+                ) {
+                    Text("刷新状态", fontSize = 13.sp)
+                }
             }
             if (ui.rootActionMsg.isNotBlank()) {
                 Text(ui.rootActionMsg, color = theme.accentPrimary, fontSize = 12.sp, lineHeight = 18.sp)
             }
+        }
+    }
+
+    // 7 项系统保活与权限独立开关 + 1 项强力叫醒音量开关
+    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "Root 细粒度能力开关（实时系统状态）",
+                color = theme.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+            RootGuardRule.entries.forEachIndexed { idx, rule ->
+                val checked = ui.rootRuleStates[rule] == true
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(rule.title, color = theme.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text(rule.description, color = theme.textSecondary, fontSize = 11.5.sp, lineHeight = 16.sp)
+                        Text(rule.commandHint, color = theme.textMuted, fontSize = 10.5.sp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = checked,
+                        onCheckedChange = { next -> actions.onToggleRootRule(rule, next) },
+                        enabled = rootAvailable && !ui.rootRunning,
+                        colors = RingSwitchColors(),
+                    )
+                }
+                if (idx < RootGuardRule.entries.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.5.dp)
+                            .background(theme.divider),
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(theme.divider),
+            )
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("强力叫醒自动拉高铃声音量", color = theme.textPrimary, fontSize = 13.5.sp)
-                    Text("仅在 alarm_wakeup 呼叫模式下生效", color = theme.textSecondary, fontSize = 11.5.sp)
+                    Text("强力叫醒自动拉高铃声音量", color = theme.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                    Text("仅在 alarm_wakeup 叫醒模式下生效，自动将闹钟音量拉至 75%。", color = theme.textSecondary, fontSize = 11.5.sp)
                 }
+                Spacer(Modifier.width(10.dp))
                 Switch(
                     checked = ui.rootForceUnmute,
                     onCheckedChange = actions.onToggleRootForceUnmute,

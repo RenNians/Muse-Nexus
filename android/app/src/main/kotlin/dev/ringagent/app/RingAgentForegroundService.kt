@@ -48,9 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
-import java.io.File
 
 /**
  * 灵响前台常驻保活服务（P1 全双工版）。
@@ -72,7 +70,6 @@ class RingAgentForegroundService : Service() {
     private lateinit var offlineWakeWord: OfflineWakeWordController
     private var dynamicIslandOverlay: DynamicIslandOverlay? = null
     private var callVoiceGate: OnDeviceCallVoiceGate? = null
-    private var officialCallSetupJob: Job? = null
 
     @Volatile
     private var currentCallId: String? = null
@@ -170,7 +167,7 @@ class RingAgentForegroundService : Service() {
             fileTransferManager.handleIncomingOffer(req)
         }
         museController.setIncomingRingHandler { callerName, mode, greeting ->
-            // 云端真·念念直接通过官方加密指令 ringagent.ring 触发全屏来电
+            // 云端 Muse 直接通过官方加密指令 ringagent.ring 触发全屏来电
             handleIncomingInvite(
                 CallInvitePayload(
                     callId = "muse-cmd-${System.currentTimeMillis()}",
@@ -179,6 +176,17 @@ class RingAgentForegroundService : Service() {
                     greetingText = greeting,
                 )
             )
+        }
+        museController.setIncomingCloudReplyHandler { reply, completed ->
+            if (completed && !MainActivity.isActivityInForeground) {
+                val displayName = museController.uiState.value.museName?.ifBlank { "Muse" } ?: "Muse"
+                DynamicIslandController.showAlert(
+                    title = "$displayName 回复了消息",
+                    message = reply.text.ifBlank { reply.streamed },
+                    accentHex = 0xFF0A84FFL,
+                    actionLabel = "打开对话",
+                )
+            }
         }
         registerCallActionReceiver()
         observeSocketStateAndEvents()
@@ -285,6 +293,7 @@ class RingAgentForegroundService : Service() {
                     buildIdleNotificationText(),
                     includeMicrophone = offlineWakeWord.isEnabled() || isMuseOfficialCallActive,
                 )
+                offlineWakeWord.stop()
                 syncWakeWordListener()
             }
         }
@@ -463,10 +472,7 @@ class RingAgentForegroundService : Service() {
         val callMode = prefs.getString(PREF_CALL_MODE, CALL_MODE_MUSE_OFFICIAL) ?: CALL_MODE_MUSE_OFFICIAL
         val isFromBridge = !callId.startsWith("muse-cmd-")
         if (callMode == CALL_MODE_MUSE_OFFICIAL) {
-            // Meta 官方 Muse Gadget SDK 原生双向语音模式：
-            // 1) 若来电来自 VPS 桥接，先应答并干净关闭桥接占位，避免 VPS TTS 与官方原声双轨冲突；
-            // 2) 若来电携带开场白（greetingText），先在通话通道通过官方原声完整播报开场白，
-            //    播报结束瞬间再无缝接入 RealtimeVoiceCall 双向实时语音，彻底杜绝 0.3s 切走吞掉开场白。
+            // 纯粹的 Meta 官方 Muse Gadget SDK 直连双向语音：0 延迟直接接管官方通道，不做冗余 TTS 开场白
             val inviteSnapshot = currentInvite
             if (isFromBridge) {
                 socketClient.sendCallAccept(callId)
@@ -477,12 +483,10 @@ class RingAgentForegroundService : Service() {
             }
             val callerName = inviteSnapshot?.callerName?.ifBlank { museController.uiState.value.museName ?: "Muse" }
                 ?: (museController.uiState.value.museName ?: "Muse")
-            val greeting = inviteSnapshot?.greetingText.orEmpty().trim()
             startMuseOfficialVoiceSession(
                 callId = callId,
                 callerName = callerName,
-                greetingText = greeting,
-                speakGreetingBeforeVoiceCall = greeting.isNotBlank(),
+                greetingText = inviteSnapshot?.greetingText.orEmpty().trim(),
                 openCallUi = true,
             )
             return
@@ -495,7 +499,7 @@ class RingAgentForegroundService : Service() {
         latestCallSubtitle = ""
         DynamicIslandController.onCallStarted(
             callId = callId,
-            callerName = currentInvite?.callerName?.ifBlank { "念念" } ?: "念念",
+            callerName = currentInvite?.callerName?.ifBlank { "Muse" } ?: "Muse",
             connectedAtMs = callConnectedAtMs,
         )
         socketClient.sendCallAccept(callId)
@@ -546,7 +550,7 @@ class RingAgentForegroundService : Service() {
         }
     }
 
-    /** 主动从灵响主界面直接拨打云端真·念念的官方原生语音电话。 */
+    /** 主动从灵响主界面直接拨打云端 Muse 的官方原生语音电话。 */
     private fun startMuseDirectVoiceCall(
         callerName: String,
         greetingText: String,
@@ -565,7 +569,6 @@ class RingAgentForegroundService : Service() {
             callId = directCallId,
             callerName = callerName,
             greetingText = greetingText,
-            speakGreetingBeforeVoiceCall = false,
             openCallUi = openCallUi,
             expandIsland = expandIsland,
         )
@@ -610,23 +613,15 @@ class RingAgentForegroundService : Service() {
     }
 
     /**
-     * 启动 Meta 官方 Muse Gadget SDK 双向 Opus 实时语音通话，并同步更新原生来电界面字幕与音频路由。
-     *
-     * 当 [speakGreetingBeforeVoiceCall] 为 true 且 [greetingText] 非空时，先用官方原声 `streamTts`
-     * 通过通话音频通道（USAGE_VOICE_COMMUNICATION，自动跟随蓝牙 SCO / 免提 / 听筒）把开场白完整念完，
-     * 随后立刻无缝接入 `RealtimeVoiceCall` 开始实时双向对话。
+     * 启动纯粹的 Meta 官方 Muse Gadget SDK 原生双向实时语音通话（0 延迟直通官方通道，无多余 TTS 干扰）。
      */
     private fun startMuseOfficialVoiceSession(
         callId: String,
         callerName: String,
         greetingText: String,
-        speakGreetingBeforeVoiceCall: Boolean = false,
         openCallUi: Boolean,
         expandIsland: Boolean = false,
     ) {
-        officialCallSetupJob?.cancel()
-        officialCallSetupJob = null
-
         offlineWakeWord.pauseForCall()
         isMuseOfficialCallActive = true
         _museCallActive.value = true
@@ -643,7 +638,6 @@ class RingAgentForegroundService : Service() {
         } else {
             DynamicIslandController.onCallUiVisibilityChanged(inForeground = openCallUi)
         }
-        callAudioRouter.startCallAudio()
         startForegroundNotification("正在与 $callerName 进行官方语音通话", includeMicrophone = true)
 
         if (openCallUi) {
@@ -651,112 +645,64 @@ class RingAgentForegroundService : Service() {
         }
         broadcastAudioState()
 
-        officialCallSetupJob = serviceScope.launch {
-            if (speakGreetingBeforeVoiceCall && greetingText.isNotBlank()) {
-                // 先在界面上展示开场白字幕，同时向官方原声通道拉取音频并完整播报
-                latestCallSubtitle = greetingText
-                DynamicIslandController.onCallSubtitle(greetingText)
-                sendBroadcast(
-                    Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
-                        setPackage(packageName)
-                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, "assistant")
-                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, greetingText)
-                    }
-                )
-
-                val greetingFile = File(File(cacheDir, "call_greeting"), "$callId.mp3")
-                val synthResult = withTimeoutOrNull(8_000L) {
-                    museController.synthesizeReplySpeech(greetingText, greetingFile)
-                }
-                val audioFile = synthResult?.getOrNull()
-                if (audioFile != null && isMuseOfficialCallActive && currentCallId == callId) {
-                    callAudioRouter.reapplyCurrentRoute()
-                    broadcastAudioState()
-                    DynamicIslandController.onCallAudioLevel(0.68f, speaking = true)
-                    sendBroadcast(
-                        Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_LEVEL).apply {
-                            setPackage(packageName)
-                            putExtra(IncomingCallActivity.EXTRA_AUDIO_LEVEL, 0.68f)
-                            putExtra(IncomingCallActivity.EXTRA_SPEAKING, true)
-                        }
-                    )
-                    ChatVoicePlayer.playCallGreetingBlocking(audioFile)
-                    runCatching { audioFile.delete() }
-                    DynamicIslandController.onCallAudioLevel(0f, speaking = false)
-                    sendBroadcast(
-                        Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_LEVEL).apply {
-                            setPackage(packageName)
-                            putExtra(IncomingCallActivity.EXTRA_AUDIO_LEVEL, 0f)
-                            putExtra(IncomingCallActivity.EXTRA_SPEAKING, false)
-                        }
-                    )
-                }
-
-                // 若用户在播报开场白期间已挂断，立刻停止，不再发起后续实时通话
-                if (!isMuseOfficialCallActive || currentCallId != callId) {
-                    return@launch
-                }
-                // 播完开场白后重锁通话音频路由，准备无缝切入 RealtimeVoiceCall
-                callAudioRouter.reapplyCurrentRoute()
+        val result = museController.startVoiceCall(
+            onSessionConnected = {
+                // Noise XX 握手完成后立刻进入通话音频模式并锁设备（蓝牙 SCO / 扬声器），杜绝 5 秒空窗被系统重置
+                callAudioRouter.startCallAudio()
                 broadcastAudioState()
-            }
-
-            if (!isMuseOfficialCallActive || currentCallId != callId) {
-                return@launch
-            }
-
-            val result = museController.startVoiceCall(
-                onReady = {
-                    // 官方音轨就绪后重申一次音频出口（蓝牙 SCO / 免提），防止系统声道漂移导致无声
-                    callAudioRouter.reapplyCurrentRoute()
-                    broadcastAudioState()
-                    serviceScope.launch {
-                        delay(450L)
-                        if (isMuseOfficialCallActive) {
-                            callAudioRouter.reapplyCurrentRoute()
-                            broadcastAudioState()
-                        }
+            },
+            onReady = {
+                // 官方音轨就绪后重申一次音频模式与出口（蓝牙 SCO / 免提），防止系统声道漂移导致无声
+                callAudioRouter.reapplyCurrentRoute()
+                callAudioRouter.logAudioDiagnostics("onReady")
+                broadcastAudioState()
+                serviceScope.launch {
+                    delay(450L)
+                    if (isMuseOfficialCallActive) {
+                        callAudioRouter.reapplyCurrentRoute()
+                        callAudioRouter.logAudioDiagnostics("onReady+450ms")
+                        broadcastAudioState()
                     }
-                },
-                onTranscript = { role, text ->
-                    latestCallSubtitle = if (role == "user") "我：$text" else text
-                    DynamicIslandController.onCallSubtitle(latestCallSubtitle)
-                    sendBroadcast(
-                        Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
-                            setPackage(packageName)
-                            putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, role)
-                            putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, text)
-                        }
-                    )
-                },
-                onAudioLevel = { level, speaking ->
-                    DynamicIslandController.onCallAudioLevel(level, speaking)
-                    sendBroadcast(
-                        Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_LEVEL).apply {
-                            setPackage(packageName)
-                            putExtra(IncomingCallActivity.EXTRA_AUDIO_LEVEL, level)
-                            putExtra(IncomingCallActivity.EXTRA_SPEAKING, speaking)
-                        }
-                    )
-                },
-                onEnded = { _ ->
-                    if (isMuseOfficialCallActive && currentCallId == callId) {
-                        cleanupActiveCall()
-                    }
-                },
-            )
-            result.onFailure { err ->
+                }
+            },
+            onTranscript = { role, text ->
+                latestCallSubtitle = if (role == "user") "我：$text" else text
+                DynamicIslandController.onCallSubtitle(latestCallSubtitle)
                 sendBroadcast(
                     Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
                         setPackage(packageName)
-                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, "assistant")
-                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, err.message ?: "无法发起官方通话")
+                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, role)
+                        putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, text)
                     }
                 )
-                isMuseOfficialCallActive = false
-                _museCallActive.value = false
-                callAudioRouter.stopCallAudio()
-            }
+            },
+            onAudioLevel = { level, speaking ->
+                DynamicIslandController.onCallAudioLevel(level, speaking)
+                sendBroadcast(
+                    Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_LEVEL).apply {
+                        setPackage(packageName)
+                        putExtra(IncomingCallActivity.EXTRA_AUDIO_LEVEL, level)
+                        putExtra(IncomingCallActivity.EXTRA_SPEAKING, speaking)
+                    }
+                )
+            },
+            onEnded = { _ ->
+                if (isMuseOfficialCallActive && currentCallId == callId) {
+                    cleanupActiveCall()
+                }
+            },
+        )
+        result.onFailure { err ->
+            sendBroadcast(
+                Intent(IncomingCallActivity.ACTION_SERVICE_TRANSCRIPT).apply {
+                    setPackage(packageName)
+                    putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_ROLE, "assistant")
+                    putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, err.message ?: "无法发起官方通话")
+                }
+            )
+            isMuseOfficialCallActive = false
+            _museCallActive.value = false
+            callAudioRouter.stopCallAudio()
         }
     }
 
@@ -778,8 +724,6 @@ class RingAgentForegroundService : Service() {
     }
 
     private fun cleanupActiveCall() {
-        officialCallSetupJob?.cancel()
-        officialCallSetupJob = null
         ChatVoicePlayer.stop()
         val endedCaller = currentInvite?.callerName?.ifBlank { museController.uiState.value.museName ?: "Muse" }
             ?: (museController.uiState.value.museName ?: "Muse")
@@ -872,7 +816,7 @@ class RingAgentForegroundService : Service() {
         val intent = CallNotificationHelper.buildFullScreenIntent(
             context = this,
             callId = callId,
-            callerName = invite?.callerName?.ifBlank { "念念" } ?: "念念",
+            callerName = invite?.callerName?.ifBlank { "Muse" } ?: "Muse",
             mode = invite?.mode ?: "normal",
             greetingText = invite?.greetingText.orEmpty(),
             autoAnswered = true,
@@ -945,7 +889,7 @@ class RingAgentForegroundService : Service() {
             CallNotificationHelper.buildFullScreenIntent(
                 context = this,
                 callId = currentCallId ?: "muse-direct",
-                callerName = currentInvite?.callerName ?: "念念",
+                callerName = currentInvite?.callerName ?: "Muse",
                 mode = currentInvite?.mode ?: "normal",
                 greetingText = currentInvite?.greetingText.orEmpty(),
                 autoAnswered = true,

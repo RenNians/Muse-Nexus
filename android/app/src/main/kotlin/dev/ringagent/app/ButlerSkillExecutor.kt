@@ -18,7 +18,7 @@ import android.util.Log
 import org.json.JSONObject
 
 /**
- * 灵响原生手机生活管家技能执行器（由云端真·念念通过官方 `device.skills` 直接调用）。
+ * 灵响原生手机生活管家技能执行器（由云端 Muse 通过官方 `device.skills` 直接调用）。
  *
  * 所有能力默认零 Root 即可运行：
  * - `ringagent.status`：实时电量、充电、网络、亮屏/锁屏状态；
@@ -105,14 +105,14 @@ class ButlerSkillExecutor(context: Context) {
         }
         val clampedMs = durationSec.coerceIn(3, 15) * 1000L
         DynamicIslandController.showAlert(
-            title = title.ifBlank { "念念提醒" },
+            title = title.ifBlank { "Muse 提醒" },
             message = message.ifBlank { "有一条新提醒" },
             accentHex = hex,
             durationMs = clampedMs,
         )
         RingChatAndFeedStore.recordFeed(
             category = FeedCategory.SKILL,
-            title = "灵动岛提醒：${title.ifBlank { "念念提醒" }}",
+            title = "灵动岛提醒：${title.ifBlank { "Muse 提醒" }}",
             detail = message.ifBlank { "有一条新提醒" },
             accentHex = hex,
         )
@@ -129,7 +129,7 @@ class ButlerSkillExecutor(context: Context) {
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour)
             putExtra(AlarmClock.EXTRA_MINUTES, minute)
-            putExtra(AlarmClock.EXTRA_MESSAGE, message.ifBlank { "念念提醒闹钟" })
+            putExtra(AlarmClock.EXTRA_MESSAGE, message.ifBlank { "Muse 提醒闹钟" })
             putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -138,14 +138,14 @@ class ButlerSkillExecutor(context: Context) {
             val timeLabel = String.format("%02d:%02d", hour, minute)
             DynamicIslandController.showAlert(
                 title = "已定好闹钟 $timeLabel",
-                message = message.ifBlank { "念念已帮你设好系统闹钟" },
+                message = message.ifBlank { "Muse 已帮你设好系统闹钟" },
                 accentHex = 0xFF34D399L,
                 durationMs = 5_000L,
             )
             RingChatAndFeedStore.recordFeed(
                 category = FeedCategory.SKILL,
                 title = "已设系统闹钟 $timeLabel",
-                detail = message.ifBlank { "念念提醒闹钟" },
+                detail = message.ifBlank { "Muse 提醒闹钟" },
                 accentHex = 0xFF34D399L,
             )
             JSONObject().put("status", "scheduled").put("time", timeLabel).put("message", message)
@@ -170,7 +170,7 @@ class ButlerSkillExecutor(context: Context) {
             appContext.startActivity(launchIntent)
             DynamicIslandController.showAlert(
                 title = "正在打开 $raw",
-                message = "由云端念念启动 ($resolvedPkg)",
+                message = "由云端 Muse 启动 ($resolvedPkg)",
                 accentHex = 0xFF38BDF8L,
                 durationMs = 3_500L,
             )

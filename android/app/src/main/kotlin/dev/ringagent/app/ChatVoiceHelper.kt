@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.util.Log
@@ -13,13 +14,11 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
 /**
  * 聊天框双向语音工具：
@@ -225,54 +224,18 @@ object ChatVoicePlayer {
         _playingMessageId.value = null
     }
 
-    /**
-     * 在语音通话场景下阻塞播放开场白音频（走 USAGE_VOICE_COMMUNICATION 通话通道，
-     * 跟随 CallAudioRouter 锁定的蓝牙 SCO / 听筒 / 免提），播放完毕后自动释放资源；
-     * 若通话被用户提前挂断导致协程取消，会立即中断播报并释放 MediaPlayer。
-     */
-    suspend fun playCallGreetingBlocking(file: File): Boolean {
-        if (!file.exists() || file.length() <= 0L) return false
-        stop()
-        return suspendCancellableCoroutine { cont ->
-            var localPlayer: MediaPlayer? = null
-            fun releaseQuietly() {
-                val p = localPlayer
-                localPlayer = null
-                if (p != null) {
-                    runCatching { if (p.isPlaying) p.stop() }
-                    runCatching { p.release() }
-                }
+    /** 读取本地语音文件的真实播放时长（秒），至少返回 1 秒。 */
+    fun readAudioDurationSec(file: File): Int {
+        if (!file.exists() || file.length() <= 0L) return 1
+        return runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L
+                ((ms + 500L) / 1000L).toInt().coerceAtLeast(1)
+            } finally {
+                runCatching { retriever.release() }
             }
-            cont.invokeOnCancellation { releaseQuietly() }
-
-            runCatching {
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    setDataSource(file.absolutePath)
-                    setOnCompletionListener {
-                        releaseQuietly()
-                        if (cont.isActive) cont.resume(true)
-                    }
-                    setOnErrorListener { _, what, extra ->
-                        Log.e(TAG, "Call greeting playback error what=$what extra=$extra")
-                        releaseQuietly()
-                        if (cont.isActive) cont.resume(false)
-                        true
-                    }
-                    prepare()
-                    start()
-                }
-                localPlayer = mp
-            }.onFailure { err ->
-                Log.e(TAG, "Failed to start call greeting playback: ${err.message}", err)
-                releaseQuietly()
-                if (cont.isActive) cont.resume(false)
-            }
-        }
+        }.getOrDefault(1)
     }
 }
