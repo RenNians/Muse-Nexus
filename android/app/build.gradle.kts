@@ -71,7 +71,7 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     // Android 单元测试运行在 JVM 上，显式提供 org.json 的真实实现，避免官方事件解析测试只跑桩代码。
-    testImplementation("org.json:json:20231013")
+    testImplementation("org.json:json:20261213")
     implementation(project(":core-media"))
     implementation(project(":feature-call"))
     implementation(project(":feature-wakeup"))
