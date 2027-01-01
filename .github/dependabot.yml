@@ -13,3 +13,14 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     labels: ["dependencies"]
+    ignore:
+      # 这些依赖与 Compose 编译器、Android 构建工具链或桌面测试基线绑定，
+      # 跨主版本升级必须单独建迁移分支验证，不能让 Dependabot 自动提交未经验证的迁移。
+      - dependency-name: "com.android.application"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "org.jetbrains.kotlin.plugin.compose"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "androidx.compose:compose-bom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "org.json:json"
+        update-types: ["version-update:semver-major"]
