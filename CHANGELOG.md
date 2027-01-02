@@ -2,6 +2,62 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.8.0-beta] - 2027-01-03
+
+阶段七大版本预发布：全新 5 步新手引导与端侧声纹锁引导自测、Android 9–16 多设备/挖孔/前台服务全兼容、受控手机操控端到端提速与灵动岛/通话协同重构、核心大文件模块化拆包，以及独立安全隐私与交互审计的全面加固。沿用同一升级签名，可直接覆盖安装并保留全部本地数据。
+
+### 新增 / Added
+
+- **全新 5 步新手引导（Onboarding）与端侧声纹引导体验**：
+  - 按首次安装用户动线重构为「欢迎说明 → 官方配对连接 → 离线唤醒词与端侧声纹锁 → 权限与灵动岛/小组件指引 → 工具边界与完成」5 步引导，每一步支持跳过与回看；桌面小组件采用系统标准添加指引，不强弹国产 ROM 易失效的固定弹窗；
+  - 新增端侧声纹锁推荐朗读提示句库、声纹录入质量评分（过短/过轻/削波/一致性实时反馈）与引导页/设置页内一键「自测声纹」闭环验证，同时支持随时一键清空或重录。
+- **受控手机操控端到端提速（6B 性能优化）**：
+  - 新增 Root 常驻复用 Shell 通道（`PersistentRootShell`），消除单步重复拉起 `su` 进程开销；
+  - 新增「混合加速读屏」能力：当选用 Root 或 Shizuku 引擎且同时开启独立受控无障碍服务时，自动优先用内存无障碍通道快速读取界面树（~20–50ms），写入动作仍严格走用户选定引擎；
+  - 新增写操作自动附带 `after_ui` 最新界面快照、事件驱动页面稳定检测（`PhoneControlStabilizer`）、输入操作新增 `clear_first` / `submit` 参数、优先级截断（优先保留底部交互按钮并省略纯展示文本冗余字段以压缩 Token）以及无障碍后台线程直出 JPEG 的零 PNG 截屏管线。
+- **灵动岛、实时通话与手机操控深度协同**：
+  - 开启 6B 总开关后直接复用现有灵动岛待命胶囊自动亮起，支持在任意应用内一键启停、打开设置或触发红色急停；
+  - 操控间隙收到云端 Muse 新消息时自动浮现 5 秒消息卡片（附带急停按钮，且绝不覆盖高危资金确认卡）；
+  - 实时通话与受控操控支持无缝并存，来电/通话页面新增一键进入「操控模式」入口，并支持在通话卡片中联动操控状态。
+- **Android 9–16 跨设备与前台服务策略兼容**：
+  - 抽离纯 Kotlin `ForegroundServicePolicy` 与动态挖孔/折叠屏/横竖屏几何适配策略，按系统 API 级别动态裁剪前台服务类型（规避 Android 14+ 未授权 `MICROPHONE`/`MEDIA_PROJECTION` 声明崩溃与 Android 15/16 后台启动限制）。
+
+### 优化 / Changed
+
+- **大文件克制模块化拆包**：拆分设置页、聊天页与核心控制器中职责耦合的模块（通用组件、媒体气泡、文件卡片、输入栏、通话音频桥接、设备指令构建、纯策略路由器与响应组装器），提升可读性与 JVM 单测覆盖率。
+- **6B 权限状态实时刷新**：修复授权无障碍或 Shizuku 后设置页状态不立即更新的问题，接入生命周期 `ON_RESUME`、无障碍服务连接流与 Shizuku 授权回调实时同步。
+
+### 安全与隐私加固 / Security
+
+- **Android 11+ 安全窗口（`FLAG_SECURE`）Fail-Closed 拦截**：Root 与 Shizuku 截屏前同时校验 `dumpsys window displays` 与 `dumpsys window windows`，无法确认焦点窗或同屏存在任意可见 `SECURE` 覆盖窗（如安全键盘、分屏银行/支付窗）时一律拒绝截屏。
+- **锁屏物理边界与跨窗口防泄密**：锁屏状态下禁止通过来电页或灵动岛解除急停/开启操控，并在锁屏来电页隐藏操控入口；UI 树构建强制过滤 `com.android.systemui` 顶部横幅通知与分屏另一侧无关窗口，并拦截同屏可见黑名单应用。
+- **防确认后界面偷换（TOCTOU）与防盲写**：高危操作经用户确认后二次复核配置、锁屏与权威前台页面；截屏前后双重策略校验；移除无目标时盲写首个可编辑框的危险回退，并在无障碍原生输入前校验敏感字段；引导页与设置页 SDK Token 输入框改为默认密文掩码并支持显隐切换。
+
+### 修复 / Fixed
+
+- **灵动岛交互与防裁切修复**：横屏或小屏设备下展开卡片中间内容区支持平滑滚动，防止底部确认、急停与挂断按钮被裁切；修复急停状态下通话卡片操控按钮状态反转；修复拖拽手势被音量/步骤刷新打断；回到前台或结束操控时立即清空后台消息摘要防止残留；修复隐藏过渡动画期间阻滞后续通知的问题。
+- **引导子页返回重置与声纹录音状态冲突**：提升引导步骤记忆状态，从第 5 步跳转工具权限页返回不再重置回第 1 步；声纹录入与自测拆分为独立工作状态，切页或退入后台时自动中止录音。
+- **Root/Shizuku 管道超时可靠性修复**：修复 Shizuku 子进程超时死代码并改用独立守护线程读取；Root 常驻 Shell 改用会话级一次性读线程，防止超时残留子进程卡死后续重建会话，冷启动自动清理过期临时文件。
+
+### 验证 / Verification
+
+- 仓库开源门禁（`python scripts/check_repository.py --tag v0.8.0-beta`）、第三方离线模型校验（`python scripts/fetch_third_party_assets.py --check`）、`:app:lintDebug` 与 `:app:assembleRelease` 全部通过（0 编译错误，0 Lint 错误）。
+- 全量 JVM 单元测试扩充至 **40 个测试类 / 266 项用例**全部通过，覆盖 6B 引擎路由、稳定检测、响应组装、跨窗口过滤与分屏黑名单、`FLAG_SECURE` Fail-Closed、端侧声纹质量策略、前台服务分级策略及灵动岛状态机与多挖孔几何适配。
+- 受控手机操控提速实测耗时、真机 Android 11+ 银行/支付页面 `FLAG_SECURE` Fail-Closed 拦截、横屏/小屏灵动岛滚动、通话中切换操控模式及真人声纹录入自测待在真实设备安装本预发布包后进一步实测复核。
+
+### 已知限制 / Known limitations
+
+- 受控手机操控仍为实验性功能（默认关闭），混合加速读屏需同时开启独立受控无障碍服务；不同厂商 ROM 对后台保活、无障碍手势及输入法的限制仍存在差异，遇到兼容问题请附机型、Android 版本与审计日志反馈。
+- 本版本为 ARM 预发布（Android 9 / API 28+）；云端 VM 休眠唤醒与服务可用性仍受官方服务端策略约束。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.8.0-beta (public pre-release)
+
+Stage 7 milestone pre-release delivering a redesigned 5-step onboarding flow with guided on-device voiceprint prompts, quality scoring, and self-test verification; Android 9–16 multi-device, cutout, and foreground-service compatibility (`ForegroundServicePolicy`); major end-to-end speedups for experimental controlled phone control (persistent Root shell, hybrid fast Accessibility UI reading when paired with Root/Shizuku, automatic `after_ui` snapshots, event-driven UI stabilization, `clear_first`/`submit` input options, interactive-first UI tree truncation, zero-PNG JPEG screenshots); Dynamic Island & active-call coexistence with automatic standby pill activation, live permission refresh, and in-call control mode entry; restrained modularization of large UI and controller files; and comprehensive security & UX audit hardening (Android 11+ Fail-Closed `FLAG_SECURE` detection, lockscreen boundaries, cross-window notification & split-screen blacklist filtering, post-confirmation TOCTOU re-verification, masked SDK token fields, scrollable compact/landscape island cards, and non-blocking gesture/transition fixes). Verified with 40 test classes / 266 JVM unit tests, lint, release build, and repository gates; reuses the existing upgrade signing chain for in-place updates without wiping data.
+
 ## [0.7.4-beta] - 2027-01-02
 
 针对 `v0.7.3-beta` 真机实测中云端休眠误报「配对凭据已失效」的快速根因热修版本；沿用同一升级签名，可直接覆盖安装保留全部数据。

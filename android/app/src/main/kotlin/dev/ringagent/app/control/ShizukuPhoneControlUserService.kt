@@ -39,15 +39,22 @@ class ShizukuPhoneControlUserService : IPhoneControlShellService.Stub {
     }
 
     override fun isForegroundWindowSecure(): Boolean {
-        val out = execArgs(listOf("dumpsys", "window", "windows"), timeoutSec = 4).second
-        return detectFocusedWindowSecureFlag(out)
+        val displays = execArgs(listOf("dumpsys", "window", "displays"), timeoutSec = 4).second
+        val windows = execArgs(listOf("dumpsys", "window", "windows"), timeoutSec = 4).second
+        return detectFocusedWindowSecureFlag(windows, displays)
     }
 
     override fun dumpUiHierarchyXml(): String {
         val tmpFile = File("/data/local/tmp/nexus_pc_shizuku_ui.xml")
         return try {
-            val (code, _) = execArgs(listOf("uiautomator", "dump", tmpFile.absolutePath), timeoutSec = 8)
-            if (code == 0 && tmpFile.exists() && tmpFile.length() > 0L) {
+            // 优先使用 --compressed 跳过无语义空壳布局容器（提速 30%~50%），失败自动回退标准 dump。
+            val (code1, _) = execArgs(listOf("uiautomator", "dump", "--compressed", tmpFile.absolutePath), timeoutSec = 7)
+            if (code1 == 0 && tmpFile.exists() && tmpFile.length() > 0L) {
+                val compressed = tmpFile.readText(Charsets.UTF_8)
+                if (compressed.contains("<hierarchy")) return compressed
+            }
+            val (code2, _) = execArgs(listOf("uiautomator", "dump", tmpFile.absolutePath), timeoutSec = 8)
+            if (code2 == 0 && tmpFile.exists() && tmpFile.length() > 0L) {
                 tmpFile.readText(Charsets.UTF_8)
             } else {
                 ""
@@ -82,6 +89,21 @@ class ShizukuPhoneControlUserService : IPhoneControlShellService.Stub {
         return execArgs(listOf("input", "keyevent", keyCode.toString()), timeoutSec = 5).first == 0
     }
 
+    override fun clearFocusedText(): Boolean {
+        // Android 12+ 优先 Ctrl+A + DEL；低版本自动回落 MOVE_END + 批量退格，跨版本兼容且绝不误打字。
+        val ctrlAOk = execArgs(listOf("input", "keycombination", "113", "29"), timeoutSec = 4).first == 0
+        if (ctrlAOk) {
+            return execArgs(listOf("input", "keyevent", "67"), timeoutSec = 4).first == 0
+        }
+        val fallbackArgs = buildList(28) {
+            add("input")
+            add("keyevent")
+            add("123")
+            repeat(24) { add("67") }
+        }
+        return execArgs(fallbackArgs, timeoutSec = 5).first == 0
+    }
+
     override fun captureScreenPng(): ByteArray {
         if (isForegroundWindowSecure()) return ByteArray(0)
         val tmpFile = File("/data/local/tmp/nexus_pc_shizuku_cap.png")
@@ -99,26 +121,53 @@ class ShizukuPhoneControlUserService : IPhoneControlShellService.Stub {
         }
     }
 
+    /**
+     * 限时执行固定参数数组子进程：使用独立守护线程异步消费标准输出流，
+     * 彻底修复旧版同步 `readText()` 阻塞导致 `waitFor(timeoutSec)` 沦为死代码的挂死隐患。
+     */
     private fun execArgs(args: List<String>, timeoutSec: Long): Pair<Int, String> {
         return runCatching {
             val proc = ProcessBuilder(args).redirectErrorStream(true).start()
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+            val outBuffer = StringBuilder(256)
+            val readerThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { br ->
+                        val chunk = CharArray(2048)
+                        while (true) {
+                            val n = br.read(chunk)
+                            if (n < 0) break
+                            if (outBuffer.length < MAX_CMD_OUTPUT_CHARS) {
+                                outBuffer.append(chunk, 0, minOf(n, MAX_CMD_OUTPUT_CHARS - outBuffer.length))
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                name = "nexus-shizuku-reader"
+                isDaemon = true
+                start()
+            }
+            val finished = proc.waitFor(timeoutSec.coerceAtLeast(1L), TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+                runCatching { readerThread.join(300L) }
                 return@runCatching -1 to ""
             }
-            proc.exitValue() to out
+            runCatching { readerThread.join(500L) }
+            proc.exitValue() to outBuffer.toString()
         }.getOrDefault(-1 to "")
     }
 
     companion object {
         private const val MAX_COORD = 10_000
         private const val MAX_RAW_PNG_BYTES = 16L * 1024L * 1024L
+        private const val MAX_CMD_OUTPUT_CHARS = 2 * 1024 * 1024
         private val ALLOWED_KEYCODES = setOf(
             PhoneControlSafeKey.BACK.androidKeyCode,
             PhoneControlSafeKey.HOME.androidKeyCode,
             PhoneControlSafeKey.RECENTS.androidKeyCode,
+            ClipboardPasteHelper.KEYCODE_ENTER,
             ClipboardPasteHelper.KEYCODE_PASTE,
         )
 
@@ -135,24 +184,57 @@ class ShizukuPhoneControlUserService : IPhoneControlShellService.Stub {
             return "$pkg/$fullAct"
         }
 
-        internal fun detectFocusedWindowSecureFlag(dumpsysWindows: String): Boolean {
-            if (dumpsysWindows.isBlank()) return false
-            val focusedName = focusComponentRegex.find(dumpsysWindows)?.let {
-                "${it.groupValues[1]}/${it.groupValues[2]}"
+        internal fun detectFocusedWindowSecureFlag(
+            dumpsysWindows: String,
+            dumpsysDisplays: String = "",
+        ): Boolean {
+            if (dumpsysWindows.isBlank()) return true
+            val focusMatch = focusComponentRegex.find(dumpsysDisplays)
+                ?: focusComponentRegex.find(dumpsysWindows)
+            val focusedName = focusMatch?.let { "${it.groupValues[1]}/${it.groupValues[2]}" }
+            val focusedPkg = focusMatch?.groupValues?.get(1)?.trim().orEmpty()
+
+            var inWindowBlock = false
+            var blockMatchesFocus = false
+            var blockHasSecure = false
+            var blockIsVisible = false
+            var sawMatchedBlock = false
+
+            fun flushBlock(): Boolean {
+                if (!inWindowBlock) return false
+                if (blockMatchesFocus) {
+                    sawMatchedBlock = true
+                    if (blockHasSecure) return true
+                }
+                if (blockIsVisible && blockHasSecure) return true
+                return false
             }
-            val lines = dumpsysWindows.lineSequence().toList()
-            var inFocusedBlock = false
-            for (line in lines) {
+
+            for (line in dumpsysWindows.lineSequence()) {
                 val trimmed = line.trim()
                 if (trimmed.startsWith("Window #")) {
-                    inFocusedBlock = focusedName != null && trimmed.contains(focusedName)
-                } else if (inFocusedBlock && trimmed.contains("mAttrs=")) {
-                    if (Regex("""\b(FLAG_SECURE|SECURE)\b""").containsMatchIn(trimmed)) {
-                        return true
+                    if (flushBlock()) return true
+                    inWindowBlock = true
+                    blockMatchesFocus = (focusedName != null && trimmed.contains(focusedName)) ||
+                        (focusedPkg.isNotEmpty() && trimmed.contains(" $focusedPkg/"))
+                    blockHasSecure = false
+                    blockIsVisible = false
+                } else if (inWindowBlock) {
+                    if (trimmed.contains("mAttrs=") && Regex("""\b(FLAG_SECURE|SECURE)\b""").containsMatchIn(trimmed)) {
+                        blockHasSecure = true
+                    }
+                    if (trimmed.contains("mViewVisibility=0x0") &&
+                        (trimmed.contains("mHasSurface=true") || trimmed.contains("isOnScreen=true"))
+                    ) {
+                        blockIsVisible = true
+                    }
+                    if (trimmed.contains("isVisible=true")) {
+                        blockIsVisible = true
                     }
                 }
             }
-            return false
+            if (flushBlock()) return true
+            return focusedName == null || !sawMatchedBlock
         }
     }
 }

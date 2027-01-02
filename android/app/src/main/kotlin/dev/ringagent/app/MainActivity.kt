@@ -2,10 +2,12 @@ package dev.ringagent.app
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -33,6 +35,8 @@ import dev.ringagent.app.island.DynamicIslandAccessibilityService
 import dev.ringagent.app.ui.RingAppActions
 import dev.ringagent.app.ui.RingAppShell
 import dev.ringagent.app.ui.RingAppUiState
+import dev.ringagent.app.ui.SettingsRoute
+import dev.ringagent.app.ui.VoiceprintWorkState
 import dev.ringagent.root.RootGuardManager
 import dev.ringagent.root.RootGuardRule
 import dev.ringagent.root.RootStatus
@@ -58,11 +62,22 @@ class MainActivity : ComponentActivity() {
     private var hasAccessibilityIslandPermission by mutableStateOf(false)
     private var hasFullScreenPermission by mutableStateOf(false)
     private var hasNotificationListenerPermission by mutableStateOf(false)
+    private var hasRecordAudioPermission by mutableStateOf(false)
+    private var hasBluetoothPermission by mutableStateOf(true)
+    private var hasPostNotificationsPermission by mutableStateOf(true)
+    private var hasBatteryOptimizationIgnored by mutableStateOf(false)
+    private var pendingSettingsRoute by mutableStateOf<SettingsRoute?>(null)
+    private var isRecordingVp by mutableStateOf(false)
+    private var isTestingVp by mutableStateOf(false)
+    private var vpWorkState by mutableStateOf(VoiceprintWorkState.IDLE)
+    private var recordingSec by mutableFloatStateOf(0f)
     private var isInForeground by mutableStateOf(true)
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* 权限授权结果由系统自动生效 */ }
+    ) {
+        refreshPermissionFlags()
+    }
 
     private val pickWallpaperLauncher = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -86,22 +101,17 @@ class MainActivity : ComponentActivity() {
 
         voiceprintRecorder = VoiceprintSampleRecorder(this)
         chatVoiceRecorder = ChatVoiceRecorder(this)
-        hasOverlayPermission = Settings.canDrawOverlays(this)
-        hasAccessibilityIslandPermission = DynamicIslandAccessibilityService.isEnabledInSettings(this)
-        hasFullScreenPermission = FullScreenIntentAccess.isGranted(this)
-        hasNotificationListenerPermission = NotificationManagerCompat
-            .getEnabledListenerPackages(this)
-            .contains(packageName)
+        refreshPermissionFlags()
+        consumeNavigationIntent(intent)
 
-        val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
-            needed.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        // 新用户首次安装进入引导页时，绝不在 onCreate 暴力弹出权限框；
+        // 仅对已完成初始化引导的回访用户按需补齐缺失的核心运行时权限。
+        if (AppearanceStore.state.value.onboardingCompleted) {
+            val missing = collectMissingCorePermissions()
+            if (missing.isNotEmpty()) {
+                requestPermissionsLauncher.launch(missing.toTypedArray())
+            }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        requestPermissionsLauncher.launch(needed.toTypedArray())
 
         val vpEngine = OnDeviceVoiceprintEngine.getInstance(this)
         val museController = MuseGadgetController.getInstance(this)
@@ -212,9 +222,8 @@ class MainActivity : ComponentActivity() {
                 // 手机端本地声纹锁状态
                 var vpStatus by remember { mutableStateOf<LocalVoiceprintStatus?>(null) }
                 var vpMessage by remember { mutableStateOf("正在初始化端侧声纹引擎...") }
-                var isRecordingVp by remember { mutableStateOf(false) }
-                var isProcessingVp by remember { mutableStateOf(false) }
-                var recordingSec by remember { mutableFloatStateOf(0f) }
+                var vpTestResult by remember { mutableStateOf("") }
+                var vpTestPassed by remember { mutableStateOf<Boolean?>(null) }
 
                 fun refreshLocalVoiceprintStatus() {
                     scope.launch {
@@ -223,34 +232,50 @@ class MainActivity : ComponentActivity() {
                         vpMessage = when {
                             !st.ready -> st.loadError.ifBlank { "本地声纹引擎未就绪" }
                             !st.enabled -> "声纹锁已关闭（官方通话会直接发送麦克风声音）"
-                            st.enrolled -> "已生效（已录 ${st.enrolledCount} 句 · 旁人声音直接在手机端拦截）"
-                            else -> "模型已就绪，录制 3 句你的声音即可开启端侧声纹锁"
+                            st.enrolled -> "已生效（已录 ${st.enrolledCount} 句 · 灵敏度：${st.sensitivity.label}）"
+                            else -> "模型已就绪，照着提词录满 3 句即可开启端侧声纹锁"
                         }
                     }
                 }
 
                 fun enrollCollectedPcmLocally(pcmBytes: ByteArray) {
-                    isProcessingVp = true
-                    vpMessage = "正在手机本地提取 CAM++ 声纹特征..."
+                    vpWorkState = VoiceprintWorkState.ENROLLING
+                    vpMessage = "正在手机本地裁剪静音并提取 CAM++ 声纹特征..."
                     scope.launch {
                         vpEngine.enrollPcm(pcmBytes)
                             .onSuccess { newCount ->
-                                vpStatus = LocalVoiceprintStatus(
-                                    ready = true,
-                                    enabled = vpEngine.isLockEnabled(),
-                                    enrolled = newCount > 0,
-                                    enrolledCount = newCount,
-                                )
-                                vpMessage = if (newCount >= 3) {
-                                    "已录入第 $newCount 句，端侧声纹锁已全面生效"
+                                val st = vpEngine.getStatus()
+                                vpStatus = st
+                                vpTestResult = ""
+                                vpTestPassed = null
+                                vpMessage = if (newCount >= VoiceprintPolicy.RECOMMENDED_SAMPLE_COUNT) {
+                                    "已录入第 $newCount 句，端侧声纹锁已全面生效，可点右侧「试说一句测准度」验证"
                                 } else {
-                                    "已录入第 $newCount/3 句，建议再录 ${3 - newCount} 句不同语气的话"
+                                    "已录入第 $newCount/${VoiceprintPolicy.RECOMMENDED_SAMPLE_COUNT} 句，建议再录 ${VoiceprintPolicy.RECOMMENDED_SAMPLE_COUNT - newCount} 句"
                                 }
                             }
                             .onFailure { err ->
                                 vpMessage = "录入失败：${err.message ?: "未知错误"}"
                             }
-                        isProcessingVp = false
+                        vpWorkState = VoiceprintWorkState.IDLE
+                    }
+                }
+
+                fun verifyCollectedTestPcmLocally(pcmBytes: ByteArray) {
+                    vpWorkState = VoiceprintWorkState.VERIFYING
+                    vpTestResult = "正在用本地 CAM++ 模型比对声纹..."
+                    vpTestPassed = null
+                    scope.launch {
+                        vpEngine.verifySamplePcm(pcmBytes)
+                            .onSuccess { check ->
+                                vpTestPassed = check.isOwner
+                                vpTestResult = VoiceprintPolicy.formatSelfTestResult(check)
+                            }
+                            .onFailure { err ->
+                                vpTestPassed = false
+                                vpTestResult = "自测未完成：${err.message ?: "请清晰说话后再试"}"
+                            }
+                        vpWorkState = VoiceprintWorkState.IDLE
                     }
                 }
 
@@ -313,6 +338,10 @@ class MainActivity : ComponentActivity() {
                     hasAccessibilityIslandPermission = hasAccessibilityIslandPermission || a11yServiceActive != null,
                     hasFullScreenPermission = hasFullScreenPermission,
                     hasNotificationListenerPermission = hasNotificationListenerPermission,
+                    hasRecordAudioPermission = hasRecordAudioPermission,
+                    hasBluetoothPermission = hasBluetoothPermission,
+                    hasPostNotificationsPermission = hasPostNotificationsPermission,
+                    hasBatteryOptimizationIgnored = hasBatteryOptimizationIgnored,
                     fileSettings = fileSettings,
                     notifForwardEnabled = notifForwardEnabled,
                     notifStats = notifStats,
@@ -331,8 +360,12 @@ class MainActivity : ComponentActivity() {
                     vpStatus = vpStatus,
                     vpMessage = vpMessage,
                     isRecordingVp = isRecordingVp,
-                    isProcessingVp = isProcessingVp,
+                    isTestingVp = isTestingVp,
+                    isProcessingVp = vpWorkState != VoiceprintWorkState.IDLE,
+                    vpWorkState = vpWorkState,
                     recordingSec = recordingSec,
+                    vpTestResult = vpTestResult,
+                    vpTestPassed = vpTestPassed,
                 )
 
                 fun playOrSynthesizeTts(msg: ChatUiMessage) {
@@ -696,6 +729,36 @@ class MainActivity : ComponentActivity() {
                     onOpenDefaultAssistantSettings = {
                         runCatching { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
                     },
+                    onRequestCorePermissions = {
+                        val missing = collectMissingCorePermissions()
+                        if (missing.isNotEmpty()) {
+                            requestPermissionsLauncher.launch(missing.toTypedArray())
+                        } else {
+                            refreshPermissionFlags()
+                            Toast.makeText(this, "基础运行时权限已全部就绪", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRequestBluetoothPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            requestPermissionsLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.BLUETOOTH_CONNECT,
+                                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                                ),
+                            )
+                        } else {
+                            refreshPermissionFlags()
+                        }
+                    },
+                    onRequestMicrophonePermission = {
+                        requestPermissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    },
+                    onOpenBatteryOptimizationSettings = {
+                        openBatteryOptimizationSettings()
+                    },
+                    onOpenAppDetailsSettings = {
+                        openAppDetailsSettings()
+                    },
                     onFileSettingsChange = { updated ->
                         fileSettings = updated
                         fileTransferManager.saveSettings(updated)
@@ -706,14 +769,19 @@ class MainActivity : ComponentActivity() {
                         notifStats = NotificationForwardingStore.getStats(this)
                     },
                     onToggleKws = { enabled ->
-                        kwsEnabled = enabled
-                        wakeWordController.setEnabled(enabled)
-                        ContextCompat.startForegroundService(
-                            this,
-                            Intent(this, NexusForegroundService::class.java).apply {
-                                action = NexusForegroundService.ACTION_SYNC_WAKEWORD
-                            },
-                        )
+                        if (enabled && !hasRecordAudioPermission) {
+                            requestPermissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            Toast.makeText(this, "请先授予麦克风权限后再开启离线语音唤醒", Toast.LENGTH_SHORT).show()
+                        } else {
+                            kwsEnabled = enabled
+                            wakeWordController.setEnabled(enabled)
+                            ContextCompat.startForegroundService(
+                                this,
+                                Intent(this, NexusForegroundService::class.java).apply {
+                                    action = NexusForegroundService.ACTION_SYNC_WAKEWORD
+                                },
+                            )
+                        }
                     },
                     onToggleKwsScreenOnOnly = { screenOnOnly ->
                         kwsScreenOnOnly = screenOnOnly
@@ -818,62 +886,133 @@ class MainActivity : ComponentActivity() {
                         museTokenHintMsg = "已解除 Muse 设备配对"
                     },
                     onToggleVoiceprintRecord = {
-                        if (!isRecordingVp) {
-                            recordingSec = 0f
-                            val started = voiceprintRecorder.start(
-                                onDurationUpdate = { sec -> runOnUiThread { recordingSec = sec } },
-                                onAutoStopped = { bytes ->
-                                    runOnUiThread {
-                                        isRecordingVp = false
-                                        enrollCollectedPcmLocally(bytes)
-                                    }
-                                },
-                                onError = { msg ->
-                                    runOnUiThread {
-                                        isRecordingVp = false
-                                        vpMessage = msg
-                                    }
-                                },
-                            )
-                            if (started) {
-                                isRecordingVp = true
-                                vpMessage = "正在录音，请用平时打电话的语气说一句 2~4 秒的话..."
+                        if (!isTestingVp) {
+                            if (!hasRecordAudioPermission) {
+                                requestPermissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            } else if (!isRecordingVp) {
+                                recordingSec = 0f
+                                val started = voiceprintRecorder.start(
+                                    onDurationUpdate = { sec -> runOnUiThread { recordingSec = sec } },
+                                    onAutoStopped = { bytes ->
+                                        runOnUiThread {
+                                            isRecordingVp = false
+                                            enrollCollectedPcmLocally(bytes)
+                                        }
+                                    },
+                                    onError = { msg ->
+                                        runOnUiThread {
+                                            isRecordingVp = false
+                                            vpMessage = msg
+                                        }
+                                    },
+                                )
+                                if (started) {
+                                    isRecordingVp = true
+                                    vpMessage = "正在录音，请照着提词自然朗读 2~5 秒后点停止..."
+                                }
+                            } else {
+                                isRecordingVp = false
+                                val bytes = voiceprintRecorder.stopAndCollect()
+                                enrollCollectedPcmLocally(bytes)
                             }
-                        } else {
-                            isRecordingVp = false
-                            val bytes = voiceprintRecorder.stopAndCollect()
-                            enrollCollectedPcmLocally(bytes)
                         }
                     },
+                    onToggleVoiceprintSelfTest = {
+                        if (!isRecordingVp) {
+                            if (!hasRecordAudioPermission) {
+                                requestPermissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            } else if (!isTestingVp) {
+                                recordingSec = 0f
+                                vpTestPassed = null
+                                val started = voiceprintRecorder.start(
+                                    onDurationUpdate = { sec -> runOnUiThread { recordingSec = sec } },
+                                    onAutoStopped = { bytes ->
+                                        runOnUiThread {
+                                            isTestingVp = false
+                                            verifyCollectedTestPcmLocally(bytes)
+                                        }
+                                    },
+                                    onError = { msg ->
+                                        runOnUiThread {
+                                            isTestingVp = false
+                                            vpTestPassed = false
+                                            vpTestResult = msg
+                                        }
+                                    },
+                                )
+                                if (started) {
+                                    isTestingVp = true
+                                    vpTestResult = "正在收音，请随便说一句 2~3 秒的话测试本人通过率（或播放旁人语音测试拦截）..."
+                                }
+                            } else {
+                                isTestingVp = false
+                                val bytes = voiceprintRecorder.stopAndCollect()
+                                verifyCollectedTestPcmLocally(bytes)
+                            }
+                        }
+                    },
+                    onCancelVoiceprintCapture = { cancelActiveVoiceprintCapture() },
                     onToggleVoiceprintLock = { enabled ->
                         val st = vpEngine.setLockEnabled(enabled)
                         vpStatus = st
                         vpMessage = when {
                             !st.enabled -> "声纹锁已关闭（官方通话会直接发送麦克风声音）"
-                            st.enrolled -> "端侧声纹锁已开启（已录 ${st.enrolledCount} 句）"
-                            else -> "端侧声纹锁已开启，请先录制 3 句你的声音"
+                            st.enrolled -> "端侧声纹锁已开启（已录 ${st.enrolledCount} 句 · 灵敏度：${st.sensitivity.label}）"
+                            else -> "端侧声纹锁已开启，请先照着提词录制 3 句你的声音"
+                        }
+                    },
+                    onChangeVoiceprintSensitivity = { sensitivity ->
+                        val st = vpEngine.setSensitivity(sensitivity)
+                        vpStatus = st
+                        vpTestResult = ""
+                        vpTestPassed = null
+                        if (st.enabled && st.enrolled) {
+                            vpMessage = "已生效（已录 ${st.enrolledCount} 句 · 灵敏度：${st.sensitivity.label}）"
                         }
                     },
                     onRefreshVoiceprint = { refreshLocalVoiceprintStatus() },
                     onClearVoiceprint = {
                         scope.launch {
-                            isProcessingVp = true
+                            vpWorkState = VoiceprintWorkState.CLEARING
                             vpEngine.clearEnrollment()
                                 .onSuccess {
                                     vpStatus = (vpStatus ?: LocalVoiceprintStatus(ready = true)).copy(
                                         enrolled = false,
                                         enrolledCount = 0,
                                     )
-                                    vpMessage = "已清空本地声纹，可以重新录制"
+                                    vpTestResult = ""
+                                    vpTestPassed = null
+                                    vpMessage = "已清空本地声纹，可以照着提词重新录制"
                                 }
                                 .onFailure { err -> vpMessage = "清空失败：${err.message ?: "未知错误"}" }
-                            isProcessingVp = false
+                            vpWorkState = VoiceprintWorkState.IDLE
                         }
                     },
                 )
 
-                RingAppShell(ui = uiState, actions = actions)
+                RingAppShell(
+                    ui = uiState,
+                    actions = actions,
+                    requestedSettingsRoute = pendingSettingsRoute,
+                    onConsumeRequestedSettingsRoute = { pendingSettingsRoute = null },
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeNavigationIntent(intent)
+    }
+
+    private fun consumeNavigationIntent(intent: Intent?) {
+        val rawRoute = intent?.getStringExtra(EXTRA_OPEN_SETTINGS_ROUTE).orEmpty().trim()
+        if (rawRoute.isNotEmpty()) {
+            runCatching { SettingsRoute.valueOf(rawRoute) }.getOrNull()?.let { route ->
+                pendingSettingsRoute = route
+            }
+            intent?.removeExtra(EXTRA_OPEN_SETTINGS_ROUTE)
         }
     }
 
@@ -884,19 +1023,82 @@ class MainActivity : ComponentActivity() {
         DynamicIslandController.onAppForegroundChanged(true)
         val prevOverlay = hasOverlayPermission
         val prevA11y = hasAccessibilityIslandPermission
+        refreshPermissionFlags()
+        // 若刚授予悬浮窗/无障碍盖层权限返回，或已开启灵动岛常驻/手机操控/官方配对，立刻同步核心服务以秒出灵动岛
+        if ((hasOverlayPermission && !prevOverlay) ||
+            (hasAccessibilityIslandPermission && !prevA11y) ||
+            AppearanceStore.state.value.islandPersistentIdle ||
+            dev.ringagent.app.control.PhoneControlStore.currentConfig(this).masterEnabled ||
+            MuseGadgetController.getInstance(this).uiState.value.isPaired
+        ) {
+            ensureCoreServiceRunning()
+        }
+    }
+
+    private fun refreshPermissionFlags() {
         hasOverlayPermission = Settings.canDrawOverlays(this)
         hasAccessibilityIslandPermission = DynamicIslandAccessibilityService.isEnabledInSettings(this)
         hasFullScreenPermission = FullScreenIntentAccess.isGranted(this)
         hasNotificationListenerPermission = NotificationManagerCompat
             .getEnabledListenerPackages(this)
             .contains(packageName)
-        // 若刚授予悬浮窗/无障碍盖层权限返回，或已开启灵动岛常驻/官方配对，立刻同步核心服务以秒出灵动岛
-        if ((hasOverlayPermission && !prevOverlay) ||
-            (hasAccessibilityIslandPermission && !prevA11y) ||
-            AppearanceStore.state.value.islandPersistentIdle ||
-            MuseGadgetController.getInstance(this).uiState.value.isPaired
-        ) {
-            ensureCoreServiceRunning()
+        hasRecordAudioPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        hasBluetoothPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        hasPostNotificationsPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val pm = getSystemService(PowerManager::class.java)
+        hasBatteryOptimizationIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
+    }
+
+    private fun collectMissingCorePermissions(): List<String> = buildList {
+        if (!hasRecordAudioPermission) add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBluetoothPermission) {
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+            add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPostNotificationsPermission) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
         }
     }
 
@@ -911,9 +1113,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun cancelActiveVoiceprintCapture() {
+        if (isRecordingVp || isTestingVp) {
+            voiceprintRecorder.cancel()
+            isRecordingVp = false
+            isTestingVp = false
+            recordingSec = 0f
+        }
+    }
+
     override fun onPause() {
         isInForeground = false
         isActivityInForeground = false
+        cancelActiveVoiceprintCapture()
         DynamicIslandController.onAppForegroundChanged(false)
         super.onPause()
     }
@@ -951,6 +1163,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_SETTINGS_ROUTE = "extra_open_settings_route"
+
         @Volatile
         var isActivityInForeground: Boolean = false
     }

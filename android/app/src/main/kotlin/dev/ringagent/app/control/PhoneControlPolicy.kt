@@ -283,6 +283,7 @@ object PhoneControlPolicy {
         targetLabel: String = "",
         targetNode: UiNodeElement? = null,
         inputTextPreview: String = "",
+        submitAfterInput: Boolean = false,
     ): PhoneControlDecision {
         // 1. 实验性总开关与风险告知前置拦截
         if (!config.masterEnabled || !config.riskAccepted) {
@@ -359,8 +360,9 @@ object PhoneControlPolicy {
         }
 
         // 8. 按三档确认策略判断是否需要在灵动岛弹出确认条
-        val summary = buildActionSummary(actionType, targetLabel, inputTextPreview)
-        val combinedSignal = "$targetLabel ${targetNode?.text.orEmpty()} ${targetNode?.contentDesc.orEmpty()} ${targetNode?.resourceId.orEmpty()}".lowercase()
+        val summary = buildActionSummary(actionType, targetLabel, inputTextPreview, submitAfterInput)
+        val submitSignal = if (actionType == PhoneControlActionType.INPUT && submitAfterInput) " 发送 提交 submit" else ""
+        val combinedSignal = "$targetLabel ${targetNode?.text.orEmpty()} ${targetNode?.contentDesc.orEmpty()} ${targetNode?.resourceId.orEmpty()}$submitSignal".lowercase()
 
         val matchedHighRisk = highRiskActionKeywords.firstOrNull { combinedSignal.contains(it) }
         if (matchedHighRisk != null) {
@@ -473,6 +475,7 @@ object PhoneControlPolicy {
         actionType: PhoneControlActionType,
         targetLabel: String = "",
         inputTextPreview: String = "",
+        submitAfterInput: Boolean = false,
     ): String {
         val cleanTarget = targetLabel.trim().take(24)
         return when (actionType) {
@@ -482,7 +485,8 @@ object PhoneControlPolicy {
             PhoneControlActionType.SWIPE -> if (cleanTarget.isNotEmpty()) "滑动（$cleanTarget）" else "滑动当前页面"
             PhoneControlActionType.INPUT -> {
                 val len = inputTextPreview.length
-                if (cleanTarget.isNotEmpty()) "向「$cleanTarget」输入 $len 字" else "向输入框填入 $len 字"
+                val submitSuffix = if (submitAfterInput) "并提交" else ""
+                if (cleanTarget.isNotEmpty()) "向「$cleanTarget」输入 $len 字$submitSuffix" else "向输入框填入 $len 字$submitSuffix"
             }
             PhoneControlActionType.KEY -> if (cleanTarget.isNotEmpty()) "执行导航键「$cleanTarget」" else "执行系统导航键"
         }

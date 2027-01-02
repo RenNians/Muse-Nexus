@@ -45,19 +45,21 @@ class AccessibilityControlEngine(
 
     override suspend fun readForegroundContext(): ForegroundAppContext? = withContext(Dispatchers.Main.immediate) {
         val service = PhoneControlAccessibilityService.activeService.value ?: return@withContext null
+        // 严格 Fail-Closed：rootInActiveWindow 为空（受限窗口、锁屏或下拉系统面板）时绝不回落过期白名单缓存。
         val rootPkg = runCatching { service.rootInActiveWindow?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+        if (rootPkg.isEmpty()) return@withContext null
         val cached = PhoneControlAccessibilityService.foregroundContext.value
-        when {
-            rootPkg.isNotEmpty() -> ForegroundAppContext(
-                packageName = rootPkg,
-                activityName = cached?.takeIf { it.packageName == rootPkg }?.activityName.orEmpty(),
-            )
-            cached != null -> cached
-            else -> null
-        }
+        ForegroundAppContext(
+            packageName = rootPkg,
+            activityName = cached?.takeIf { it.packageName == rootPkg }?.activityName.orEmpty(),
+        )
     }
 
-    override suspend fun inspectUiTree(screenWidth: Int, screenHeight: Int): Result<UiTreeSnapshot> {
+    override suspend fun inspectUiTree(
+        screenWidth: Int,
+        screenHeight: Int,
+        knownForeground: ForegroundAppContext?,
+    ): Result<UiTreeSnapshot> {
         val service = PhoneControlAccessibilityService.activeService.value
             ?: return Result.failure(IllegalStateException("无障碍操控服务未连接"))
         val captured = withContext(Dispatchers.Main.immediate) {
@@ -65,9 +67,11 @@ class AccessibilityControlEngine(
         } ?: return Result.failure(IllegalStateException("当前无法读取活动窗口控件树"))
 
         val (fg, rawNodes) = captured
+        val resolvedPkg = fg.packageName.ifBlank { knownForeground?.packageName.orEmpty() }
+        val resolvedAct = fg.activityName.ifBlank { knownForeground?.activityName.orEmpty() }
         val snapshot = PhoneControlUiTreeParser.buildSnapshot(
-            packageName = fg.packageName,
-            activityName = fg.activityName,
+            packageName = resolvedPkg,
+            activityName = resolvedAct,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             capturedAtMs = System.currentTimeMillis(),
@@ -97,21 +101,25 @@ class AccessibilityControlEngine(
         return if (dispatched) Result.success(Unit) else Result.failure(IllegalStateException("无障碍滑动手势被系统取消"))
     }
 
-    override suspend fun inputText(text: String, targetNode: UiNodeElement?): Result<Unit> {
+    override suspend fun inputText(
+        text: String,
+        targetNode: UiNodeElement?,
+        clearFirst: Boolean,
+        submit: Boolean,
+    ): Result<Boolean> {
         val service = PhoneControlAccessibilityService.activeService.value
             ?: return Result.failure(IllegalStateException("无障碍操控服务未连接"))
-        // 若指定了目标输入框但尚未聚焦，先轻点其中心唤醒焦点再写入文本。
         if (targetNode != null) {
-            val nativeOk = withContext(Dispatchers.Main.immediate) {
-                runCatching { service.tryNativeSetText(text, targetNode) }.getOrDefault(false)
+            val (nativeOk, nativeSub) = withContext(Dispatchers.Main.immediate) {
+                runCatching { service.tryNativeSetText(text, targetNode, clearFirst, submit) }.getOrDefault(false to false)
             }
-            if (nativeOk) return Result.success(Unit)
+            if (nativeOk) return Result.success(nativeSub)
             service.dispatchTapGesture(targetNode.bounds.centerX, targetNode.bounds.centerY)
         }
-        val ok = withContext(Dispatchers.Main.immediate) {
-            runCatching { service.tryNativeSetText(text, targetNode) }.getOrDefault(false)
+        val (ok, submitted) = withContext(Dispatchers.Main.immediate) {
+            runCatching { service.tryNativeSetText(text, targetNode, clearFirst, submit) }.getOrDefault(false to false)
         }
-        return if (ok) Result.success(Unit) else Result.failure(IllegalStateException("未能定位到可编辑的非密码输入框"))
+        return if (ok) Result.success(submitted) else Result.failure(IllegalStateException("未能定位到可编辑的非密码输入框"))
     }
 
     override suspend fun pressKey(key: PhoneControlSafeKey): Result<Unit> {

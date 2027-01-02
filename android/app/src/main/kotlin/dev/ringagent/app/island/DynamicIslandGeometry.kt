@@ -73,6 +73,8 @@ object DynamicIslandGeometry {
     const val MAX_SCREEN_HEIGHT_RATIO = 0.40f
     const val MIN_EXPANDED_HEIGHT_DP = 176f
     const val MAX_EXPANDED_HEIGHT_ABS_DP = 380f
+    const val LANDSCAPE_MIN_EXPANDED_HEIGHT_DP = 148f
+    const val LANDSCAPE_MAX_EXPANDED_HEIGHT_DP = 240f
     private const val CENTER_FRACTION_MIN = 0.38f
     private const val CENTER_FRACTION_MAX = 0.62f
 
@@ -95,7 +97,7 @@ object DynamicIslandGeometry {
         compactScale: Float = 1.0f,
     ): IslandWindowPlacement {
         val safeW = metrics.screenWidthDp.coerceAtLeast(320f)
-        val safeH = metrics.screenHeightDp.coerceAtLeast(480f)
+        val safeH = metrics.screenHeightDp.coerceAtLeast(300f)
         val safeStatusBar = metrics.statusBarHeightDp.coerceIn(20f, 72f)
         val safeScale = compactScale.coerceIn(MIN_COMPACT_SCALE, MAX_COMPACT_SCALE)
         val alignment = resolveCutoutAlignment(metrics)
@@ -116,29 +118,47 @@ object DynamicIslandGeometry {
         val compactPillHeightDp = (DEFAULT_COMPACT_HEIGHT_DP * safeScale).coerceIn(21f, 36f)
 
         // 锚点计算：
-        // - 无障碍盖层模式：在状态栏高度内垂直居中（自然贴合前摄挖孔圆心，不顶死最上缘黑边），可微调至 0dp；
+        // - 无障碍盖层模式：竖屏时垂直居中于状态栏（居中挖孔自然包住镜头，左/右挖孔居中避开侧边镜头）；
+        //   横屏时贴合状态栏顶部安全区，减少对横屏视频/游戏画面上沿的侵入；
         // - 标准悬浮窗降级模式：Android 12+ 禁止普通悬浮窗盖在状态栏上方，因此强制保护底线在状态栏下方 +6dp，
         //   避免用户负向微调把胶囊推入状态栏触摸拦截区导致点不动。
         val anchorTopDp = if (usingAccessibilityOverlay) {
-            val baseTopDp = ((safeStatusBar - compactPillHeightDp) * 0.5f).coerceAtLeast(2f)
-            (baseTopDp + userOffsetDp).coerceIn(0f, safeH * 0.25f)
+            val effectiveBarHeight = if (!metrics.isLandscape && alignment == CutoutAlignment.CENTER) {
+                maxOf(safeStatusBar, metrics.cutoutBottomDp)
+            } else {
+                safeStatusBar
+            }
+            val baseTopDp = if (metrics.isLandscape) {
+                6f
+            } else {
+                ((effectiveBarHeight - compactPillHeightDp) * 0.5f).coerceAtLeast(2f)
+            }
+            (baseTopDp + userOffsetDp).coerceIn(0f, safeH * 0.22f)
         } else {
-            val minSafeTopDp = safeStatusBar + 6f
+            val minSafeTopDp = if (metrics.isLandscape) 8f else safeStatusBar + 6f
             (minSafeTopDp + userOffsetDp.coerceAtLeast(0f)).coerceIn(minSafeTopDp, safeH * 0.25f)
         }
 
-        // 展开宽度自适应窄屏与折叠屏，左右至少留出 12dp 呼吸边距。
-        val expandedCardWidthDp = (safeW - 24f).coerceIn(288f, 376f)
+        // 展开宽度自适应窄屏（360dp）、常规屏与折叠屏/平板（上限 400dp，避免大屏被拉成超长横条）。
+        val maxExpandedWidth = if (safeW >= 600f) 400f else 376f
+        val expandedCardWidthDp = (safeW - 24f).coerceIn(288f, maxExpandedWidth)
 
-        // 严格遵守“展开高度最高占屏 40%”的规格上限。
-        val maxExpandedHeightDp = (safeH * MAX_SCREEN_HEIGHT_RATIO)
-            .coerceIn(MIN_EXPANDED_HEIGHT_DP, MAX_EXPANDED_HEIGHT_ABS_DP)
+        // 竖屏严格遵守“展开高度最高占屏 40%”；横屏屏幕较矮，独立限制避免遮挡视频/游戏主画面。
+        val maxExpandedHeightDp = if (metrics.isLandscape) {
+            (safeH * 0.48f).coerceIn(LANDSCAPE_MIN_EXPANDED_HEIGHT_DP, LANDSCAPE_MAX_EXPANDED_HEIGHT_DP)
+        } else {
+            (safeH * MAX_SCREEN_HEIGHT_RATIO).coerceIn(MIN_EXPANDED_HEIGHT_DP, MAX_EXPANDED_HEIGHT_ABS_DP)
+        }
 
         val baseCompactWinW = if (useSplitWings) 198f else 172f
         val compactWindowWidthDp = (baseCompactWinW * safeScale).coerceIn(136f, safeW - 16f)
         val compactWindowHeightDp = compactPillHeightDp + 16f
         val expandedWindowWidthDp = (expandedCardWidthDp + 24f).coerceAtMost(safeW)
-        val expandedWindowHeightDp = (maxExpandedHeightDp + 28f).coerceAtMost(safeH * 0.46f)
+        val expandedWindowHeightDp = if (metrics.isLandscape) {
+            (maxExpandedHeightDp + 24f).coerceAtMost(safeH * 0.60f)
+        } else {
+            (maxExpandedHeightDp + 28f).coerceAtMost(safeH * 0.46f)
+        }
 
         return IslandWindowPlacement(
             cutoutAlignment = alignment,

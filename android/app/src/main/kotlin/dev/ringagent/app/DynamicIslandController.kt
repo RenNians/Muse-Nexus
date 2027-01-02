@@ -52,6 +52,18 @@ object DynamicIslandController {
         machine.setOnlineStatus(online)
     }
 
+    fun updatePhoneControlQuickState(
+        riskAccepted: Boolean,
+        masterEnabled: Boolean,
+        emergencyStopped: Boolean = false,
+    ) = mutate {
+        machine.setPhoneControlQuickState(
+            riskAccepted = riskAccepted,
+            masterEnabled = masterEnabled,
+            emergencyStopped = emergencyStopped,
+        )
+    }
+
     fun setUserInteracting(interacting: Boolean) {
         val resumeDirective: IslandAutoHideDirective?
         synchronized(lock) {
@@ -183,7 +195,7 @@ object DynamicIslandController {
     }
 
     /**
-     * 后台收到 Muse 新回复时展示展开 3 秒的卡片；
+     * 后台收到 Muse 新回复时展示展开 5 秒的卡片（操控期间也可透出不被吞掉）；
      * 默认隐藏正文保护隐私，用户在设置开启摘要预览后才展示正文节选。
      */
     fun showBackgroundReply(
@@ -198,6 +210,10 @@ object DynamicIslandController {
         } else {
             "收到一条新回复，点击进入对话查看详情"
         }
+        mutate {
+            // 仅在开启详情预览且存在操控会话时才暂存摘要；隐私模式下绝不向操控卡写入固定占位词。
+            machine.setLatestReplySnippet(if (showDetails) snippet else "")
+        }
         showAlert(
             title = "$cleanName 发来新消息",
             message = body,
@@ -206,7 +222,7 @@ object DynamicIslandController {
             actionLabel = "查看回复",
             sourceLabel = if (showDetails) "后台消息预览" else "隐私保护模式",
             startExpanded = true,
-            durationMs = DynamicIslandStateMachine.POST_DOWNLOAD_AUTO_HIDE_MS,
+            durationMs = DynamicIslandStateMachine.MESSAGE_ALERT_DURATION_MS,
         )
     }
 
@@ -495,13 +511,29 @@ object DynamicIslandController {
             directive = machine.consumeAutoHideDirective()
             if (directive != null) {
                 pendingAutoHide = directive
-            } else if (next.primary is DynamicIslandState.Hidden ||
-                (next.primary is DynamicIslandState.FileHub &&
-                    ((next.primary as DynamicIslandState.FileHub).hasActiveDownloads ||
-                        (next.primary as DynamicIslandState.FileHub).hasPendingConfirmations))
-            ) {
-                pendingAutoHide = null
-                activeAutoHideJob?.cancel()
+            } else {
+                // 若当前已不存在与 pendingAutoHide 匹配的临时卡片（例如已被用户划走回落到通话/操控/待命），立即取消僵尸计时器。
+                val pending = pendingAutoHide
+                val targetStillVisible = when (pending?.target) {
+                    IslandAutoHideDirective.Target.ALERT -> next.primary is DynamicIslandState.Alert
+                    IslandAutoHideDirective.Target.DEMO -> when (val p = next.primary) {
+                        is DynamicIslandState.Alert -> p.isDemo
+                        is DynamicIslandState.CallActive -> p.isDemo
+                        is DynamicIslandState.FileHub -> p.isDemo
+                        is DynamicIslandState.PhoneControlActive -> p.isDemo
+                        is DynamicIslandState.Thinking -> p.isDemo
+                        else -> false
+                    }
+                    IslandAutoHideDirective.Target.FILE_HUB ->
+                        next.primary is DynamicIslandState.FileHub &&
+                            !(next.primary as DynamicIslandState.FileHub).hasActiveDownloads &&
+                            !(next.primary as DynamicIslandState.FileHub).hasPendingConfirmations
+                    null -> false
+                }
+                if (!targetStillVisible) {
+                    pendingAutoHide = null
+                    activeAutoHideJob?.cancel()
+                }
             }
         }
         _snapshot.value = next

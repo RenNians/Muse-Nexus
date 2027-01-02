@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -96,6 +97,7 @@ class IncomingCallActivity : ComponentActivity() {
     private var bluetoothAvailable by mutableStateOf(false)
     private var audioLevel by mutableFloatStateOf(0f)
     private var aiSpeaking by mutableStateOf(false)
+    private var deviceLocked by mutableStateOf(false)
 
     private val serviceEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -160,6 +162,7 @@ class IncomingCallActivity : ComponentActivity() {
                         bluetoothAvailable = bluetoothAvailable,
                         audioLevel = audioLevel,
                         aiSpeaking = aiSpeaking,
+                        canEnterPhoneControl = !deviceLocked,
                         onAccept = {
                             isAnswered = true
                             if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
@@ -175,6 +178,9 @@ class IncomingCallActivity : ComponentActivity() {
                         },
                         onMinimize = {
                             minimizeToDynamicIsland()
+                        },
+                        onEnterPhoneControl = {
+                            enterPhoneControlMode()
                         },
                         onToggleMute = {
                             val nextMuted = !isMuted
@@ -210,6 +216,7 @@ class IncomingCallActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        deviceLocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
         // 回到全屏通话页时隐藏顶部灵动岛，避免视觉重叠
         sendCallActionBroadcast(ACTION_UI_CALL_FOREGROUND, currentCallId)
     }
@@ -249,6 +256,12 @@ class IncomingCallActivity : ComponentActivity() {
     /** 收起全屏通话界面至顶部灵动岛，直接留在 App 内部页面而不把整个应用踢回桌面。 */
     private fun minimizeToDynamicIsland() {
         sendCallActionBroadcast(ACTION_UI_MINIMIZE_CALL, currentCallId)
+        finish()
+    }
+
+    /** 通话中一键进入受控手机操控模式：通知前台服务缩入灵动岛、外放护航并拉起桌面或风险引导。 */
+    private fun enterPhoneControlMode() {
+        sendCallActionBroadcast(ACTION_UI_ENTER_PHONE_CONTROL, currentCallId)
         finish()
     }
 
@@ -313,6 +326,7 @@ class IncomingCallActivity : ComponentActivity() {
         const val ACTION_UI_SET_AUDIO_ROUTE = "dev.ringagent.action.UI_SET_AUDIO_ROUTE"
         const val ACTION_UI_MINIMIZE_CALL = "dev.ringagent.action.UI_MINIMIZE_CALL"
         const val ACTION_UI_CALL_FOREGROUND = "dev.ringagent.action.UI_CALL_FOREGROUND"
+        const val ACTION_UI_ENTER_PHONE_CONTROL = "dev.ringagent.action.UI_ENTER_PHONE_CONTROL"
 
         const val ACTION_SERVICE_CALL_ENDED = "dev.ringagent.action.SERVICE_CALL_ENDED"
         const val ACTION_SERVICE_TRANSCRIPT = "dev.ringagent.action.SERVICE_TRANSCRIPT"
@@ -334,10 +348,12 @@ private fun IncomingCallScreen(
     bluetoothAvailable: Boolean,
     audioLevel: Float,
     aiSpeaking: Boolean,
+    canEnterPhoneControl: Boolean = true,
     onAccept: () -> Unit,
     onReject: () -> Unit,
     onHangup: () -> Unit,
     onMinimize: () -> Unit,
+    onEnterPhoneControl: () -> Unit,
     onToggleMute: () -> Unit,
     onSelectRoute: (String) -> Unit,
 ) {
@@ -397,27 +413,58 @@ private fun IncomingCallScreen(
 
                 if (isAnswered) {
                     Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-                            .clickable(onClick = onMinimize)
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "缩入灵动岛",
-                            tint = LiquidColors.TextPrimary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "灵动岛",
-                            color = LiquidColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        if (canEnterPhoneControl) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(LiquidColors.AccentSky.copy(alpha = 0.22f))
+                                    .border(1.dp, LiquidColors.AccentSky.copy(alpha = 0.45f), CircleShape)
+                                    .clickable(onClick = onEnterPhoneControl)
+                                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PanTool,
+                                    contentDescription = "进入手机操控模式",
+                                    tint = LiquidColors.AccentSky,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "操控模式",
+                                    color = LiquidColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                                .clickable(onClick = onMinimize)
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "缩入灵动岛",
+                                tint = LiquidColors.TextPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "灵动岛",
+                                color = LiquidColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }

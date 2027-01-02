@@ -116,20 +116,47 @@ class ShizukuControlEngine(
         if (pkg.isEmpty()) null else ForegroundAppContext(packageName = pkg, activityName = act)
     }
 
-    override suspend fun inspectUiTree(screenWidth: Int, screenHeight: Int): Result<UiTreeSnapshot> =
+    override suspend fun inspectUiTree(
+        screenWidth: Int,
+        screenHeight: Int,
+        knownForeground: ForegroundAppContext?,
+    ): Result<UiTreeSnapshot> =
         withContext(Dispatchers.IO) {
             val svc = ensureBoundService()
                 ?: return@withContext Result.failure(IllegalStateException("Shizuku 操控服务尚未连接或未授权"))
-            val fg = readForegroundContext()
             val xml = runCatching { svc.dumpUiHierarchyXml() }.getOrNull().orEmpty()
             if (xml.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("ADB (Shizuku) uiautomator 控件树采集为空"))
             }
             val (xmlPkg, rawNodes) = PhoneControlUiTreeParser.parseUiAutomatorXml(xml)
-            val resolvedPkg = fg?.packageName?.ifBlank { xmlPkg } ?: xmlPkg
+            // 同屏检测到硬黑名单可见窗口（如分屏银行/支付/安全设置）直接上浮该黑名单包名交由门禁硬拦截。
+            val blacklistedVisible = PhoneControlUiTreeParser.findHardBlacklistedVisiblePackage(rawNodes)
+            if (blacklistedVisible != null) {
+                return@withContext Result.success(
+                    UiTreeSnapshot(
+                        packageName = blacklistedVisible,
+                        activityName = "",
+                        screenWidth = screenWidth.coerceAtLeast(1),
+                        screenHeight = screenHeight.coerceAtLeast(1),
+                        capturedAtMs = System.currentTimeMillis(),
+                        engine = kind,
+                        elements = emptyList(),
+                    ),
+                )
+            }
+            // 以真实抓回的 xmlPkg 为第一事实源：若与传入 knownForeground 不一致，立即重读实时前台避免陈旧包名架空 postDecision。
+            val fg = if (knownForeground != null && knownForeground.packageName.isNotBlank() &&
+                (xmlPkg.isBlank() || xmlPkg == knownForeground.packageName)
+            ) {
+                knownForeground
+            } else {
+                readForegroundContext()
+            }
+            val resolvedPkg = xmlPkg.ifBlank { fg?.packageName.orEmpty() }
+            val resolvedAct = if (fg != null && fg.packageName == resolvedPkg) fg.activityName else ""
             val snapshot = PhoneControlUiTreeParser.buildSnapshot(
                 packageName = resolvedPkg,
-                activityName = fg?.activityName.orEmpty(),
+                activityName = resolvedAct,
                 screenWidth = screenWidth,
                 screenHeight = screenHeight,
                 capturedAtMs = System.currentTimeMillis(),
@@ -155,7 +182,12 @@ class ShizukuControlEngine(
             if (ok) Result.success(Unit) else Result.failure(IllegalStateException("ADB (Shizuku) 滑动执行失败"))
         }
 
-    override suspend fun inputText(text: String, targetNode: UiNodeElement?): Result<Unit> {
+    override suspend fun inputText(
+        text: String,
+        targetNode: UiNodeElement?,
+        clearFirst: Boolean,
+        submit: Boolean,
+    ): Result<Boolean> {
         val svc = ensureBoundService()
             ?: return Result.failure(IllegalStateException("Shizuku 操控服务未连接"))
         if (targetNode != null) {
@@ -163,12 +195,26 @@ class ShizukuControlEngine(
                 runCatching { svc.tap(targetNode.bounds.centerX, targetNode.bounds.centerY) }
             }
         }
-        return ClipboardPasteHelper.inputViaClipboardPaste(appContext, text) {
+        if (clearFirst) {
+            withContext(Dispatchers.IO) {
+                runCatching { svc.clearFocusedText() }
+            }
+        }
+        val pasteResult = ClipboardPasteHelper.inputViaClipboardPaste(appContext, text) {
             withContext(Dispatchers.IO) {
                 val ok = runCatching { svc.keyEvent(ClipboardPasteHelper.KEYCODE_PASTE) }.getOrDefault(false)
                 if (ok) Result.success(Unit) else Result.failure(IllegalStateException("ADB (Shizuku) 粘贴键派发失败"))
             }
         }
+        if (pasteResult.isFailure) return Result.failure(pasteResult.exceptionOrNull()!!)
+        val submitted = if (submit) {
+            withContext(Dispatchers.IO) {
+                runCatching { svc.keyEvent(ClipboardPasteHelper.KEYCODE_ENTER) }.getOrDefault(false)
+            }
+        } else {
+            false
+        }
+        return Result.success(submitted)
     }
 
     override suspend fun pressKey(key: PhoneControlSafeKey): Result<Unit> =

@@ -25,6 +25,7 @@ interface IPhoneControlShellService : IInterface {
     fun tap(x: Int, y: Int): Boolean
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean
     fun keyEvent(keyCode: Int): Boolean
+    fun clearFocusedText(): Boolean
     fun captureScreenPng(): ByteArray
 
     abstract class Stub : Binder(), IPhoneControlShellService {
@@ -104,6 +105,13 @@ interface IPhoneControlShellService : IInterface {
                     reply?.writeInt(if (res) 1 else 0)
                     return true
                 }
+                TRANSACTION_clearFocusedText -> {
+                    data.enforceInterface(DESCRIPTOR)
+                    val res = clearFocusedText()
+                    reply?.writeNoException()
+                    reply?.writeInt(if (res) 1 else 0)
+                    return true
+                }
                 TRANSACTION_captureScreenPng -> {
                     data.enforceInterface(DESCRIPTOR)
                     val res = captureScreenPng()
@@ -160,6 +168,9 @@ interface IPhoneControlShellService : IInterface {
                     writeArgs = { data -> data.writeInt(keyCode) },
                 ) { reply -> reply.readInt() != 0 }
 
+            override fun clearFocusedText(): Boolean =
+                transact(TRANSACTION_clearFocusedText) { reply -> reply.readInt() != 0 }
+
             override fun captureScreenPng(): ByteArray =
                 transact(TRANSACTION_captureScreenPng) { reply -> reply.createByteArray() ?: ByteArray(0) }
 
@@ -207,6 +218,7 @@ interface IPhoneControlShellService : IInterface {
             const val TRANSACTION_swipe = IBinder.FIRST_CALL_TRANSACTION + 5
             const val TRANSACTION_keyEvent = IBinder.FIRST_CALL_TRANSACTION + 6
             const val TRANSACTION_captureScreenPng = IBinder.FIRST_CALL_TRANSACTION + 7
+            const val TRANSACTION_clearFocusedText = IBinder.FIRST_CALL_TRANSACTION + 8
 
             fun asInterface(obj: IBinder?): IPhoneControlShellService? {
                 if (obj == null) return null

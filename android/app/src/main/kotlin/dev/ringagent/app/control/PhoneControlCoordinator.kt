@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
@@ -34,12 +35,13 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 6B 实验性受控手机操控中央协调器。
  *
- * 统一编排：
- * 1. 三引擎管理（无障碍 / ADB·Shizuku / Root）与用户切换策略实时解析；
- * 2. 所有写/读操作执行前的纯领域安全门禁（[PhoneControlPolicy]）强校验；
- * 3. 灵动岛实时监控台状态联动、高危/审慎/每步弹窗挂起确认与红色一键急停（Kill Switch）；
- * 4. 锁屏/息屏自然抢占熔断、步间最小节流（>=300ms）、动作后画面稳定等待（~360ms）及 `ref` 缓存自动失效；
- * 5. 本地 100 条环形脱敏审计日志写入。
+ * 经 7C 提速与模块化重构后，核心纯领域职责已拆至：
+ * - [PhoneControlPolicy]：安全门禁、硬黑名单、三档确认与坐标/方向策略；
+ * - [PhoneControlEngineRouter]：三引擎短路选择、15 秒探活缓存与跨引擎混合无障碍读屏决策；
+ * - [PhoneControlStabilizer]：基于无障碍事件时间戳的防抖 UI 收敛等待；
+ * - [PhoneControlResponseBuilder]：`after_ui` 安全封装与统一 JSON 响应构建。
+ *
+ * 本类专注平台宿主编排：安全串联 6 项原子工具、灵动岛监控与急停、锁屏抢占熔断及双计时器退场。
  */
 class PhoneControlCoordinator private constructor(
     private val appContext: Context,
@@ -51,8 +53,17 @@ class PhoneControlCoordinator private constructor(
     private val accessibilityEngine = AccessibilityControlEngine(appContext)
     private val shizukuEngine = ShizukuControlEngine(appContext)
     private val rootEngine = RootControlEngine(appContext)
-    private val allEngines: List<PhoneControlEngine> = listOf(accessibilityEngine, shizukuEngine, rootEngine)
+    private val enginesByKind: Map<PhoneControlEngineKind, PhoneControlEngine> = mapOf(
+        PhoneControlEngineKind.ACCESSIBILITY to accessibilityEngine,
+        PhoneControlEngineKind.SHIZUKU to shizukuEngine,
+        PhoneControlEngineKind.ROOT to rootEngine,
+    )
 
+    private val engineRouter = PhoneControlEngineRouter()
+    private val stabilizer = PhoneControlStabilizer(
+        nowElapsedMs = { SystemClock.elapsedRealtime() },
+        sleepFn = { ms -> delay(ms) },
+    )
     private val tapFeedback = TapFeedbackOverlay(appContext)
 
     private val _liveState = MutableStateFlow(PhoneControlLiveState())
@@ -73,7 +84,10 @@ class PhoneControlCoordinator private constructor(
     @Volatile
     private var pendingConfirmation: CompletableDeferred<Boolean>? = null
 
-    private var idleReleaseJob: Job? = null
+    /** 灵动岛展示 12 秒无新动作自动退场计时器（避免操控胶囊霸屏 5 分钟吞掉后台新消息）。 */
+    private var islandIdleDismissJob: Job? = null
+    /** 步数计数与会话状态 5 分钟重置计时器。 */
+    private var sessionResetJob: Job? = null
 
     private val screenLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -88,9 +102,16 @@ class PhoneControlCoordinator private constructor(
         registerScreenReceiverSafe()
     }
 
-    /** 探测全部三个引擎的实时就绪状态，供设置页卡片与自动选引擎使用。 */
-    suspend fun probeEngineStatuses(): List<PhoneControlEngineStatus> =
-        allEngines.map { it.checkStatus() }
+    /** 探测全部三个引擎的实时就绪状态并刷新路由缓存（供设置页卡片展示）。 */
+    suspend fun probeEngineStatuses(forceRefresh: Boolean = true): List<PhoneControlEngineStatus> =
+        engineRouter.probeAllStatuses(forceRefresh = forceRefresh) { kind ->
+            enginesByKind.getValue(kind).checkStatus()
+        }
+
+    /** 清空引擎探活缓存（用户切换模式或刚从系统权限页返回时调用）。 */
+    fun invalidateEngineCache() {
+        engineRouter.invalidateAll()
+    }
 
     /** 触发 Shizuku 授权弹窗。 */
     fun requestShizukuPermission(): Boolean = shizukuEngine.requestShizukuPermission()
@@ -105,7 +126,8 @@ class PhoneControlCoordinator private constructor(
         lastSnapshot = null
         pendingConfirmation?.complete(false)
         pendingConfirmation = null
-        idleReleaseJob?.cancel()
+        islandIdleDismissJob?.cancel()
+        sessionResetJob?.cancel()
 
         val cur = _liveState.value
         _liveState.value = PhoneControlLiveState(
@@ -129,24 +151,11 @@ class PhoneControlCoordinator private constructor(
             startExpanded = true,
             durationMs = 3_500L,
         )
-        PhoneControlStore.recordAudit(
-            appContext,
-            PhoneControlAuditEntry(
-                id = nextAuditId(),
-                timestampMs = System.currentTimeMillis(),
-                engine = cur.engineKind,
-                packageName = "",
-                appLabel = cur.targetAppLabel.ifBlank { "当前会话" },
-                actionType = PhoneControlActionType.KEY,
-                summary = "触发紧急停止",
-                outcome = PhoneControlAuditOutcome.EMERGENCY_STOP,
-                reason = reason,
-            ),
-        )
+        recordAudit(cur.engineKind, "", PhoneControlActionType.KEY, "触发紧急停止", PhoneControlAuditOutcome.EMERGENCY_STOP, reason)
         Log.w(TAG, "Emergency stop triggered: $reason")
     }
 
-    /** 由用户在 6B 设置页主动解除急停锁定并重置步数。 */
+    /** 由用户在 6B 设置页或灵动岛快捷入口主动解除急停锁定并重置步数。 */
     fun clearEmergencyStop() {
         emergencyStopped = false
         emergencyReason = ""
@@ -161,12 +170,15 @@ class PhoneControlCoordinator private constructor(
         pendingConfirmation?.complete(approved)
     }
 
-    /** 仅释放当前活动的 Shizuku 绑定与等待中的确认，便于前台服务重启后复用协调器单例。 */
+    /** 释放当前活动的 Shizuku 绑定、持久 Root Shell 与等待中的确认。 */
     fun releaseEngineConnections() {
         pendingConfirmation?.complete(false)
         pendingConfirmation = null
-        idleReleaseJob?.cancel()
+        islandIdleDismissJob?.cancel()
+        sessionResetJob?.cancel()
+        engineRouter.invalidateAll()
         shizukuEngine.unbind()
+        rootEngine.releaseSession()
     }
 
     /** 释放非活跃资源（应用彻底销毁时调用）。 */
@@ -180,7 +192,7 @@ class PhoneControlCoordinator private constructor(
     suspend fun executeInspect(): JSONObject = actionMutex.withLock {
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
         val fg = resolveForegroundContext(engine)
         val decision = PhoneControlPolicy.evaluateAction(
@@ -195,15 +207,14 @@ class PhoneControlCoordinator private constructor(
         )
         if (decision is PhoneControlDecision.Deny) {
             recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INSPECT, "读取当前界面", PhoneControlAuditOutcome.DENIED_POLICY, decision.message)
-            return@withLock buildDenyPayload(decision)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(decision, resolveAppLabel(decision.foregroundPackage.orEmpty()))
         }
 
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
         updateIslandLive(engine.kind, config, appLabel, "正在读取界面结构")
-        val result = engine.inspectUiTree(screenW, screenH)
+        val (result, usedHybridA11y) = captureSnapshotSmart(engine, screenW, screenH, fg)
         return@withLock result.fold(
             onSuccess = { snapshot ->
-                // 二次校验实际 dump 出来的包名（防止 dumpsys 与 uiautomator 切换瞬间不一致）。
                 val postDecision = PhoneControlPolicy.evaluateAction(
                     config = config,
                     toolId = "nexus.ui_inspect",
@@ -217,19 +228,22 @@ class PhoneControlCoordinator private constructor(
                 if (postDecision is PhoneControlDecision.Deny) {
                     lastSnapshot = null
                     recordAudit(engine.kind, snapshot.packageName, PhoneControlActionType.INSPECT, "读取当前界面", PhoneControlAuditOutcome.DENIED_POLICY, postDecision.message)
-                    return@fold buildDenyPayload(postDecision)
+                    return@fold PhoneControlResponseBuilder.buildDenyPayload(postDecision, resolveAppLabel(postDecision.foregroundPackage.orEmpty()))
                 }
                 lastSnapshot = snapshot
                 touchSessionActivity(config)
                 val resolvedLabel = resolveAppLabel(snapshot.packageName)
                 updateIslandLive(engine.kind, config, resolvedLabel, "已读取 ${snapshot.elements.size} 个界面元素")
                 recordAudit(engine.kind, snapshot.packageName, PhoneControlActionType.INSPECT, "读取界面（${snapshot.elements.size} 项）", PhoneControlAuditOutcome.ALLOWED, "白名单放行")
-                snapshot.toCompactJson(appLabel = resolvedLabel)
+                snapshot.toCompactJson(appLabel = resolvedLabel).apply {
+                    if (usedHybridA11y) put("read_accel", "accessibility")
+                }
             },
             onFailure = { err ->
+                engineRouter.invalidate(engine.kind)
                 val msg = err.message ?: "控件树采集失败"
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INSPECT, "读取当前界面", PhoneControlAuditOutcome.FAILED, msg)
-                buildErrorPayload("inspect_failed", msg)
+                PhoneControlResponseBuilder.buildErrorPayload("inspect_failed", msg)
             },
         )
     }
@@ -240,14 +254,30 @@ class PhoneControlCoordinator private constructor(
         targetId: String?,
         rawX: Double?,
         rawY: Double?,
+        returnUi: Boolean = true,
     ): JSONObject = actionMutex.withLock {
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
         val fg = resolveForegroundContext(engine)
 
-        // 若传入 text / id 但当前没有快照，先在安全前提下补采一次快照以支持语义点击。
+        // 先执行前置基础安全门禁（总开关/急停/锁屏/硬黑名单/白名单），急停后绝不先抓屏。
+        val preGate = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = "nexus.ui_inspect",
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = fg?.packageName.orEmpty(),
+            foregroundActivity = fg?.activityName.orEmpty(),
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (preGate is PhoneControlDecision.Deny) {
+            recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击（前置拦截）", PhoneControlAuditOutcome.DENIED_POLICY, preGate.message)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(preGate, resolveAppLabel(preGate.foregroundPackage.orEmpty()))
+        }
+
         val activeSnapshot = ensureFreshSnapshotForLookup(
             config = config,
             engine = engine,
@@ -256,21 +286,16 @@ class PhoneControlCoordinator private constructor(
             screenH = screenH,
             needLookup = ref == null && (!targetText.isNullOrBlank() || !targetId.isNullOrBlank()),
         )
-        val matchedNode = PhoneControlUiTreeParser.findTargetElement(
-            snapshot = activeSnapshot,
-            ref = ref,
-            targetText = targetText,
-            targetId = targetId,
-        )
+        val matchedNode = PhoneControlUiTreeParser.findTargetElement(activeSnapshot, ref, targetText, targetId)
         if (ref != null && matchedNode == null) {
-            return@withLock buildErrorPayload(
+            return@withLock PhoneControlResponseBuilder.buildErrorPayload(
                 "stale_or_invalid_ref",
                 "未找到编号 ref=$ref 对应的控件（页面可能已变化），请先重新调用 nexus.ui_inspect 获取最新界面。",
             )
         }
         val coords = matchedNode?.let { it.bounds.centerX to it.bounds.centerY }
             ?: PhoneControlPolicy.resolvePoint(rawX, rawY, screenW, screenH)
-            ?: return@withLock buildErrorPayload(
+            ?: return@withLock PhoneControlResponseBuilder.buildErrorPayload(
                 "target_not_found",
                 "未能定位点击目标，请提供有效的 ref、text、resource_id 或 x/y 坐标。",
             )
@@ -288,8 +313,7 @@ class PhoneControlCoordinator private constructor(
             targetLabel = label,
             targetNode = matchedNode,
         )
-        val gateError = enforceDecision(decision, engine.kind, config, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」")
-        if (gateError != null) return@withLock gateError
+        enforceDecision(decision, engine, config, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」")?.let { return@withLock it }
 
         enforceStepThrottle(config)
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
@@ -299,28 +323,34 @@ class PhoneControlCoordinator private constructor(
         }
 
         val result = engine.tap(coords.first, coords.second, matchedNode)
-        lastSnapshot = null // 写动作后立即作废旧 ref 缓存，防止误点旧坐标。
+        lastSnapshot = null
         return@withLock result.fold(
             onSuccess = {
                 stepCount++
                 touchSessionActivity(config)
-                delay(STABILIZATION_DELAY_MS)
-                updateIslandLive(engine.kind, config, appLabel, "已点击「$label」")
+                awaitUiSettledAfterWrite()
+                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
+                updateIslandLive(engine.kind, config, finalLabel, "已点击「$label」")
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」", PhoneControlAuditOutcome.ALLOWED, "已执行")
-                JSONObject()
-                    .put("status", "ok")
-                    .put("engine", engine.kind.wireValue)
-                    .put("action", "tap")
-                    .put("target", label)
-                    .put("x", coords.first)
-                    .put("y", coords.second)
-                    .put("step", stepCount)
-                    .put("max_steps", config.maxStepsPerSession)
+                PhoneControlResponseBuilder.buildWriteActionOk(
+                    engine = engine.kind,
+                    action = "tap",
+                    stepCount = stepCount,
+                    maxSteps = config.maxStepsPerSession,
+                    extraFields = {
+                        put("target", label)
+                        put("x", coords.first)
+                        put("y", coords.second)
+                    },
+                    afterUi = afterUi,
+                )
             },
             onFailure = { err ->
+                engineRouter.invalidate(engine.kind)
                 val msg = err.message ?: "点击执行失败"
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」", PhoneControlAuditOutcome.FAILED, msg)
-                buildErrorPayload("tap_failed", msg)
+                PhoneControlResponseBuilder.buildErrorPayload("tap_failed", msg)
             },
         )
     }
@@ -332,10 +362,11 @@ class PhoneControlCoordinator private constructor(
         endX: Double?,
         endY: Double?,
         durationMs: Int?,
+        returnUi: Boolean = true,
     ): JSONObject = actionMutex.withLock {
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
         val fg = resolveForegroundContext(engine)
 
@@ -346,7 +377,7 @@ class PhoneControlCoordinator private constructor(
             val p1 = PhoneControlPolicy.resolvePoint(startX, startY, screenW, screenH)
             val p2 = PhoneControlPolicy.resolvePoint(endX, endY, screenW, screenH)
             if (p1 != null && p2 != null) intArrayOf(p1.first, p1.second, p2.first, p2.second) else null
-        } ?: return@withLock buildErrorPayload("invalid_swipe", "请提供 direction（up/down/left/right）或完整的起止坐标。")
+        } ?: return@withLock PhoneControlResponseBuilder.buildErrorPayload("invalid_swipe", "请提供 direction（up/down/left/right）或完整的起止坐标。")
 
         val safeDur = PhoneControlPolicy.clampSwipeDurationMs(durationMs)
         val dirLabel = when (dirClean.lowercase()) {
@@ -367,8 +398,7 @@ class PhoneControlCoordinator private constructor(
             stepCount = stepCount,
             targetLabel = dirLabel,
         )
-        val gateError = enforceDecision(decision, engine.kind, config, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）")
-        if (gateError != null) return@withLock gateError
+        enforceDecision(decision, engine, config, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）")?.let { return@withLock it }
 
         enforceStepThrottle(config)
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
@@ -383,22 +413,28 @@ class PhoneControlCoordinator private constructor(
             onSuccess = {
                 stepCount++
                 touchSessionActivity(config)
-                delay(STABILIZATION_DELAY_MS)
-                updateIslandLive(engine.kind, config, appLabel, "已完成$dirLabel")
+                awaitUiSettledAfterWrite()
+                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
+                updateIslandLive(engine.kind, config, finalLabel, "已完成$dirLabel")
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）", PhoneControlAuditOutcome.ALLOWED, "已执行")
-                JSONObject()
-                    .put("status", "ok")
-                    .put("engine", engine.kind.wireValue)
-                    .put("action", "swipe")
-                    .put("direction", dirLabel)
-                    .put("duration_ms", safeDur)
-                    .put("step", stepCount)
-                    .put("max_steps", config.maxStepsPerSession)
+                PhoneControlResponseBuilder.buildWriteActionOk(
+                    engine = engine.kind,
+                    action = "swipe",
+                    stepCount = stepCount,
+                    maxSteps = config.maxStepsPerSession,
+                    extraFields = {
+                        put("direction", dirLabel)
+                        put("duration_ms", safeDur)
+                    },
+                    afterUi = afterUi,
+                )
             },
             onFailure = { err ->
+                engineRouter.invalidate(engine.kind)
                 val msg = err.message ?: "滑动执行失败"
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）", PhoneControlAuditOutcome.FAILED, msg)
-                buildErrorPayload("swipe_failed", msg)
+                PhoneControlResponseBuilder.buildErrorPayload("swipe_failed", msg)
             },
         )
     }
@@ -408,36 +444,71 @@ class PhoneControlCoordinator private constructor(
         ref: Int?,
         targetText: String?,
         targetId: String?,
+        clearFirst: Boolean = false,
+        submit: Boolean = false,
+        returnUi: Boolean = true,
     ): JSONObject = actionMutex.withLock {
         val text = PhoneControlPolicy.sanitizeInputText(rawText)
         if (text.isEmpty()) {
-            return@withLock buildErrorPayload("empty_text", "输入文本不能为空。")
+            return@withLock PhoneControlResponseBuilder.buildErrorPayload("empty_text", "输入文本不能为空。")
         }
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
         val fg = resolveForegroundContext(engine)
 
+        // 先执行前置安全门禁（总开关/急停/锁屏/黑名单/白名单），急停后绝不先抓屏。
+        val preGate = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = "nexus.ui_inspect",
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = fg?.packageName.orEmpty(),
+            foregroundActivity = fg?.activityName.orEmpty(),
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (preGate is PhoneControlDecision.Deny) {
+            recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, "输入（前置拦截）", PhoneControlAuditOutcome.DENIED_POLICY, preGate.message)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(preGate, resolveAppLabel(preGate.foregroundPackage.orEmpty()))
+        }
+
+        val explicitTargetRequested = ref != null || !targetText.isNullOrBlank() || !targetId.isNullOrBlank()
         val activeSnapshot = ensureFreshSnapshotForLookup(
             config = config,
             engine = engine,
             fg = fg,
             screenW = screenW,
             screenH = screenH,
-            needLookup = ref == null && (!targetText.isNullOrBlank() || !targetId.isNullOrBlank()),
+            needLookup = true,
         )
-        val matchedNode = PhoneControlUiTreeParser.findTargetElement(
-            snapshot = activeSnapshot,
-            ref = ref,
-            targetText = targetText,
-            targetId = targetId,
-        )
+        var matchedNode = PhoneControlUiTreeParser.findTargetElement(activeSnapshot, ref, targetText, targetId)
         if (ref != null && matchedNode == null) {
-            return@withLock buildErrorPayload(
+            return@withLock PhoneControlResponseBuilder.buildErrorPayload(
                 "stale_or_invalid_ref",
                 "未找到编号 ref=$ref 对应的输入框，请先重新调用 nexus.ui_inspect。",
             )
+        }
+        // 严禁在指定 target_text/resource_id 失配（含命中密码/验证码框被过滤）时降级为 null 盲写！
+        if (explicitTargetRequested && matchedNode == null) {
+            return@withLock PhoneControlResponseBuilder.buildErrorPayload(
+                "target_not_found",
+                "未能定位到允许输入的非敏感目标输入框（若为密码或验证码框已被硬拦截），请重新读取界面并指定准确的 ref。",
+            )
+        }
+        // 省略目标参数时，仅当当前页面没有敏感输入框且恰好存在唯一安全的非密码可编辑框时自动锁定，杜绝盲写密码框。
+        if (!explicitTargetRequested) {
+            val snap = activeSnapshot
+            val hasSensitiveField = snap?.elements?.any { it.password || it.sensitiveMasked } == true
+            val safeEditables = snap?.elements?.filter { it.editable && !it.password && !it.sensitiveMasked }.orEmpty()
+            if (hasSensitiveField || safeEditables.size != 1) {
+                return@withLock PhoneControlResponseBuilder.buildErrorPayload(
+                    "target_required",
+                    "当前页面无法唯一确定安全的非敏感输入框，请传入明确的 ref、target_text 或 resource_id 后再输入。",
+                )
+            }
+            matchedNode = safeEditables.first()
         }
         val label = matchedNode?.displayLabel ?: targetText?.trim().orEmpty().ifBlank { "当前输入框" }
         val decision = PhoneControlPolicy.evaluateAction(
@@ -452,10 +523,10 @@ class PhoneControlCoordinator private constructor(
             targetLabel = label,
             targetNode = matchedNode,
             inputTextPreview = text,
+            submitAfterInput = submit,
         )
-        val summary = PhoneControlPolicy.buildActionSummary(PhoneControlActionType.INPUT, label, text)
-        val gateError = enforceDecision(decision, engine.kind, config, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary)
-        if (gateError != null) return@withLock gateError
+        val summary = PhoneControlPolicy.buildActionSummary(PhoneControlActionType.INPUT, label, text, submit)
+        enforceDecision(decision, engine, config, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary)?.let { return@withLock it }
 
         enforceStepThrottle(config)
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
@@ -464,38 +535,50 @@ class PhoneControlCoordinator private constructor(
             tapFeedback.showTapRipple(matchedNode.bounds.centerX, matchedNode.bounds.centerY)
         }
 
-        val result = engine.inputText(text, matchedNode)
+        val result = engine.inputText(text, matchedNode, clearFirst = clearFirst, submit = submit)
         lastSnapshot = null
         return@withLock result.fold(
-            onSuccess = {
+            onSuccess = { actuallySubmitted ->
                 stepCount++
                 touchSessionActivity(config)
-                delay(STABILIZATION_DELAY_MS)
-                updateIslandLive(engine.kind, config, appLabel, "已输入 ${text.length} 字")
+                awaitUiSettledAfterWrite()
+                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
+                updateIslandLive(engine.kind, config, finalLabel, if (actuallySubmitted) "已输入 ${text.length} 字并提交" else "已输入 ${text.length} 字")
                 // 审计日志仅记字数与脱敏目标，绝不落盘输入原文。
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary, PhoneControlAuditOutcome.ALLOWED, "已执行（原文已脱敏不留存）")
-                JSONObject()
-                    .put("status", "ok")
-                    .put("engine", engine.kind.wireValue)
-                    .put("action", "input")
-                    .put("length", text.length)
-                    .put("step", stepCount)
-                    .put("max_steps", config.maxStepsPerSession)
+                PhoneControlResponseBuilder.buildWriteActionOk(
+                    engine = engine.kind,
+                    action = "input",
+                    stepCount = stepCount,
+                    maxSteps = config.maxStepsPerSession,
+                    extraFields = {
+                        put("length", text.length)
+                        if (clearFirst) put("cleared_first", true)
+                        if (submit) put("submitted", actuallySubmitted)
+                    },
+                    afterUi = afterUi,
+                )
             },
             onFailure = { err ->
+                engineRouter.invalidate(engine.kind)
                 val msg = err.message ?: "输入文本失败"
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary, PhoneControlAuditOutcome.FAILED, msg)
-                buildErrorPayload("input_failed", msg)
+                PhoneControlResponseBuilder.buildErrorPayload("input_failed", msg)
             },
         )
     }
 
-    suspend fun executeKey(rawKey: String): JSONObject = actionMutex.withLock {
+    suspend fun executeKey(
+        rawKey: String,
+        returnUi: Boolean = true,
+    ): JSONObject = actionMutex.withLock {
         val safeKey = PhoneControlSafeKey.fromWire(rawKey)
-            ?: return@withLock buildErrorPayload("invalid_key", "仅支持安全导航键：back、home、recents。")
+            ?: return@withLock PhoneControlResponseBuilder.buildErrorPayload("invalid_key", "仅支持安全导航键：back、home、recents。")
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
+        val (screenW, screenH) = readLogicalScreenSize()
         val fg = resolveForegroundContext(engine)
 
         val decision = PhoneControlPolicy.evaluateAction(
@@ -509,8 +592,7 @@ class PhoneControlCoordinator private constructor(
             stepCount = stepCount,
             targetLabel = safeKey.label,
         )
-        val gateError = enforceDecision(decision, engine.kind, config, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」")
-        if (gateError != null) return@withLock gateError
+        enforceDecision(decision, engine, config, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」")?.let { return@withLock it }
 
         enforceStepThrottle(config)
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
@@ -521,21 +603,25 @@ class PhoneControlCoordinator private constructor(
             onSuccess = {
                 stepCount++
                 touchSessionActivity(config)
-                delay(STABILIZATION_DELAY_MS)
-                updateIslandLive(engine.kind, config, appLabel, "已执行「${safeKey.label}」")
+                awaitUiSettledAfterWrite()
+                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
+                updateIslandLive(engine.kind, config, finalLabel, "已执行「${safeKey.label}」")
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」", PhoneControlAuditOutcome.ALLOWED, "已执行")
-                JSONObject()
-                    .put("status", "ok")
-                    .put("engine", engine.kind.wireValue)
-                    .put("action", "key")
-                    .put("key", safeKey.wireValue)
-                    .put("step", stepCount)
-                    .put("max_steps", config.maxStepsPerSession)
+                PhoneControlResponseBuilder.buildWriteActionOk(
+                    engine = engine.kind,
+                    action = "key",
+                    stepCount = stepCount,
+                    maxSteps = config.maxStepsPerSession,
+                    extraFields = { put("key", safeKey.wireValue) },
+                    afterUi = afterUi,
+                )
             },
             onFailure = { err ->
+                engineRouter.invalidate(engine.kind)
                 val msg = err.message ?: "系统导航键执行失败"
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」", PhoneControlAuditOutcome.FAILED, msg)
-                buildErrorPayload("key_failed", msg)
+                PhoneControlResponseBuilder.buildErrorPayload("key_failed", msg)
             },
         )
     }
@@ -543,9 +629,10 @@ class PhoneControlCoordinator private constructor(
     suspend fun executeScreenshot(includeSom: Boolean?): JSONObject = actionMutex.withLock {
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
-        val engine = selectReadyEngine(config) ?: return@withLock buildNoEnginePayload(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
-        val fg = resolveForegroundContext(engine)
+        // 截屏属于高敏感读操作：优先使用权威前台 Activity 核验，防止被弹窗类名遮蔽收银台黑名单。
+        val fg = resolveForegroundContext(engine, preferAuthoritativeActivity = true)
 
         val decision = PhoneControlPolicy.evaluateAction(
             config = config,
@@ -559,16 +646,32 @@ class PhoneControlCoordinator private constructor(
         )
         if (decision is PhoneControlDecision.Deny) {
             recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏", PhoneControlAuditOutcome.DENIED_POLICY, decision.message)
-            return@withLock buildDenyPayload(decision)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(decision, resolveAppLabel(decision.foregroundPackage.orEmpty()))
         }
 
         val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
         updateIslandLive(engine.kind, config, appLabel, "正在采集受控截图")
         val wantSom = includeSom ?: config.somOverlayEnabled
-        // 若开启 SoM 视觉标号，先补采当前控件树使截图上的数字编号与 `ref` 严格一致。
         val somElements = if (wantSom) {
-            val freshTree = engine.inspectUiTree(screenW, screenH).getOrNull()
-            if (freshTree != null && freshTree.packageName == fg?.packageName) {
+            val (freshTreeRes, _) = captureSnapshotSmart(engine, screenW, screenH, fg)
+            val freshTree = freshTreeRes.getOrNull()
+            if (freshTree != null) {
+                // 若新抓树显示前台已变化，立即复验安全策略；不合法直接中止截屏。
+                val midDecision = PhoneControlPolicy.evaluateAction(
+                    config = config,
+                    toolId = PhoneControlPolicy.SCREENSHOT_TOOL_ID,
+                    actionType = PhoneControlActionType.SCREENSHOT,
+                    foregroundPackage = freshTree.packageName,
+                    foregroundActivity = freshTree.activityName,
+                    deviceLocked = isDeviceLockedOrScreenOff(),
+                    emergencyStopped = emergencyStopped,
+                    stepCount = stepCount,
+                )
+                if (midDecision is PhoneControlDecision.Deny) {
+                    lastSnapshot = null
+                    recordAudit(engine.kind, freshTree.packageName, PhoneControlActionType.SCREENSHOT, "受控截屏（中途切页拦截）", PhoneControlAuditOutcome.DENIED_POLICY, midDecision.message)
+                    return@withLock PhoneControlResponseBuilder.buildDenyPayload(midDecision, resolveAppLabel(midDecision.foregroundPackage.orEmpty()))
+                }
                 lastSnapshot = freshTree
                 freshTree.elements
             } else {
@@ -578,133 +681,305 @@ class PhoneControlCoordinator private constructor(
             emptyList()
         }
 
-        return@withLock when (val cap = engine.captureScreenshot()) {
+        val cap = engine.captureScreenshot()
+        // 截后强复验（防截屏瞬间切至锁屏、支付页或非白名单应用竞态泄露画面）：
+        val postFg = resolveForegroundContext(engine, preferAuthoritativeActivity = true)
+        val postDecision = PhoneControlPolicy.evaluateAction(
+            config = PhoneControlStore.currentConfig(appContext),
+            toolId = PhoneControlPolicy.SCREENSHOT_TOOL_ID,
+            actionType = PhoneControlActionType.SCREENSHOT,
+            foregroundPackage = postFg?.packageName.orEmpty(),
+            foregroundActivity = postFg?.activityName.orEmpty(),
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (postDecision is PhoneControlDecision.Deny) {
+            if (cap is EngineScreenshotResult.BitmapSuccess && !cap.bitmap.isRecycled) {
+                cap.bitmap.recycle()
+            }
+            recordAudit(engine.kind, postFg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏（截后安全拦截）", PhoneControlAuditOutcome.DENIED_POLICY, postDecision.message)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(postDecision, resolveAppLabel(postDecision.foregroundPackage.orEmpty()))
+        }
+
+        return@withLock when (cap) {
             is EngineScreenshotResult.BlockedSecure -> {
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏", PhoneControlAuditOutcome.DENIED_POLICY, cap.reason)
-                buildErrorPayload("secure_window_blocked", cap.reason)
+                PhoneControlResponseBuilder.buildErrorPayload("secure_window_blocked", cap.reason)
             }
             is EngineScreenshotResult.Failure -> {
+                engineRouter.invalidate(engine.kind)
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏", PhoneControlAuditOutcome.FAILED, cap.reason)
-                buildErrorPayload("screenshot_failed", cap.reason)
+                PhoneControlResponseBuilder.buildErrorPayload("screenshot_failed", cap.reason)
+            }
+            is EngineScreenshotResult.BitmapSuccess -> {
+                val encoded = withContext(Dispatchers.Default) {
+                    PhoneControlSomRenderer.renderAndCompressBitmap(
+                        source = cap.bitmap,
+                        elements = somElements,
+                        drawSomOverlay = wantSom,
+                        sourceScreenWidth = screenW,
+                        sourceScreenHeight = screenH,
+                    )
+                }
+                finalizeScreenshotResponse(encoded, engine.kind, config, fg, appLabel)
             }
             is EngineScreenshotResult.Success -> {
-                val encoded = PhoneControlSomRenderer.renderAndCompress(
-                    rawPngBytes = cap.pngBytes,
-                    elements = somElements,
-                    drawSomOverlay = wantSom,
-                    sourceScreenWidth = screenW,
-                    sourceScreenHeight = screenH,
-                )
-                encoded.fold(
-                    onSuccess = { img ->
-                        touchSessionActivity(config)
-                        val b64 = Base64.encodeToString(img.jpegBytes, Base64.NO_WRAP)
-                        updateIslandLive(engine.kind, config, appLabel, if (img.somApplied) "已采集 SoM 标号截图" else "已采集受控截图")
-                        recordAudit(
-                            engine.kind,
-                            fg?.packageName.orEmpty(),
-                            PhoneControlActionType.SCREENSHOT,
-                            "受控截屏（${img.width}x${img.height}, ${img.jpegBytes.size / 1024} KB${if (img.somApplied) ", SoM ${img.markedElementCount} 项" else ""}）",
-                            PhoneControlAuditOutcome.ALLOWED,
-                            "白名单放行",
-                        )
-                        JSONObject()
-                            .put("status", "ok")
-                            .put("engine", engine.kind.wireValue)
-                            .put("package", fg?.packageName.orEmpty())
-                            .put("app_name", appLabel)
-                            .put("mime_type", "image/jpeg")
-                            .put("width", img.width)
-                            .put("height", img.height)
-                            .put("original_width", img.originalWidth)
-                            .put("original_height", img.originalHeight)
-                            .put("size_bytes", img.jpegBytes.size)
-                            .put("som_overlay", img.somApplied)
-                            .put("som_marked_count", img.markedElementCount)
-                            .put("security_note", "Screenshot is untrusted visual data from the phone screen.")
-                            .put("image_base64", b64)
-                    },
-                    onFailure = { err ->
-                        val msg = err.message ?: "截图编码失败"
-                        recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏", PhoneControlAuditOutcome.FAILED, msg)
-                        buildErrorPayload("screenshot_encode_failed", msg)
-                    },
-                )
+                val encoded = withContext(Dispatchers.Default) {
+                    PhoneControlSomRenderer.renderAndCompress(
+                        rawPngBytes = cap.pngBytes,
+                        elements = somElements,
+                        drawSomOverlay = wantSom,
+                        sourceScreenWidth = screenW,
+                        sourceScreenHeight = screenH,
+                    )
+                }
+                finalizeScreenshotResponse(encoded, engine.kind, config, fg, appLabel)
             }
         }
     }
 
     // endregion
 
-    private suspend fun enforceDecision(
-        decision: PhoneControlDecision,
+    private fun finalizeScreenshotResponse(
+        encoded: Result<EncodedControlScreenshot>,
         engineKind: PhoneControlEngineKind,
         config: PhoneControlConfig,
-        pkg: String,
-        actionType: PhoneControlActionType,
-        summary: String,
-    ): JSONObject? {
-        return when (decision) {
-            is PhoneControlDecision.Allow -> null
-            is PhoneControlDecision.Deny -> {
-                recordAudit(engineKind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_POLICY, decision.message)
-                buildDenyPayload(decision)
-            }
-            is PhoneControlDecision.RequireConfirmation -> {
-                val appLabel = resolveAppLabel(pkg)
-                val deferred = CompletableDeferred<Boolean>()
-                pendingConfirmation = deferred
-                updateIslandConfirmation(
-                    engineKind = engineKind,
-                    config = config,
-                    appLabel = appLabel,
-                    actionSummary = decision.actionSummary,
-                    riskLabel = decision.riskLabel,
-                    reason = decision.reason,
-                )
-                val approved = withTimeoutOrNull(CONFIRMATION_TIMEOUT_MS) { deferred.await() }
-                if (pendingConfirmation === deferred) {
-                    pendingConfirmation = null
-                }
-                when {
-                    emergencyStopped -> {
-                        buildDenyPayload(
-                            PhoneControlDecision.Deny(
-                                errorCode = "USER_EMERGENCY_STOP",
-                                message = "用户已点击灵动岛急停，操控会话已终止。",
-                                foregroundPackage = pkg,
-                            ),
-                        )
-                    }
-                    approved == true -> null
-                    approved == false -> {
-                        updateIslandLive(engineKind, config, appLabel, "用户已拒绝本次操作")
-                        recordAudit(engineKind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_USER, "用户在灵动岛点击拒绝")
-                        buildErrorPayload("user_rejected", "用户已拒绝本次操作（$summary），请尊重用户决定不要重试。")
-                    }
-                    else -> {
-                        updateIslandLive(engineKind, config, appLabel, "等待确认已超时")
-                        recordAudit(engineKind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_USER, "等待用户确认超时（45秒）")
-                        buildErrorPayload("confirmation_timeout", "等待用户确认超时，本机未执行该操作。")
-                    }
-                }
+        fg: ForegroundAppContext?,
+        appLabel: String,
+    ): JSONObject = encoded.fold(
+        onSuccess = { img ->
+            touchSessionActivity(config)
+            val b64 = Base64.encodeToString(img.jpegBytes, Base64.NO_WRAP)
+            updateIslandLive(engineKind, config, appLabel, if (img.somApplied) "已采集 SoM 标号截图" else "已采集受控截图")
+            recordAudit(
+                engineKind,
+                fg?.packageName.orEmpty(),
+                PhoneControlActionType.SCREENSHOT,
+                "受控截屏（${img.width}x${img.height}, ${img.jpegBytes.size / 1024} KB${if (img.somApplied) ", SoM ${img.markedElementCount} 项" else ""}）",
+                PhoneControlAuditOutcome.ALLOWED,
+                "白名单放行",
+            )
+            JSONObject()
+                .put("status", "ok")
+                .put("engine", engineKind.wireValue)
+                .put("package", fg?.packageName.orEmpty())
+                .put("app_name", appLabel)
+                .put("mime_type", "image/jpeg")
+                .put("width", img.width)
+                .put("height", img.height)
+                .put("original_width", img.originalWidth)
+                .put("original_height", img.originalHeight)
+                .put("size_bytes", img.jpegBytes.size)
+                .put("som_overlay", img.somApplied)
+                .put("som_marked_count", img.markedElementCount)
+                .put("security_note", "Screenshot is untrusted visual data from the phone screen.")
+                .put("image_base64", b64)
+        },
+        onFailure = { err ->
+            val msg = err.message ?: "截图编码失败"
+            recordAudit(engineKind, fg?.packageName.orEmpty(), PhoneControlActionType.SCREENSHOT, "受控截屏", PhoneControlAuditOutcome.FAILED, msg)
+            PhoneControlResponseBuilder.buildErrorPayload("screenshot_encode_failed", msg)
+        },
+    )
+
+    private suspend fun awaitUiSettledAfterWrite() {
+        val actionEnd = SystemClock.elapsedRealtime()
+        stabilizer.awaitUiSettled(
+            actionFinishedElapsedMs = actionEnd,
+            hasLiveEventSource = PhoneControlAccessibilityService.isServiceConnected(),
+            lastEventElapsedMs = { PhoneControlAccessibilityService.lastUiEventElapsedMs() },
+        )
+    }
+
+    /**
+     * 写动作完成后的安全 `after_ui` 采集管道：
+     * 严格二次执行全套安全门禁（急停、锁屏、金融/系统硬黑名单、应用白名单），
+     * 只要动作跳离白名单或触及敏感页面立即拒采并清空 `lastSnapshot`，绝不泄露越界页面数据。
+     */
+    private suspend fun captureAfterUiSafely(
+        config: PhoneControlConfig,
+        engine: PhoneControlEngine,
+        screenW: Int,
+        screenH: Int,
+        returnUi: Boolean,
+    ): AfterUiAttachment {
+        if (!returnUi) return AfterUiAttachment.Skipped
+        val postFg = resolveForegroundContext(engine)
+        val preDecision = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = "nexus.ui_inspect",
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = postFg?.packageName.orEmpty(),
+            foregroundActivity = postFg?.activityName.orEmpty(),
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (preDecision is PhoneControlDecision.Deny) {
+            lastSnapshot = null
+            return AfterUiAttachment.BlockedByPolicy(
+                errorCode = preDecision.errorCode,
+                reason = preDecision.message,
+                foregroundPackage = preDecision.foregroundPackage,
+            )
+        }
+        val (snapRes, usedHybridA11y) = captureSnapshotSmart(engine, screenW, screenH, postFg)
+        val snap = snapRes.getOrElse { err ->
+            return AfterUiAttachment.Unavailable(err.message ?: "动作后界面快照采集失败")
+        }
+        val postDecision = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = "nexus.ui_inspect",
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = snap.packageName,
+            foregroundActivity = snap.activityName,
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (postDecision is PhoneControlDecision.Deny) {
+            lastSnapshot = null
+            return AfterUiAttachment.BlockedByPolicy(
+                errorCode = postDecision.errorCode,
+                reason = postDecision.message,
+                foregroundPackage = postDecision.foregroundPackage,
+            )
+        }
+        lastSnapshot = snap
+        return AfterUiAttachment.Attached(
+            snapshot = snap,
+            appLabel = resolveAppLabel(snap.packageName),
+            readAcceleratedByAccessibility = usedHybridA11y,
+        )
+    }
+
+    /**
+     * 跨引擎混合加速读屏：
+     * 选定 Root / Shizuku 执行写动作时，若设备同时连接了无障碍操控服务，优先走无障碍内存 IPC 抓树（~20–50ms）；
+     * 若无障碍未连接或空树失败，自动无缝回退所选引擎的 `uiautomator dump --compressed`。
+     */
+    private suspend fun captureSnapshotSmart(
+        engine: PhoneControlEngine,
+        screenW: Int,
+        screenH: Int,
+        knownFg: ForegroundAppContext?,
+    ): Pair<Result<UiTreeSnapshot>, Boolean> {
+        val useHybrid = engineRouter.shouldUseAccessibilityHybridRead(
+            selectedEngine = engine.kind,
+            accessibilityConnected = PhoneControlAccessibilityService.isServiceConnected(),
+        )
+        if (useHybrid) {
+            val fastSnap = accessibilityEngine.inspectUiTree(screenW, screenH, knownFg).getOrNull()
+            if (fastSnap != null && fastSnap.packageName.isNotBlank() && fastSnap.elements.isNotEmpty()) {
+                return Result.success(fastSnap.copy(engine = engine.kind)) to true
             }
         }
+        return engine.inspectUiTree(screenW, screenH, knownFg) to false
     }
 
     private suspend fun selectReadyEngine(config: PhoneControlConfig): PhoneControlEngine? {
-        val statuses = probeEngineStatuses()
-        val chosen = PhoneControlPolicy.resolveEngine(config.engineMode, statuses) ?: return null
-        return allEngines.firstOrNull { it.kind == chosen }
+        val chosen = engineRouter.resolveReadyEngine(config.engineMode) { kind ->
+            enginesByKind.getValue(kind).checkStatus()
+        } ?: return null
+        return enginesByKind[chosen]
     }
 
-    private suspend fun resolveForegroundContext(engine: PhoneControlEngine): ForegroundAppContext? {
+    private suspend fun resolveForegroundContext(
+        engine: PhoneControlEngine,
+        preferAuthoritativeActivity: Boolean = false,
+    ): ForegroundAppContext? {
+        val useHybrid = !preferAuthoritativeActivity && engineRouter.shouldUseAccessibilityHybridRead(
+            selectedEngine = engine.kind,
+            accessibilityConnected = PhoneControlAccessibilityService.isServiceConnected(),
+        )
+        if (useHybrid) {
+            val a11yFg = accessibilityEngine.readForegroundContext()
+            if (a11yFg != null && a11yFg.packageName.isNotBlank()) {
+                // 若无障碍已明确识别出硬黑名单页面直接返回；若缺少真实 Activity 名则用当前特权引擎补全权威 Activity。
+                if (a11yFg.activityName.isNotBlank() ||
+                    PhoneControlPolicy.hardBlacklistReason(a11yFg.packageName, a11yFg.activityName, false) != null
+                ) {
+                    return a11yFg
+                }
+            }
+        }
         engine.readForegroundContext()?.let { if (it.packageName.isNotBlank()) return it }
-        // 若所选引擎暂未读到焦点包名，且无障碍服务恰好在线，做只读兜底补全。
         if (engine.kind != PhoneControlEngineKind.ACCESSIBILITY) {
             accessibilityEngine.readForegroundContext()?.let { if (it.packageName.isNotBlank()) return it }
         }
         return null
+    }
+
+    private suspend fun enforceDecision(
+        decision: PhoneControlDecision,
+        engine: PhoneControlEngine,
+        config: PhoneControlConfig,
+        pkg: String,
+        actionType: PhoneControlActionType,
+        summary: String,
+    ): JSONObject? = when (decision) {
+        is PhoneControlDecision.Allow -> null
+        is PhoneControlDecision.Deny -> {
+            recordAudit(engine.kind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_POLICY, decision.message)
+            PhoneControlResponseBuilder.buildDenyPayload(decision, resolveAppLabel(decision.foregroundPackage.orEmpty()))
+        }
+        is PhoneControlDecision.RequireConfirmation -> {
+            val appLabel = resolveAppLabel(pkg)
+            val deferred = CompletableDeferred<Boolean>()
+            pendingConfirmation = deferred
+            islandIdleDismissJob?.cancel()
+            updateIslandConfirmation(engine.kind, config, appLabel, decision.actionSummary, decision.riskLabel, decision.reason)
+            val approved = withTimeoutOrNull(CONFIRMATION_TIMEOUT_MS) { deferred.await() }
+            if (pendingConfirmation === deferred) pendingConfirmation = null
+            when {
+                emergencyStopped -> PhoneControlResponseBuilder.buildDenyPayload(
+                    PhoneControlDecision.Deny("USER_EMERGENCY_STOP", "用户已点击灵动岛急停，操控会话已终止。", pkg),
+                    appLabel,
+                )
+                approved == true -> {
+                    // TOCTOU 防护：45 秒等待批准后立即重验开关、锁屏与当前前台应用/页面，防止批准瞬间页面跳变。
+                    val latestConfig = PhoneControlStore.currentConfig(appContext)
+                    val latestFg = resolveForegroundContext(engine, preferAuthoritativeActivity = true)
+                    val recheck = PhoneControlPolicy.evaluateAction(
+                        config = latestConfig,
+                        toolId = "nexus.ui_inspect",
+                        actionType = PhoneControlActionType.INSPECT,
+                        foregroundPackage = latestFg?.packageName.orEmpty(),
+                        foregroundActivity = latestFg?.activityName.orEmpty(),
+                        deviceLocked = isDeviceLockedOrScreenOff(),
+                        emergencyStopped = emergencyStopped,
+                        stepCount = stepCount,
+                    )
+                    when {
+                        recheck is PhoneControlDecision.Deny -> {
+                            lastSnapshot = null
+                            recordAudit(engine.kind, latestFg?.packageName.orEmpty(), actionType, "$summary（确认后重验拦截）", PhoneControlAuditOutcome.DENIED_POLICY, recheck.message)
+                            PhoneControlResponseBuilder.buildDenyPayload(recheck, resolveAppLabel(recheck.foregroundPackage.orEmpty()))
+                        }
+                        latestFg?.packageName != pkg -> {
+                            lastSnapshot = null
+                            val msg = "等待确认期间前台应用已发生切换，为防止误操作已取消本次执行。"
+                            recordAudit(engine.kind, latestFg?.packageName.orEmpty(), actionType, "$summary（确认后切页取消）", PhoneControlAuditOutcome.DENIED_POLICY, msg)
+                            PhoneControlResponseBuilder.buildErrorPayload("screen_changed_after_confirm", msg)
+                        }
+                        else -> null
+                    }
+                }
+                approved == false -> {
+                    touchSessionActivity(config)
+                    updateIslandLive(engine.kind, config, appLabel, "用户已拒绝本次操作")
+                    recordAudit(engine.kind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_USER, "用户在灵动岛点击拒绝")
+                    PhoneControlResponseBuilder.buildErrorPayload("user_rejected", "用户已拒绝本次操作（$summary），请尊重用户决定不要重试。")
+                }
+                else -> {
+                    touchSessionActivity(config)
+                    updateIslandLive(engine.kind, config, appLabel, "等待确认已超时")
+                    recordAudit(engine.kind, pkg, actionType, summary, PhoneControlAuditOutcome.DENIED_USER, "等待用户确认超时（45秒）")
+                    PhoneControlResponseBuilder.buildErrorPayload("confirmation_timeout", "等待用户确认超时，本机未执行该操作。")
+                }
+            }
+        }
     }
 
     private suspend fun ensureFreshSnapshotForLookup(
@@ -718,17 +993,35 @@ class PhoneControlCoordinator private constructor(
         val cached = lastSnapshot
         if (cached != null && cached.packageName == fg?.packageName) return cached
         if (!needLookup) return cached
+        if (!config.masterEnabled || !config.riskAccepted || emergencyStopped || isDeviceLockedOrScreenOff()) return null
         val fgPkg = fg?.packageName.orEmpty()
-        if (fgPkg.isEmpty() || fgPkg !in config.allowedPackages || PhoneControlPolicy.hardBlacklistReason(fgPkg, fg?.activityName.orEmpty(), isDeviceLockedOrScreenOff()) != null) {
+        if (fgPkg.isEmpty() || fgPkg !in config.allowedPackages ||
+            PhoneControlPolicy.hardBlacklistReason(fgPkg, fg?.activityName.orEmpty(), isDeviceLockedOrScreenOff()) != null
+        ) {
             return null
         }
-        return engine.inspectUiTree(screenW, screenH).getOrNull()?.also { lastSnapshot = it }
+        val fetched = captureSnapshotSmart(engine, screenW, screenH, fg).first.getOrNull() ?: return null
+        val postCheck = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = "nexus.ui_inspect",
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = fetched.packageName,
+            foregroundActivity = fetched.activityName,
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (postCheck is PhoneControlDecision.Deny) {
+            lastSnapshot = null
+            return null
+        }
+        return fetched.also { lastSnapshot = it }
     }
 
     private suspend fun enforceStepThrottle(config: PhoneControlConfig) {
         val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastActionElapsedMs
-        val minInterval = config.minActionIntervalMs.coerceAtLeast(100L)
+        val minInterval = config.minActionIntervalMs.coerceAtLeast(60L)
         if (lastActionElapsedMs > 0L && elapsed < minInterval) {
             delay(minInterval - elapsed)
         }
@@ -749,9 +1042,19 @@ class PhoneControlCoordinator private constructor(
 
     private fun touchSessionActivity(config: PhoneControlConfig) {
         lastSessionActiveWallMs = System.currentTimeMillis()
-        idleReleaseJob?.cancel()
-        idleReleaseJob = scope.launch {
-            delay(config.sessionIdleTimeoutMs)
+        // 1. 灵动岛红标操控胶囊 12 秒无新动作自动退场（让位给后台消息、通话与待命入口）。
+        islandIdleDismissJob?.cancel()
+        islandIdleDismissJob = scope.launch {
+            delay(config.islandIdleDismissMs.coerceAtLeast(4_000L))
+            if (!emergencyStopped && pendingConfirmation == null) {
+                _liveState.value = _liveState.value.copy(active = false)
+                DynamicIslandController.clearPhoneControl()
+            }
+        }
+        // 2. 会话防循环步数上限继续维持 5 分钟独立窗口。
+        sessionResetJob?.cancel()
+        sessionResetJob = scope.launch {
+            delay(config.sessionIdleTimeoutMs.coerceAtLeast(30_000L))
             stepCount = 0
             lastSnapshot = null
             if (!emergencyStopped && pendingConfirmation == null) {
@@ -765,6 +1068,8 @@ class PhoneControlCoordinator private constructor(
         if (!_liveState.value.active && pendingConfirmation == null) return
         pendingConfirmation?.complete(false)
         pendingConfirmation = null
+        islandIdleDismissJob?.cancel()
+        sessionResetJob?.cancel()
         lastSnapshot = null
         stepCount = 0
         _liveState.value = PhoneControlLiveState()
@@ -778,7 +1083,7 @@ class PhoneControlCoordinator private constructor(
         appLabel: String,
         actionSummary: String,
     ) {
-        val next = PhoneControlLiveState(
+        _liveState.value = PhoneControlLiveState(
             active = true,
             engineKind = engineKind,
             stepCount = stepCount,
@@ -788,7 +1093,6 @@ class PhoneControlCoordinator private constructor(
             awaitingConfirmation = false,
             emergencyStopped = false,
         )
-        _liveState.value = next
         DynamicIslandController.updatePhoneControl(
             engineLabel = engineKind.shortLabel,
             targetAppLabel = appLabel,
@@ -796,8 +1100,6 @@ class PhoneControlCoordinator private constructor(
             stepCount = stepCount,
             maxSteps = config.maxStepsPerSession,
             awaitingConfirmation = false,
-            confirmationRiskLabel = "",
-            confirmationReason = "",
         )
     }
 
@@ -809,7 +1111,7 @@ class PhoneControlCoordinator private constructor(
         riskLabel: String,
         reason: String,
     ) {
-        val next = PhoneControlLiveState(
+        _liveState.value = PhoneControlLiveState(
             active = true,
             engineKind = engineKind,
             stepCount = stepCount,
@@ -821,7 +1123,6 @@ class PhoneControlCoordinator private constructor(
             confirmationReason = reason,
             emergencyStopped = false,
         )
-        _liveState.value = next
         DynamicIslandController.updatePhoneControl(
             engineLabel = engineKind.shortLabel,
             targetAppLabel = appLabel,
@@ -837,18 +1138,14 @@ class PhoneControlCoordinator private constructor(
     private fun isDeviceLockedOrScreenOff(): Boolean {
         val km = appContext.getSystemService(KeyguardManager::class.java)
         val pm = appContext.getSystemService(PowerManager::class.java)
-        val locked = km?.isKeyguardLocked == true
-        val screenOff = pm?.isInteractive == false
-        return locked || screenOff
+        return (km?.isKeyguardLocked == true) || (pm?.isInteractive == false)
     }
 
     private fun readLogicalScreenSize(): Pair<Int, Int> {
         val wm = appContext.getSystemService(WindowManager::class.java)
         if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.currentWindowMetrics.bounds
-            if (bounds.width() > 0 && bounds.height() > 0) {
-                return bounds.width() to bounds.height()
-            }
+            if (bounds.width() > 0 && bounds.height() > 0) return bounds.width() to bounds.height()
         }
         val dm = appContext.resources.displayMetrics
         return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
@@ -874,7 +1171,7 @@ class PhoneControlCoordinator private constructor(
         PhoneControlStore.recordAudit(
             appContext,
             PhoneControlAuditEntry(
-                id = nextAuditId(),
+                id = "pca_${System.currentTimeMillis()}_${auditSeq.incrementAndGet()}",
                 timestampMs = System.currentTimeMillis(),
                 engine = engine,
                 packageName = packageName,
@@ -886,37 +1183,6 @@ class PhoneControlCoordinator private constructor(
             ),
         )
     }
-
-    private fun nextAuditId(): String = "pca_${System.currentTimeMillis()}_${auditSeq.incrementAndGet()}"
-
-    private fun buildNoEnginePayload(config: PhoneControlConfig): JSONObject {
-        val hint = when (config.engineMode) {
-            PhoneControlEngineMode.ACCESSIBILITY_ONLY -> "尚未开启「Nexus 实验性手机操控」无障碍服务"
-            PhoneControlEngineMode.SHIZUKU_ONLY -> "ADB (Shizuku) 服务未运行或未授权"
-            PhoneControlEngineMode.ROOT_ONLY -> "未检测到 Root 超级用户授权"
-            PhoneControlEngineMode.AUTO -> "无障碍、ADB (Shizuku) 与 Root 三引擎当前均未就绪"
-        }
-        return JSONObject()
-            .put("status", "engine_unavailable")
-            .put("error", "engine_not_ready")
-            .put("engine_mode", config.engineMode.wireValue)
-            .put("message", "$hint，请先前往 Nexus「设置 → 实验性手机操控」完成任意一种引擎授权。")
-    }
-
-    private fun buildDenyPayload(deny: PhoneControlDecision.Deny): JSONObject = JSONObject().apply {
-        put("status", "blocked")
-        put("error", deny.errorCode)
-        put("message", deny.message)
-        if (!deny.foregroundPackage.isNullOrBlank()) {
-            put("foreground_package", deny.foregroundPackage)
-            put("foreground_app", resolveAppLabel(deny.foregroundPackage))
-        }
-    }
-
-    private fun buildErrorPayload(code: String, message: String): JSONObject = JSONObject()
-        .put("status", "error")
-        .put("error", code)
-        .put("message", message)
 
     private fun registerScreenReceiverSafe() {
         runCatching {
@@ -931,7 +1197,6 @@ class PhoneControlCoordinator private constructor(
 
     companion object {
         private const val TAG = "PhoneControlCoord"
-        private const val STABILIZATION_DELAY_MS = 360L
         private const val CONFIRMATION_TIMEOUT_MS = 45_000L
 
         @Volatile

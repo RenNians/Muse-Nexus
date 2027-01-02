@@ -7,6 +7,7 @@ package dev.ringagent.app.control
  * 以便在同一套纯领域管道中完成过滤、脱敏、编号与 JVM 单元测试。
  */
 data class RawUiNode(
+    val packageName: String = "",
     val text: String = "",
     val contentDesc: String = "",
     val resourceId: String = "",
@@ -38,7 +39,13 @@ object PhoneControlUiTreeParser {
     private val xmlAttrRegex = Regex("""([A-Za-z0-9_:-]+)="([^"]*)"""")
     private val boundsRegex = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
 
-    /** 将任意来源的原始节点列表清洗、脱敏并编码为轻量 [UiTreeSnapshot]。 */
+    /**
+     * 将任意来源的原始节点列表清洗、脱敏并编码为轻量 [UiTreeSnapshot]。
+     *
+     * 优先级截断策略：当页面元素超出 [maxElements] 时，先保底保留所有可交互（可点击/可编辑/可滚动）
+     * 与受保护的敏感节点，剩余名额再填充纯展示文本，并按原始屏幕顺序重新分配 `ref`，
+     * 避免长信息流页面把底部的「发送 / 提交 / 搜索」等关键按钮挤出上限。
+     */
     fun buildSnapshot(
         packageName: String,
         activityName: String,
@@ -49,12 +56,21 @@ object PhoneControlUiTreeParser {
         rawNodes: List<RawUiNode>,
         maxElements: Int = MAX_ELEMENTS,
     ): UiTreeSnapshot {
-        val result = ArrayList<UiNodeElement>(minOf(rawNodes.size, maxElements))
-        var truncated = false
-        val seenSignatures = HashSet<String>()
+        data class IndexedCandidate(
+            val order: Int,
+            val element: UiNodeElement,
+        )
 
+        val candidates = ArrayList<IndexedCandidate>(minOf(rawNodes.size, maxElements * 2))
+        val seenSignatures = HashSet<String>()
+        var orderSeq = 0
+
+        val targetPkg = packageName.trim()
         for (raw in rawNodes) {
             if (!raw.visibleToUser || !raw.bounds.isValid) continue
+            // 严禁把顶部通知横幅（com.android.systemui）或分屏/浮窗中其他非目标应用节点混入白名单快照。
+            val nodePkg = raw.packageName.trim()
+            if (targetPkg.isNotEmpty() && nodePkg.isNotEmpty() && nodePkg != targetPkg) continue
             if (!isIntersectingScreen(raw.bounds, screenWidth, screenHeight)) continue
 
             val cleanText = normalizeText(raw.text)
@@ -84,27 +100,43 @@ object PhoneControlUiTreeParser {
                 "${raw.clickable}|${raw.editable}|${raw.scrollable}"
             if (!seenSignatures.add(sig)) continue
 
-            if (result.size >= maxElements) {
-                truncated = true
-                break
-            }
-
-            result.add(
-                UiNodeElement(
-                    ref = result.size + 1,
-                    text = if (isSensitive) "" else cleanText,
-                    contentDesc = if (isSensitive) "" else cleanDesc,
-                    resourceId = cleanId,
-                    className = cleanClass,
-                    bounds = raw.bounds,
-                    clickable = raw.clickable,
-                    editable = raw.editable,
-                    scrollable = raw.scrollable,
-                    checked = raw.checked,
-                    password = raw.password,
-                    sensitiveMasked = isSensitive,
+            candidates.add(
+                IndexedCandidate(
+                    order = orderSeq++,
+                    element = UiNodeElement(
+                        ref = 0,
+                        text = if (isSensitive) "" else cleanText,
+                        contentDesc = if (isSensitive) "" else cleanDesc,
+                        resourceId = cleanId,
+                        className = cleanClass,
+                        bounds = raw.bounds,
+                        clickable = raw.clickable,
+                        editable = raw.editable,
+                        scrollable = raw.scrollable,
+                        checked = raw.checked,
+                        password = raw.password,
+                        sensitiveMasked = isSensitive,
+                    ),
                 ),
             )
+        }
+
+        val truncated = candidates.size > maxElements
+        val selected: List<IndexedCandidate> = if (!truncated) {
+            candidates
+        } else {
+            val interactive = candidates.filter { it.element.isInteractiveOrSensitive }.take(maxElements)
+            val remain = (maxElements - interactive.size).coerceAtLeast(0)
+            val passive = if (remain > 0) {
+                candidates.filterNot { it.element.isInteractiveOrSensitive }.take(remain)
+            } else {
+                emptyList()
+            }
+            (interactive + passive).sortedBy { it.order }
+        }
+
+        val result = selected.mapIndexed { idx, item ->
+            item.element.copy(ref = idx + 1)
         }
 
         return UiTreeSnapshot(
@@ -141,6 +173,7 @@ object PhoneControlUiTreeParser {
                 attrs["focusable"] == "true" && cls.contains("Text", ignoreCase = true) && attrs["password"] == "true"
             nodes.add(
                 RawUiNode(
+                    packageName = pkg,
                     text = attrs["text"].orEmpty(),
                     contentDesc = attrs["content-desc"].orEmpty(),
                     resourceId = attrs["resource-id"].orEmpty(),
@@ -165,6 +198,20 @@ object PhoneControlUiTreeParser {
             ?.key
             .orEmpty()
         return dominantPackage to nodes
+    }
+
+    /**
+     * 检测同一屏幕原始节点中是否存在除系统状态栏外的硬黑名单应用可见窗口（如分屏银行/支付/锁屏/安全设置），
+     * 命中时返回对应黑名单包名以便直接拦截。
+     */
+    fun findHardBlacklistedVisiblePackage(rawNodes: List<RawUiNode>): String? {
+        for (raw in rawNodes) {
+            if (!raw.visibleToUser || !raw.bounds.isValid) continue
+            val pkg = raw.packageName.trim()
+            if (pkg.isEmpty() || pkg == "com.android.systemui") continue
+            if (PhoneControlPolicy.isHardBlacklistedPackage(pkg)) return pkg
+        }
+        return null
     }
 
     /** 在最新快照中按优先级解析目标控件：`ref` > `resourceId` > 精确/包含文本或描述匹配。 */

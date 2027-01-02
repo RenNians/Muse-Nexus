@@ -257,4 +257,130 @@ class DynamicIslandStateMachineTest {
         sm.clearPhoneControl()
         assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
     }
+
+    @Test
+    fun messageSurfacesDuringActivePhoneControlWithEmergencyStopButNeverOverridesConfirmation() {
+        val sm = DynamicIslandStateMachine(nowMs = { 30_000L })
+        sm.setAppInForeground(false)
+        sm.updatePhoneControl(
+            engineLabel = "Root",
+            targetAppLabel = "演示应用",
+            actionSummary = "已完成点击「搜索」",
+            stepCount = 2,
+            maxSteps = 20,
+            awaitingConfirmation = false,
+        )
+        assertTrue(sm.snapshot.primary is DynamicIslandState.PhoneControlActive)
+
+        // 普通操控间隙收到 Muse 新消息，允许消息浮现，同时保留后台操控急停标记。
+        sm.showAlert(
+            title = "Muse 发来新消息",
+            message = "已经帮你选好商品了，看看满意吗？",
+            kind = IslandAlertKind.MESSAGE,
+            startExpanded = true,
+            durationMs = DynamicIslandStateMachine.MESSAGE_ALERT_DURATION_MS,
+        )
+        assertTrue("操控间隙新消息应浮现给用户看到", sm.snapshot.primary is DynamicIslandState.Alert)
+        assertTrue("浮现消息时必须保留操控急停入口", sm.snapshot.hasActivePhoneControlInBackground)
+
+        // 消息 5 秒后自动收起，无缝切回操控胶囊。
+        sm.onAutoHideTimeout(IslandAutoHideDirective.Target.ALERT)
+        assertTrue(sm.snapshot.primary is DynamicIslandState.PhoneControlActive)
+        assertFalse(sm.snapshot.hasActivePhoneControlInBackground)
+
+        // 若正在等待高危资金确认，任何消息绝不能把确认卡片顶掉。
+        sm.updatePhoneControl(
+            engineLabel = "Root",
+            targetAppLabel = "演示应用",
+            actionSummary = "点击「立即支付」",
+            stepCount = 3,
+            maxSteps = 20,
+            awaitingConfirmation = true,
+            confirmationRiskLabel = "资金/高危确认",
+        )
+        sm.showAlert(
+            title = "Muse 发来新消息",
+            message = "测试消息",
+            kind = IslandAlertKind.MESSAGE,
+        )
+        assertTrue("等待高危确认时确认卡必须绝对置顶", sm.snapshot.primary is DynamicIslandState.PhoneControlActive)
+    }
+
+    @Test
+    fun phoneControlMasterSwitchReusesStandbyPillEvenWithoutPersistentIdle() {
+        val sm = DynamicIslandStateMachine(nowMs = { 40_000L })
+        sm.setPersistentIdleEnabled(false)
+        sm.setOnlineStatus(true)
+        assertEquals(DynamicIslandState.Hidden, sm.snapshot.primary)
+
+        // 开启 6B 总开关后直接复用 Standby 胶囊自动亮起。
+        sm.setPhoneControlQuickState(riskAccepted = true, masterEnabled = true, emergencyStopped = false)
+        val standby = sm.snapshot.primary as DynamicIslandState.Standby
+        assertTrue(standby.phoneControlReady)
+        assertTrue(standby.phoneControlEnabled)
+        assertTrue(standby.statusText.contains("操控待命"))
+
+        // 关闭总开关后恢复隐藏。
+        sm.setPhoneControlQuickState(riskAccepted = true, masterEnabled = false, emergencyStopped = false)
+        assertEquals(DynamicIslandState.Hidden, sm.snapshot.primary)
+    }
+
+    @Test
+    fun latestReplySnippetClearsOnForegroundAndPhoneControlEndAndIgnoresIdle() {
+        val sm = DynamicIslandStateMachine(nowMs = { 50_000L })
+        sm.setAppInForeground(false)
+
+        // 空闲无操控会话时不应持久化写入后台回复摘要。
+        sm.setLatestReplySnippet("空闲阶段消息")
+        assertEquals("", sm.snapshot.latestReplySnippet)
+
+        // 活跃操控会话期间记录摘要，切回前台或结束操控时立即清空。
+        sm.updatePhoneControl(
+            engineLabel = "Root",
+            targetAppLabel = "演示应用",
+            actionSummary = "正在查找按钮",
+            stepCount = 1,
+            maxSteps = 20,
+            awaitingConfirmation = false,
+        )
+        sm.setLatestReplySnippet("已经找到目标页面")
+        assertEquals("已经找到目标页面", sm.snapshot.latestReplySnippet)
+
+        sm.setAppInForeground(true)
+        assertEquals("", sm.snapshot.latestReplySnippet)
+
+        sm.setAppInForeground(false)
+        sm.setLatestReplySnippet("准备执行下一步")
+        assertEquals("准备执行下一步", sm.snapshot.latestReplySnippet)
+
+        sm.clearPhoneControl()
+        assertEquals("", sm.snapshot.latestReplySnippet)
+    }
+
+    @Test
+    fun callActiveExposesPhoneControlEmergencyStoppedAndCancelsStaleAlertTimer() {
+        val sm = DynamicIslandStateMachine(nowMs = { 60_000L })
+        sm.setAppInForeground(false)
+        sm.onCallStarted(callId = "c9", callerName = "Muse", connectedAtMs = 59_000L)
+        sm.setPhoneControlQuickState(riskAccepted = true, masterEnabled = false, emergencyStopped = true)
+
+        assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
+        assertTrue(
+            "通话卡片必须能感知急停锁定状态以渲染解锁按钮",
+            sm.snapshot.phoneControlEmergencyStopped,
+        )
+
+        // 弹出临时提醒后提前手动关闭，原自动隐藏指令应同步清理而不误伤后台通话。
+        sm.showAlert(
+            title = "提示",
+            message = "测试提醒",
+            kind = IslandAlertKind.INFO,
+            durationMs = 3_000L,
+        )
+        assertNotNull(sm.consumeAutoHideDirective())
+        sm.dismissTransient()
+        assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
+        sm.onAutoHideTimeout(IslandAutoHideDirective.Target.ALERT)
+        assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
+    }
 }

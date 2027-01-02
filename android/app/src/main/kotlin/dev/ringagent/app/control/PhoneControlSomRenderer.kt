@@ -48,9 +48,28 @@ object PhoneControlSomRenderer {
     ): Result<EncodedControlScreenshot> {
         val decoded = BitmapFactory.decodeByteArray(rawPngBytes, 0, rawPngBytes.size)
             ?: return Result.failure(IllegalStateException("截图解码失败"))
+        return renderAndCompressBitmap(
+            source = decoded,
+            elements = elements,
+            drawSomOverlay = drawSomOverlay,
+            sourceScreenWidth = sourceScreenWidth,
+            sourceScreenHeight = sourceScreenHeight,
+        )
+    }
 
-        val origW = decoded.width.coerceAtLeast(1)
-        val origH = decoded.height.coerceAtLeast(1)
+    /**
+     * 直接消费软件 [Bitmap]（无障碍截屏零 PNG 中转快通路），执行缩放、SoM 叠加与自适应 JPEG 压缩；
+     * 无论成功或失败均负责回收 [source]，杜绝像素内存泄漏。
+     */
+    fun renderAndCompressBitmap(
+        source: Bitmap,
+        elements: List<UiNodeElement> = emptyList(),
+        drawSomOverlay: Boolean = true,
+        sourceScreenWidth: Int = 0,
+        sourceScreenHeight: Int = 0,
+    ): Result<EncodedControlScreenshot> {
+        val origW = source.width.coerceAtLeast(1)
+        val origH = source.height.coerceAtLeast(1)
         val scale = if (origW > MAX_OUTPUT_WIDTH) {
             MAX_OUTPUT_WIDTH.toFloat() / origW.toFloat()
         } else {
@@ -59,14 +78,19 @@ object PhoneControlSomRenderer {
         val targetW = (origW * scale).roundToInt().coerceAtLeast(1)
         val targetH = (origH * scale).roundToInt().coerceAtLeast(1)
 
-        val working = if (scale < 1f) {
-            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-                if (it !== decoded) decoded.recycle()
+        val working = try {
+            if (scale < 1f) {
+                Bitmap.createScaledBitmap(source, targetW, targetH, true).also {
+                    if (it !== source) source.recycle()
+                }
+            } else {
+                source.copy(Bitmap.Config.ARGB_8888, true).also {
+                    source.recycle()
+                }
             }
-        } else {
-            decoded.copy(Bitmap.Config.ARGB_8888, true).also {
-                decoded.recycle()
-            }
+        } catch (err: Throwable) {
+            if (!source.isRecycled) source.recycle()
+            return Result.failure(err)
         }
 
         return try {

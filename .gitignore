@@ -9,6 +9,7 @@ __pycache__/
 *.key
 *.jks
 *.keystore
+HANDOFF.md
 
 # Android / Gradle
 android/.gradle/

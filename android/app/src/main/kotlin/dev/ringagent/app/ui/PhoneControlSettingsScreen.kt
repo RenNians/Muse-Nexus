@@ -2,6 +2,7 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app.ui
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,8 +42,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.ringagent.app.DynamicIslandController
 import dev.ringagent.app.MuseToolPermissionsStore
+import dev.ringagent.app.NexusForegroundService
 import dev.ringagent.app.control.PhoneControlAccessibilityService
 import dev.ringagent.app.control.PhoneControlCoordinator
 import dev.ringagent.app.control.PhoneControlEngineKind
@@ -54,6 +60,7 @@ import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
 
 private enum class PhoneControlTab(val label: String) {
     OVERVIEW("总控与引擎"),
@@ -159,11 +166,13 @@ private fun PhoneControlOverviewTab(
 ) {
     val theme = LocalRingTheme.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val coordinator = remember { PhoneControlCoordinator.getInstance(context) }
     val config by PhoneControlStore.config.collectAsState()
     val liveState by coordinator.liveState.collectAsState()
     val enabledTools by MuseToolPermissionsStore.enabledTools.collectAsState()
+    val activeA11yService by PhoneControlAccessibilityService.activeService.collectAsState()
 
     var engineStatuses by remember { mutableStateOf<List<PhoneControlEngineStatus>>(emptyList()) }
     var probingEngines by remember { mutableStateOf(false) }
@@ -171,9 +180,32 @@ private fun PhoneControlOverviewTab(
     var showRiskDialog by remember { mutableStateOf(false) }
     var riskChecked by remember { mutableStateOf(false) }
 
-    LaunchedEffect(probeTick) {
+    // 1. 从系统无障碍/Shizuku 授权页返回前景时自动清缓存重探活，彻底修复授权后仍显示「去开启」。
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                coordinator.invalidateEngineCache()
+                probeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 2. 监听 Shizuku 授权弹窗结果回调，授权通过当场自动变绿。
+    DisposableEffect(Unit) {
+        val listener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+            coordinator.invalidateEngineCache()
+            probeTick++
+        }
+        runCatching { Shizuku.addRequestPermissionResultListener(listener) }
+        onDispose { runCatching { Shizuku.removeRequestPermissionResultListener(listener) } }
+    }
+
+    // 3. 实时响应无障碍服务连接/断开流 + 手动/返回触发探活。
+    LaunchedEffect(probeTick, activeA11yService) {
         probingEngines = true
-        engineStatuses = coordinator.probeEngineStatuses()
+        engineStatuses = coordinator.probeEngineStatuses(forceRefresh = true)
         probingEngines = false
     }
 
@@ -252,6 +284,16 @@ private fun PhoneControlOverviewTab(
                                 showRiskDialog = true
                             } else {
                                 PhoneControlStore.setMasterEnabled(context, enabled = wantOn)
+                                if (wantOn) {
+                                    runCatching {
+                                        ContextCompat.startForegroundService(
+                                            context,
+                                            Intent(context, NexusForegroundService::class.java).apply {
+                                                action = NexusForegroundService.ACTION_ENSURE_CORE
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         },
                         colors = RingSwitchColors(),
@@ -310,8 +352,15 @@ private fun PhoneControlOverviewTab(
             activeEngineKind = activeEngineKind,
             statuses = engineStatuses,
             probing = probingEngines,
-            onSelectMode = { PhoneControlStore.setEngineMode(context, it) },
-            onRefresh = { probeTick++ },
+            onSelectMode = {
+                PhoneControlStore.setEngineMode(context, it)
+                coordinator.invalidateEngineCache()
+                probeTick++
+            },
+            onRefresh = {
+                coordinator.invalidateEngineCache()
+                probeTick++
+            },
             onEngineAction = { kind ->
                 when (kind) {
                     PhoneControlEngineKind.ACCESSIBILITY ->
@@ -387,6 +436,14 @@ private fun PhoneControlOverviewTab(
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp,
                         )
+                        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+                            Text(
+                                text = "兼容提示：当前系统低于 Android 11，无障碍引擎不支持系统截屏；如需截屏请切换至 ADB (Shizuku) 或 Root 引擎。",
+                                color = theme.accentAmber,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
                     }
                     Switch(
                         checked = config.screenshotEnabled,
@@ -454,6 +511,14 @@ private fun PhoneControlOverviewTab(
             onConfirm = {
                 showRiskDialog = false
                 PhoneControlStore.setMasterEnabled(context, enabled = true, riskAcceptedNow = true)
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, NexusForegroundService::class.java).apply {
+                            action = NexusForegroundService.ACTION_ENSURE_CORE
+                        },
+                    )
+                }
             },
             onDismiss = { showRiskDialog = false },
         )

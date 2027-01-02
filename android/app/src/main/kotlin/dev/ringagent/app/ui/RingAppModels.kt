@@ -8,6 +8,7 @@ import dev.ringagent.app.LocalVoiceprintStatus
 import dev.ringagent.app.MuseTurnState
 import dev.ringagent.app.MuseSdkUiState
 import dev.ringagent.app.PendingChatImage
+import dev.ringagent.app.VoiceprintSensitivity
 import dev.ringagent.app.WakeEngineMode
 import dev.ringagent.app.WallpaperFeedbackTone
 import dev.ringagent.call.RingAppearanceConfig
@@ -32,6 +33,14 @@ enum class SettingsRoute(val title: String) {
     TOOL_PERMISSIONS("工具隐私授权"),
     PHONE_CONTROL("实验性手机操控"),
     ROOT_GUARD("系统保活与引导"),
+}
+
+/** 端侧声纹锁当前后台处理阶段，避免录入/自测/清空按钮文案串台。 */
+enum class VoiceprintWorkState {
+    IDLE,
+    ENROLLING,
+    VERIFYING,
+    CLEARING,
 }
 
 /** 全应用声明式只读状态快照。 */
@@ -59,6 +68,10 @@ data class RingAppUiState(
     val hasAccessibilityIslandPermission: Boolean,
     val hasFullScreenPermission: Boolean,
     val hasNotificationListenerPermission: Boolean,
+    val hasRecordAudioPermission: Boolean,
+    val hasBluetoothPermission: Boolean,
+    val hasPostNotificationsPermission: Boolean,
+    val hasBatteryOptimizationIgnored: Boolean,
     val fileSettings: FileTransferSettings,
     val notifForwardEnabled: Boolean,
     val notifStats: Pair<Int, Int>,
@@ -77,8 +90,12 @@ data class RingAppUiState(
     val vpStatus: LocalVoiceprintStatus?,
     val vpMessage: String,
     val isRecordingVp: Boolean,
+    val isTestingVp: Boolean,
     val isProcessingVp: Boolean,
+    val vpWorkState: VoiceprintWorkState = VoiceprintWorkState.IDLE,
     val recordingSec: Float,
+    val vpTestResult: String,
+    val vpTestPassed: Boolean?,
 )
 
 /** 全应用交互回调集合。 */
@@ -125,6 +142,11 @@ data class RingAppActions(
     val onOpenFullScreenPermission: () -> Unit,
     val onOpenNotifListenerSettings: () -> Unit,
     val onOpenDefaultAssistantSettings: () -> Unit,
+    val onRequestCorePermissions: () -> Unit,
+    val onRequestBluetoothPermission: () -> Unit,
+    val onRequestMicrophonePermission: () -> Unit,
+    val onOpenBatteryOptimizationSettings: () -> Unit,
+    val onOpenAppDetailsSettings: () -> Unit,
     val onFileSettingsChange: (FileTransferSettings) -> Unit,
     val onToggleNotifForward: (Boolean) -> Unit,
     val onToggleKws: (Boolean) -> Unit,
@@ -145,7 +167,10 @@ data class RingAppActions(
     val onForceSyncToolPermissions: () -> Unit,
     val onUnpairMuse: () -> Unit,
     val onToggleVoiceprintRecord: () -> Unit,
+    val onToggleVoiceprintSelfTest: () -> Unit,
+    val onCancelVoiceprintCapture: () -> Unit = {},
     val onToggleVoiceprintLock: (Boolean) -> Unit,
+    val onChangeVoiceprintSensitivity: (VoiceprintSensitivity) -> Unit,
     val onRefreshVoiceprint: () -> Unit,
     val onClearVoiceprint: () -> Unit,
 )

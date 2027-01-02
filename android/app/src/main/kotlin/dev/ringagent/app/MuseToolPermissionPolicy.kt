@@ -259,7 +259,7 @@ object MuseToolPermissionPolicy {
             riskBadge = "受控点击",
             privacyImpact = "在白名单应用内按 ref 编号、文本或坐标模拟单次点击，顶部灵动岛实时展示并常驻红色急停。",
             boundaryNote = "资金支付、永久删除与系统提权始终弹窗确认，密码框与硬黑名单页面不可点击。",
-            guideSummary = "nexus.ui_tap (tap element by ref/text/id/xy in whitelisted app with confirmation for high-risk actions)",
+            guideSummary = "nexus.ui_tap (tap element by ref/text/id/xy in whitelisted app; returns refreshed after_ui by default so avoid redundant ui_inspect)",
         ),
         MuseToolPrivacySpec(
             toolId = "nexus.ui_swipe",
@@ -268,16 +268,16 @@ object MuseToolPermissionPolicy {
             riskBadge = "受控滑动",
             privacyImpact = "在白名单应用内执行单次平滑滑动翻页，受步间节流与单次会话步数上限约束。",
             boundaryNote = "锁屏、黑名单或未放行应用一律拦截，随时可通过灵动岛一键急停。",
-            guideSummary = "nexus.ui_swipe (scroll or swipe inside whitelisted app)",
+            guideSummary = "nexus.ui_swipe (scroll or swipe inside whitelisted app; returns refreshed after_ui by default)",
         ),
         MuseToolPrivacySpec(
             toolId = "nexus.ui_input",
             defaultEnabled = false,
             tier = MuseToolRiskTier.EXPERIMENTAL_CONTROL,
             riskBadge = "受控输入",
-            privacyImpact = "向白名单应用内的非密码输入框填入中英文文本；ADB/Root 引擎走受控剪贴板粘贴后立即清空恢复。",
+            privacyImpact = "向白名单应用内的非密码输入框填入中英文文本；支持可选清空与提交，ADB/Root 走安全剪贴板粘贴后立即清空恢复。",
             boundaryNote = "严禁向密码框或验证码框输入，本机审计日志绝不留存输入原文。",
-            guideSummary = "nexus.ui_input (input Chinese/Unicode text into non-password field of whitelisted app)",
+            guideSummary = "nexus.ui_input (input Chinese/Unicode text with optional clear_first/submit; returns refreshed after_ui by default)",
         ),
         MuseToolPrivacySpec(
             toolId = "nexus.ui_key",
@@ -286,7 +286,7 @@ object MuseToolPermissionPolicy {
             riskBadge = "安全导航键",
             privacyImpact = "仅允许触发返回（back）、回桌面（home）与最近任务（recents）三个标准系统导航动作。",
             boundaryNote = "严禁发送任意 Android keycode 或电源/音量硬件按键，随时可急停。",
-            guideSummary = "nexus.ui_key (press safe navigation key: back, home, or recents)",
+            guideSummary = "nexus.ui_key (press safe navigation key: back/home/recents; returns after_ui when still in whitelisted app)",
         ),
         MuseToolPrivacySpec(
             toolId = "nexus.ui_screenshot",

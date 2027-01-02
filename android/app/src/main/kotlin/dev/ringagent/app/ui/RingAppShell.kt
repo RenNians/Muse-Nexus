@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +63,8 @@ import dev.ringagent.call.ProvideRingTheme
 fun RingAppShell(
     ui: RingAppUiState,
     actions: RingAppActions,
+    requestedSettingsRoute: SettingsRoute? = null,
+    onConsumeRequestedSettingsRoute: () -> Unit = {},
 ) {
     var activeTab by rememberSaveable { mutableStateOf(RingMainTab.CHAT) }
     var activeSettingsRoute by rememberSaveable { mutableStateOf<SettingsRoute?>(null) }
@@ -69,6 +72,14 @@ fun RingAppShell(
     var showAvatarPreview by remember { mutableStateOf(false) }
     var showOnboarding by rememberSaveable(ui.appearance.onboardingCompleted) {
         mutableStateOf(!ui.appearance.onboardingCompleted)
+    }
+    LaunchedEffect(requestedSettingsRoute) {
+        if (requestedSettingsRoute != null) {
+            showOnboarding = false
+            activeTab = RingMainTab.SETTINGS
+            activeSettingsRoute = requestedSettingsRoute
+            onConsumeRequestedSettingsRoute()
+        }
     }
     val imeVisible = WindowInsets.isImeVisible
 

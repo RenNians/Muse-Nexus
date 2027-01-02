@@ -219,6 +219,32 @@ class PhoneControlPolicyTest {
                 targetLabel = "向上滑",
             ) is PhoneControlDecision.RequireConfirmation,
         )
+
+        // 7C 复合输入 submit=true：审慎模式下必须弹窗确认，默认档放行日常提交。
+        assertTrue(
+            "审慎模式下 submit=true 必须触发确认",
+            PhoneControlPolicy.evaluateAction(
+                config = sensitiveCfg,
+                toolId = "nexus.ui_input",
+                actionType = PhoneControlActionType.INPUT,
+                foregroundPackage = "com.tencent.mm",
+                targetLabel = "输入框",
+                inputTextPreview = "晚上见",
+                submitAfterInput = true,
+            ) is PhoneControlDecision.RequireConfirmation,
+        )
+        assertTrue(
+            "默认档下普通搜索/聊天 submit=true 放行",
+            PhoneControlPolicy.evaluateAction(
+                config = baseEnabledConfig(confirmMode = PhoneControlConfirmMode.HIGH_RISK_ONLY),
+                toolId = "nexus.ui_input",
+                actionType = PhoneControlActionType.INPUT,
+                foregroundPackage = "com.example.browser",
+                targetLabel = "搜索框",
+                inputTextPreview = "天气预报",
+                submitAfterInput = true,
+            ) is PhoneControlDecision.Allow,
+        )
     }
 
     @Test

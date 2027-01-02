@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
  */
 object ClipboardPasteHelper {
 
+    const val KEYCODE_ENTER = 66
     const val KEYCODE_PASTE = 279
 
     suspend fun inputViaClipboardPaste(
@@ -46,9 +47,9 @@ object ClipboardPasteHelper {
         }
 
         // 给目标应用一点时间感知剪贴板更新，随后通过底层引擎触发系统粘贴键。
-        delay(80L)
+        delay(55L)
         val pasteResult = dispatchPasteKey()
-        delay(140L)
+        delay(95L)
 
         // 无论粘贴成功与否，立即恢复原剪贴板或清空本次输入内容，减少敏感文本残留。
         withContext(Dispatchers.Main.immediate) {

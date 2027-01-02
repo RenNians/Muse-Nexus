@@ -39,11 +39,12 @@ object PhoneControlCommandBuilder {
             name = "nexus.ui_tap",
             description = sdkDescription("nexus.ui_tap"),
             optional = mapOf(
-                "ref" to Parameter(JsonType.INTEGER, "Element ref index from latest nexus.ui_inspect (preferred)"),
+                "ref" to Parameter(JsonType.INTEGER, "Element ref index from latest nexus.ui_inspect or after_ui (preferred)"),
                 "text" to Parameter(JsonType.STRING, "Visible text or content description to match"),
                 "resource_id" to Parameter(JsonType.STRING, "Android view resource ID to match"),
                 "x" to Parameter(JsonType.NUMBER, "Fallback X coordinate (pixels or 0..1 normalized)"),
                 "y" to Parameter(JsonType.NUMBER, "Fallback Y coordinate (pixels or 0..1 normalized)"),
+                "return_ui" to Parameter(JsonType.BOOLEAN, "Whether to return refreshed compact after_ui snapshot (default true)"),
             ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
@@ -57,6 +58,7 @@ object PhoneControlCommandBuilder {
                     targetId = args.optString("resource_id", "").ifBlank { null },
                     rawX = x,
                     rawY = y,
+                    returnUi = optBooleanOrDefault(args, "return_ui", true),
                 )
             }
         }
@@ -71,6 +73,7 @@ object PhoneControlCommandBuilder {
                 "end_x" to Parameter(JsonType.NUMBER, "End X coordinate (pixels or 0..1 normalized)"),
                 "end_y" to Parameter(JsonType.NUMBER, "End Y coordinate (pixels or 0..1 normalized)"),
                 "duration_ms" to Parameter(JsonType.INTEGER, "Gesture duration in ms (120..1200)"),
+                "return_ui" to Parameter(JsonType.BOOLEAN, "Whether to return refreshed compact after_ui snapshot (default true)"),
             ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
@@ -82,6 +85,7 @@ object PhoneControlCommandBuilder {
                     endX = optNullableDouble(args, "end_x"),
                     endY = optNullableDouble(args, "end_y"),
                     durationMs = optNullableInt(args, "duration_ms"),
+                    returnUi = optBooleanOrDefault(args, "return_ui", true),
                 )
             }
         }
@@ -93,9 +97,12 @@ object PhoneControlCommandBuilder {
                 "text" to Parameter(JsonType.STRING, "Text to input (supports Chinese and Unicode)"),
             ),
             optional = mapOf(
-                "ref" to Parameter(JsonType.INTEGER, "Editable element ref from latest nexus.ui_inspect"),
+                "ref" to Parameter(JsonType.INTEGER, "Editable element ref from latest nexus.ui_inspect or after_ui"),
                 "target_text" to Parameter(JsonType.STRING, "Hint/label of target input field"),
                 "resource_id" to Parameter(JsonType.STRING, "Resource ID of target input field"),
+                "clear_first" to Parameter(JsonType.BOOLEAN, "Clear existing text in the input field before typing (default false)"),
+                "submit" to Parameter(JsonType.BOOLEAN, "Trigger IME search/enter submission after typing (default false)"),
+                "return_ui" to Parameter(JsonType.BOOLEAN, "Whether to return refreshed compact after_ui snapshot (default true)"),
             ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
@@ -105,6 +112,9 @@ object PhoneControlCommandBuilder {
                     ref = optNullableInt(args, "ref"),
                     targetText = args.optString("target_text", "").ifBlank { null },
                     targetId = args.optString("resource_id", "").ifBlank { null },
+                    clearFirst = optBooleanOrDefault(args, "clear_first", false),
+                    submit = optBooleanOrDefault(args, "submit", false),
+                    returnUi = optBooleanOrDefault(args, "return_ui", true),
                 )
             }
         }
@@ -115,10 +125,16 @@ object PhoneControlCommandBuilder {
             required = mapOf(
                 "key" to Parameter(JsonType.STRING, "Safe navigation key: back, home, or recents"),
             ),
+            optional = mapOf(
+                "return_ui" to Parameter(JsonType.BOOLEAN, "Whether to return refreshed compact after_ui snapshot (default true)"),
+            ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
             executeGuardedTool("nexus.ui_key") {
-                coordinator.executeKey(args.optString("key", ""))
+                coordinator.executeKey(
+                    rawKey = args.optString("key", ""),
+                    returnUi = optBooleanOrDefault(args, "return_ui", true),
+                )
             }
         }
 
@@ -145,6 +161,9 @@ object PhoneControlCommandBuilder {
 
     private fun optNullableInt(args: JSONObject, key: String): Int? =
         if (args.has(key) && !args.isNull(key)) args.optInt(key) else null
+
+    private fun optBooleanOrDefault(args: JSONObject, key: String, defaultValue: Boolean): Boolean =
+        if (args.has(key) && !args.isNull(key)) args.optBoolean(key, defaultValue) else defaultValue
 
     private fun optNullableDouble(args: JSONObject, key: String): Double? =
         if (args.has(key) && !args.isNull(key)) {

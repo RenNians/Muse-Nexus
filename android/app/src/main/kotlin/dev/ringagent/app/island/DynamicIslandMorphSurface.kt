@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -83,6 +84,8 @@ fun DynamicIslandMorphSurface(
     onQuickCall: () -> Unit,
     onPhoneControlEmergencyStop: () -> Unit = {},
     onPhoneControlConfirm: (Boolean) -> Unit = {},
+    onTogglePhoneControlMaster: () -> Unit = {},
+    onOpenPhoneControlSettings: () -> Unit = {},
 ) {
     val state = snapshot.primary
     val haptics = LocalHapticFeedback.current
@@ -111,11 +114,16 @@ fun DynamicIslandMorphSurface(
     }
 
     // 跟手拖拽偏移（用于上滑收起与左右横滑关闭的橡皮筋反馈）。
+    // Key 严格使用稳定状态类型 state::class，避免通话音量/进度/步数高频刷新打断拖拽手势。
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(state, animationExpanded) {
+    val stableStateKey = state::class
+    LaunchedEffect(stableStateKey, animationExpanded) {
         dragOffsetX = 0f
         dragOffsetY = 0f
+    }
+    DisposableEffect(Unit) {
+        onDispose { onUserInteractingChanged(false) }
     }
 
     val expandFraction = ((animatedWidth.value - compactWidth) /
@@ -165,53 +173,63 @@ fun DynamicIslandMorphSurface(
             // 非消费级指针监听：无论是按住阅读、点按钮还是在多文件列表内滑动，都能立即暂停 3 秒自动收起计时。
             val touchHoldModifier = Modifier.pointerInput(animationExpanded) {
                 if (!animationExpanded) return@pointerInput
-                awaitEachGesture {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val anyDown = event.changes.any { it.pressed }
-                        onUserInteractingChanged(anyDown)
-                        if (!anyDown) break
+                try {
+                    awaitEachGesture {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val anyDown = event.changes.any { it.pressed }
+                            onUserInteractingChanged(anyDown)
+                            if (!anyDown) break
+                        }
                     }
+                } finally {
+                    onUserInteractingChanged(false)
                 }
             }
-            val gestureModifier = Modifier.pointerInput(animationExpanded, state) {
-                detectDragGestures(
-                    onDragStart = {
-                        onUserInteractingChanged(true)
-                    },
-                    onDragCancel = {
-                        dragOffsetX = 0f
-                        dragOffsetY = 0f
-                        onUserInteractingChanged(false)
-                    },
-                    onDragEnd = {
-                        val finalX = dragOffsetX
-                        val finalY = dragOffsetY
-                        dragOffsetX = 0f
-                        dragOffsetY = 0f
-                        onUserInteractingChanged(false)
-                        when {
-                            animationExpanded && finalY < -36f -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onCollapse()
+            val gestureModifier = Modifier.pointerInput(animationExpanded, stableStateKey) {
+                try {
+                    detectDragGestures(
+                        onDragStart = {
+                            onUserInteractingChanged(true)
+                        },
+                        onDragCancel = {
+                            dragOffsetX = 0f
+                            dragOffsetY = 0f
+                            onUserInteractingChanged(false)
+                        },
+                        onDragEnd = {
+                            val finalX = dragOffsetX
+                            val finalY = dragOffsetY
+                            dragOffsetX = 0f
+                            dragOffsetY = 0f
+                            onUserInteractingChanged(false)
+                            when {
+                                animationExpanded && finalY < -36f -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCollapse()
+                                }
+                                abs(finalX) > 78f -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onDismissTransient()
+                                }
+                                !animationExpanded && finalY > 32f -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleExpand()
+                                }
                             }
-                            abs(finalX) > 78f -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onDismissTransient()
-                            }
-                            !animationExpanded && finalY > 32f -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onToggleExpand()
-                            }
-                        }
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        // 适度阻尼跟随手指，避免拖飞出透明窗口边界。
-                        dragOffsetX = (dragOffsetX + dragAmount.x * 0.55f).coerceIn(-120f, 120f)
-                        dragOffsetY = (dragOffsetY + dragAmount.y * 0.45f).coerceIn(-76f, 52f)
-                    },
-                )
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            // 适度阻尼跟随手指，避免拖飞出透明窗口边界。
+                            dragOffsetX = (dragOffsetX + dragAmount.x * 0.55f).coerceIn(-120f, 120f)
+                            dragOffsetY = (dragOffsetY + dragAmount.y * 0.45f).coerceIn(-76f, 52f)
+                        },
+                    )
+                } finally {
+                    dragOffsetX = 0f
+                    dragOffsetY = 0f
+                    onUserInteractingChanged(false)
+                }
             }
 
             val cardClickModifier = if (!animationExpanded) {
@@ -298,6 +316,8 @@ fun DynamicIslandMorphSurface(
                                     onCollapse = onCollapse,
                                     onQuickCall = onQuickCall,
                                     onOpenChat = onOpenAppChat,
+                                    onTogglePhoneControl = onTogglePhoneControlMaster,
+                                    onOpenPhoneControlSettings = onOpenPhoneControlSettings,
                                 )
                             } else {
                                 CompactStandbyPill(
@@ -330,6 +350,9 @@ fun DynamicIslandMorphSurface(
                             if (animationExpanded) {
                                 ExpandedCallCard(
                                     call = current,
+                                    phoneControlReady = snapshot.phoneControlQuickReady,
+                                    phoneControlEnabled = snapshot.phoneControlQuickEnabled,
+                                    phoneControlEmergencyStopped = snapshot.phoneControlEmergencyStopped,
                                     placement = placement,
                                     tokens = tokens,
                                     onCollapse = onCollapse,
@@ -337,6 +360,7 @@ fun DynamicIslandMorphSurface(
                                     onToggleSpeaker = onToggleSpeaker,
                                     onToggleMute = onToggleMute,
                                     onHangup = onHangup,
+                                    onTogglePhoneControl = onTogglePhoneControlMaster,
                                 )
                             } else {
                                 CompactCallPill(
@@ -351,15 +375,27 @@ fun DynamicIslandMorphSurface(
                             if (animationExpanded) {
                                 ExpandedPhoneControlCard(
                                     control = current,
+                                    hasBackgroundCall = snapshot.hasActiveCallInBackground,
+                                    backgroundCallSubtitle = snapshot.backgroundCallSubtitle,
+                                    backgroundCallMuted = snapshot.backgroundCallMuted,
+                                    latestReplySnippet = snapshot.latestReplySnippet,
                                     placement = placement,
                                     tokens = tokens,
                                     onCollapse = onCollapse,
+                                    onOpenChat = onOpenAppChat,
+                                    onReturnToCall = onReturnToCall,
+                                    onToggleMute = onToggleMute,
+                                    onHangup = onHangup,
                                     onConfirmDecision = onPhoneControlConfirm,
                                     onEmergencyStop = onPhoneControlEmergencyStop,
                                 )
                             } else {
                                 CompactPhoneControlPill(
                                     control = current,
+                                    hasBackgroundCall = snapshot.hasActiveCallInBackground,
+                                    backgroundCallMuted = snapshot.backgroundCallMuted,
+                                    backgroundCallSpeaking = snapshot.backgroundCallSpeaking,
+                                    backgroundCallAudioLevel = snapshot.backgroundCallAudioLevel,
                                     placement = placement,
                                     tokens = tokens,
                                     compactWidthDp = compactWidth,
@@ -394,6 +430,7 @@ fun DynamicIslandMorphSurface(
                             if (animationExpanded) {
                                 ExpandedAlertCard(
                                     alert = current,
+                                    hasBackgroundPhoneControl = snapshot.hasActivePhoneControlInBackground,
                                     placement = placement,
                                     tokens = tokens,
                                     onCollapse = onCollapse,
@@ -406,14 +443,17 @@ fun DynamicIslandMorphSurface(
                                         }
                                     },
                                     onDismiss = onDismissTransient,
+                                    onEmergencyStop = onPhoneControlEmergencyStop,
                                 )
                             } else {
                                 CompactAlertPill(
                                     alert = current,
                                     hasBackgroundCall = snapshot.hasActiveCallInBackground,
+                                    hasBackgroundPhoneControl = snapshot.hasActivePhoneControlInBackground,
                                     placement = placement,
                                     tokens = tokens,
                                     compactWidthDp = compactWidth,
+                                    onEmergencyStop = onPhoneControlEmergencyStop,
                                 )
                             }
                         }

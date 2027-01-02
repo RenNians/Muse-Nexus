@@ -2,8 +2,11 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app.island
 
+import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -35,6 +38,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 private class IslandOverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
@@ -80,6 +84,8 @@ class DynamicIslandWindowHost(
     private val onQuickCall: () -> Unit = {},
     private val onPhoneControlEmergencyStop: () -> Unit = {},
     private val onPhoneControlConfirm: (Boolean) -> Unit = {},
+    private val onTogglePhoneControlMaster: () -> Unit = {},
+    private val onOpenPhoneControlSettings: () -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -88,6 +94,32 @@ class DynamicIslandWindowHost(
     private var appearanceJob: Job? = null
     private var a11yJob: Job? = null
     private var shadeJob: Job? = null
+    private var displayCallbacksRegistered: Boolean = false
+
+    private val displayManager: DisplayManager? by lazy {
+        appContext.getSystemService(DisplayManager::class.java)
+    }
+
+    /** 监听横竖屏旋转、折叠屏内外屏展开/折起与外接屏变化，即时重算灵动岛几何锚点与画布尺寸。 */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = scheduleDisplayMetricsRefresh()
+        override fun onDisplayRemoved(displayId: Int) = scheduleDisplayMetricsRefresh()
+        override fun onDisplayChanged(displayId: Int) = scheduleDisplayMetricsRefresh()
+    }
+
+    private val configCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            scheduleDisplayMetricsRefresh()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+    }
+
+    private val pendingDisplayRefreshRunnable = Runnable {
+        val cfg = AppearanceStore.state.value
+        refreshPlacementAndLayout(cfg.islandTopOffsetDp, cfg.islandCompactScale)
+    }
 
     private var activeWindowManager: WindowManager? = null
     private var attachedWithA11y: Boolean = false
@@ -102,9 +134,11 @@ class DynamicIslandWindowHost(
 
     fun start() {
         if (stateJob != null) return
+        registerDisplayObservers()
 
         stateJob = scope.launch {
-            DynamicIslandController.snapshot.collect { snap ->
+            // 使用 collectLatest，防止短暂闪过 Hidden 时 170ms 延迟阻塞紧随到达的活跃状态。
+            DynamicIslandController.snapshot.collectLatest { snap ->
                 val primary = snap.primary
                 if (primary is DynamicIslandState.Hidden) {
                     contentExpanded.value = false
@@ -186,6 +220,7 @@ class DynamicIslandWindowHost(
     }
 
     fun destroy() {
+        unregisterDisplayObservers()
         stateJob?.cancel()
         stateJob = null
         appearanceJob?.cancel()
@@ -435,6 +470,13 @@ class DynamicIslandWindowHost(
                                     onPhoneControlConfirm(approved)
                                 }
                             },
+                            onTogglePhoneControlMaster = {
+                                onTogglePhoneControlMaster()
+                            },
+                            onOpenPhoneControlSettings = {
+                                DynamicIslandController.collapseCurrent()
+                                onOpenPhoneControlSettings()
+                            },
                         )
                     }
                 }
@@ -519,7 +561,35 @@ class DynamicIslandWindowHost(
         is DynamicIslandState.Hidden -> false
     }
 
-    private fun dpToPx(dp: Float): Int = (dp * appContext.resources.displayMetrics.density).toInt()
+    private fun registerDisplayObservers() {
+        if (displayCallbacksRegistered) return
+        runCatching {
+            displayManager?.registerDisplayListener(displayListener, mainHandler)
+            appContext.registerComponentCallbacks(configCallbacks)
+            displayCallbacksRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to register display/config observers: ${err.message}")
+        }
+    }
+
+    private fun unregisterDisplayObservers() {
+        mainHandler.removeCallbacks(pendingDisplayRefreshRunnable)
+        if (!displayCallbacksRegistered) return
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+        runCatching { appContext.unregisterComponentCallbacks(configCallbacks) }
+        displayCallbacksRegistered = false
+    }
+
+    private fun scheduleDisplayMetricsRefresh() {
+        // 旋转或折叠屏切换期间系统会在 50ms 内连续派发多条事件，轻度防抖避免重复 relayout。
+        mainHandler.removeCallbacks(pendingDisplayRefreshRunnable)
+        mainHandler.postDelayed(pendingDisplayRefreshRunnable, 60L)
+    }
+
+    private fun dpToPx(dp: Float): Int {
+        val hostCtx: Context = DynamicIslandAccessibilityService.activeService.value ?: appContext
+        return (dp * hostCtx.resources.displayMetrics.density).toInt()
+    }
 
     companion object {
         private const val TAG = "DynamicIslandHost"

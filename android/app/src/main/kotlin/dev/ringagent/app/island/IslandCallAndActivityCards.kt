@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Launch
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -32,7 +34,10 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.PhoneInTalk
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -106,6 +111,9 @@ fun CompactCallPill(
 @Composable
 fun ExpandedCallCard(
     call: DynamicIslandState.CallActive,
+    phoneControlReady: Boolean = false,
+    phoneControlEnabled: Boolean = false,
+    phoneControlEmergencyStopped: Boolean = false,
     placement: IslandWindowPlacement,
     tokens: IslandSkinTokens,
     onCollapse: () -> Unit,
@@ -113,6 +121,7 @@ fun ExpandedCallCard(
     onToggleSpeaker: () -> Unit,
     onToggleMute: () -> Unit,
     onHangup: () -> Unit,
+    onTogglePhoneControl: () -> Unit = {},
 ) {
     var elapsedMs by remember(call.callId) { mutableLongStateOf(0L) }
     LaunchedEffect(call.connectedAtMs) {
@@ -202,6 +211,8 @@ fun ExpandedCallCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
                     .clip(RoundedCornerShape(11.dp))
                     .background(tokens.innerSurface)
                     .padding(horizontal = 11.dp, vertical = 8.dp),
@@ -211,8 +222,6 @@ fun ExpandedCallCard(
                     color = tokens.textPrimary.copy(alpha = 0.94f),
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -255,6 +264,40 @@ fun ExpandedCallCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(Icons.Rounded.CallEnd, contentDescription = "挂断", tint = Color.White, modifier = Modifier.size(17.dp))
+            }
+        }
+
+        // 通话中快捷操控条：严格区分急停锁定态与普通开关态，避免文案与动作反转。
+        if (!call.isDemo && phoneControlReady) {
+            val (btnLabel, btnBg, btnFg) = when {
+                phoneControlEmergencyStopped -> Triple(
+                    "手机操控已急停（点此解除锁定）",
+                    LiquidColors.AccentRed,
+                    Color.White,
+                )
+                phoneControlEnabled -> Triple(
+                    "手机操控：已开启（点此关闭）",
+                    LiquidColors.AccentEmerald.copy(alpha = 0.22f),
+                    LiquidColors.AccentEmerald,
+                )
+                else -> Triple(
+                    "进入通话手机操控模式",
+                    tokens.secondaryButtonBg,
+                    tokens.textPrimary,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                IslandActionButton(
+                    label = btnLabel,
+                    background = btnBg,
+                    contentColor = btnFg,
+                    icon = Icons.Rounded.PanTool,
+                    onClick = onTogglePhoneControl,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
@@ -382,9 +425,11 @@ fun ExpandedThinkingCard(
 fun CompactAlertPill(
     alert: DynamicIslandState.Alert,
     hasBackgroundCall: Boolean,
+    hasBackgroundPhoneControl: Boolean = false,
     placement: IslandWindowPlacement,
     tokens: IslandSkinTokens,
     compactWidthDp: Float,
+    onEmergencyStop: () -> Unit = {},
 ) {
     val accent = Color(alert.accentHex)
     CutoutWingCompactBar(
@@ -417,7 +462,24 @@ fun CompactAlertPill(
             }
         },
         rightContent = {
-            if (placement.useCutoutSplitWings) {
+            if (hasBackgroundPhoneControl) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(LiquidColors.AccentRed)
+                        .bouncyClick(onClick = onEmergencyStop)
+                        .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "急停",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            } else if (placement.useCutoutSplitWings) {
                 Text(
                     text = alert.title.take(5),
                     color = tokens.textPrimary,
@@ -437,11 +499,13 @@ fun CompactAlertPill(
 @Composable
 fun ExpandedAlertCard(
     alert: DynamicIslandState.Alert,
+    hasBackgroundPhoneControl: Boolean = false,
     placement: IslandWindowPlacement,
     tokens: IslandSkinTokens,
     onCollapse: () -> Unit,
     onPrimaryAction: () -> Unit,
     onDismiss: () -> Unit,
+    onEmergencyStop: () -> Unit = {},
 ) {
     val accent = Color(alert.accentHex)
     Column(
@@ -492,6 +556,8 @@ fun ExpandedAlertCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
                     .clip(RoundedCornerShape(11.dp))
                     .background(tokens.innerSurface)
                     .padding(horizontal = 11.dp, vertical = 9.dp),
@@ -501,37 +567,46 @@ fun ExpandedAlertCard(
                     color = tokens.textPrimary.copy(alpha = 0.94f),
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            IslandActionButton(
-                label = "收起",
-                background = tokens.secondaryButtonBg,
-                contentColor = tokens.textPrimary,
-                onClick = onCollapse,
-                modifier = Modifier.weight(1f),
-            )
+            if (hasBackgroundPhoneControl) {
+                IslandActionButton(
+                    label = "急停",
+                    background = LiquidColors.AccentRed,
+                    contentColor = Color.White,
+                    icon = Icons.Rounded.Stop,
+                    onClick = onEmergencyStop,
+                    modifier = Modifier.weight(0.85f),
+                )
+            } else {
+                IslandActionButton(
+                    label = "收起",
+                    background = tokens.secondaryButtonBg,
+                    contentColor = tokens.textPrimary,
+                    onClick = onCollapse,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             if (!alert.actionLabel.isNullOrBlank()) {
                 IslandActionButton(
                     label = alert.actionLabel,
                     background = accent,
                     contentColor = Color.White,
                     onClick = onPrimaryAction,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1.15f),
                 )
             }
         }
     }
 }
 
-/** 常驻待命紧凑胶囊。 */
+/** 常驻待命紧凑胶囊（复用支持 6B 手机操控总开关待命亮起）。 */
 @Composable
 fun CompactStandbyPill(
     standby: DynamicIslandState.Standby,
@@ -539,6 +614,12 @@ fun CompactStandbyPill(
     tokens: IslandSkinTokens,
     compactWidthDp: Float,
 ) {
+    val dotColor = when {
+        standby.phoneControlEmergencyStopped && standby.phoneControlEnabled -> LiquidColors.AccentRed
+        standby.phoneControlEnabled && standby.online -> LiquidColors.AccentSky
+        standby.online -> LiquidColors.AccentEmerald
+        else -> LiquidColors.AccentAmber
+    }
     CutoutWingCompactBar(
         placement = placement,
         compactWidthDp = compactWidthDp,
@@ -547,12 +628,12 @@ fun CompactStandbyPill(
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
+                    .background(dotColor),
             )
         },
         rightContent = {
             Text(
-                text = "Nexus",
+                text = if (standby.phoneControlEnabled) "操控" else "Nexus",
                 color = tokens.textPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
@@ -570,7 +651,15 @@ fun ExpandedStandbyCard(
     onCollapse: () -> Unit,
     onQuickCall: () -> Unit,
     onOpenChat: () -> Unit,
+    onTogglePhoneControl: () -> Unit = {},
+    onOpenPhoneControlSettings: () -> Unit = {},
 ) {
+    val dotColor = when {
+        standby.phoneControlEmergencyStopped && standby.phoneControlEnabled -> LiquidColors.AccentRed
+        standby.phoneControlEnabled && standby.online -> LiquidColors.AccentSky
+        standby.online -> LiquidColors.AccentEmerald
+        else -> LiquidColors.AccentAmber
+    }
     Column(
         modifier = Modifier
             .width(placement.expandedCardWidthDp.dp)
@@ -590,7 +679,7 @@ fun ExpandedStandbyCard(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (standby.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber),
+                        .background(dotColor),
                 )
                 Column {
                     Text("Nexus", color = tokens.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
@@ -619,6 +708,46 @@ fun ExpandedStandbyCard(
                 onClick = onOpenChat,
                 modifier = Modifier.weight(1f),
             )
+        }
+        if (standby.phoneControlReady) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val (pcLabel, pcBg, pcTint) = when {
+                    standby.phoneControlEmergencyStopped ->
+                        Triple("解除急停锁定", LiquidColors.AccentRed, Color.White)
+                    standby.phoneControlEnabled ->
+                        Triple("手机操控：开", LiquidColors.AccentEmerald.copy(alpha = 0.24f), LiquidColors.AccentEmerald)
+                    else ->
+                        Triple("开启手机操控", tokens.secondaryButtonBg, tokens.textPrimary)
+                }
+                IslandActionButton(
+                    label = pcLabel,
+                    background = pcBg,
+                    contentColor = pcTint,
+                    icon = Icons.Rounded.PanTool,
+                    onClick = onTogglePhoneControl,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(40.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(tokens.secondaryButtonBg)
+                        .bouncyClick(onClick = onOpenPhoneControlSettings),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "手机操控设置",
+                        tint = tokens.textPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         }
     }
 }

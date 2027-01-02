@@ -132,4 +132,143 @@ class PhoneControlUiTreeParserTest {
         assertFalse(RootControlBridge.detectFocusedWindowSecureFlag(normalWindows))
         assertFalse(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(normalWindows))
     }
+
+    @Test
+    fun priorityTruncationKeepsInteractiveButtonsAtBottomAndOmitsPassiveClassName() {
+        val raw = buildList {
+            // 前 95 条全是非交互纯文本
+            for (i in 1..95) {
+                add(
+                    RawUiNode(
+                        text = "消息条目 $i",
+                        className = "android.widget.TextView",
+                        bounds = UiNodeBounds(20, i * 20, 900, i * 20 + 18),
+                    ),
+                )
+            }
+            // 第 96 条是位于屏幕底部的关键可点击按钮
+            add(
+                RawUiNode(
+                    text = "发送",
+                    className = "android.widget.Button",
+                    clickable = true,
+                    bounds = UiNodeBounds(850, 2100, 1040, 2220),
+                ),
+            )
+        }
+
+        val snap = PhoneControlUiTreeParser.buildSnapshot(
+            packageName = "com.demo.chat",
+            activityName = "ChatActivity",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            capturedAtMs = 3_000L,
+            engine = PhoneControlEngineKind.ACCESSIBILITY,
+            rawNodes = raw,
+            maxElements = 80,
+        )
+        assertTrue(snap.truncated)
+        assertEquals(80, snap.elements.size)
+        val sendNode = snap.elements.last()
+        assertEquals("发送", sendNode.text)
+        assertEquals(80, sendNode.ref)
+        assertTrue("交互按钮应保留 cls 字段", sendNode.toCompactJson().has("cls"))
+        assertFalse("纯展示文本应省略冗余 cls 字段压缩 Token", snap.elements.first().toCompactJson().has("cls"))
+    }
+
+    @Test
+    fun buildSnapshotFiltersCrossWindowNotificationsAndDetectsSplitScreenBlacklist() {
+        val raw = listOf(
+            // 合法目标应用节点
+            RawUiNode(
+                text = "搜索商品",
+                packageName = "com.example.shop",
+                clickable = true,
+                bounds = UiNodeBounds(40, 120, 960, 220),
+            ),
+            // 顶部横幅系统通知（包含潜在敏感验证码或私聊内容）必须被跨窗口过滤掉
+            RawUiNode(
+                text = "验证码 998877 切勿泄露",
+                packageName = "com.android.systemui",
+                clickable = true,
+                bounds = UiNodeBounds(20, 40, 1060, 180),
+            ),
+            // 分屏另一侧的支付应用窗口
+            RawUiNode(
+                text = "余额 8888.00",
+                packageName = "com.eg.android.AlipayGphone",
+                clickable = false,
+                bounds = UiNodeBounds(0, 1200, 1080, 2300),
+            ),
+            // 不可见的黑名单残留节点不应误报分屏黑名单
+            RawUiNode(
+                text = "后台窗口",
+                packageName = "com.android.settings",
+                visibleToUser = false,
+                bounds = UiNodeBounds(0, 0, 1080, 1200),
+            ),
+        )
+
+        val snap = PhoneControlUiTreeParser.buildSnapshot(
+            packageName = "com.example.shop",
+            activityName = "com.example.shop.HomeActivity",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            capturedAtMs = 4_000L,
+            engine = PhoneControlEngineKind.ROOT,
+            rawNodes = raw,
+        )
+
+        assertEquals(1, snap.elements.size)
+        assertEquals("搜索商品", snap.elements[0].text)
+        val jsonText = snap.toCompactJson("演示商城").toString()
+        assertFalse("跨窗口系统通知横幅不得进入 UI 快照", jsonText.contains("998877"))
+        assertFalse("分屏另一侧窗口文本不得进入 UI 快照", jsonText.contains("8888.00"))
+        assertEquals(
+            "com.eg.android.AlipayGphone",
+            PhoneControlUiTreeParser.findHardBlacklistedVisiblePackage(raw),
+        )
+        assertNull(
+            PhoneControlUiTreeParser.findHardBlacklistedVisiblePackage(
+                raw.filterNot { it.packageName == "com.eg.android.AlipayGphone" },
+            ),
+        )
+    }
+
+    @Test
+    fun detectFocusedWindowSecureFlagIsFailClosedAndHandlesSplitDisplaysAndOverlays() {
+        // 空输出或找不到焦点窗口块必须 Fail-Closed（返回 true 拒绝截屏）。
+        assertTrue(RootControlBridge.detectFocusedWindowSecureFlag(""))
+        assertTrue(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(""))
+        val missingFocusWindows = """
+            Window #1 Window{aaa u0 com.example.notes/com.example.notes.MainActivity}:
+              mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN}
+        """.trimIndent()
+        assertTrue(RootControlBridge.detectFocusedWindowSecureFlag(missingFocusWindows))
+        assertTrue(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(missingFocusWindows))
+
+        // Android 11+ mCurrentFocus 仅在 dumpsys window displays 中，窗口属性在 dumpsys window windows 中。
+        val splitDisplays = """
+            mCurrentFocus=Window{20da263 u0 com.example.notes/.MainActivity}
+        """.trimIndent()
+        val splitNormalWindows = """
+            Window #4 Window{20da263 u0 com.example.notes/com.example.notes.MainActivity}:
+              mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN HARDWARE_ACCELERATED}
+              isVisible=true
+        """.trimIndent()
+        assertFalse(RootControlBridge.detectFocusedWindowSecureFlag(splitNormalWindows, splitDisplays))
+        assertFalse(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(splitNormalWindows, splitDisplays))
+
+        // 即使焦点窗口本身正常，只要同屏存在可见的 SECURE 覆盖窗（如安全键盘/分屏银行）也必须拦截。
+        val splitWithSecureOverlay = """
+            Window #4 Window{20da263 u0 com.example.notes/com.example.notes.MainActivity}:
+              mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN}
+              isVisible=true
+            Window #5 Window{99bb11 u0 com.example.bank/com.example.bank.SecureKeyboard}:
+              mAttrs={(0,1200)(1080x1200) fl=FLAG_SECURE}
+              isVisible=true
+        """.trimIndent()
+        assertTrue(RootControlBridge.detectFocusedWindowSecureFlag(splitWithSecureOverlay, splitDisplays))
+        assertTrue(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(splitWithSecureOverlay, splitDisplays))
+    }
 }

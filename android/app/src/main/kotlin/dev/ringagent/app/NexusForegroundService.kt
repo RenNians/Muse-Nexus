@@ -117,6 +117,9 @@ class NexusForegroundService : Service() {
                 IncomingCallActivity.ACTION_UI_CALL_FOREGROUND -> {
                     DynamicIslandController.onCallUiVisibilityChanged(inForeground = true)
                 }
+                IncomingCallActivity.ACTION_UI_ENTER_PHONE_CONTROL -> {
+                    handleEnterPhoneControlFromCall()
+                }
             }
         }
     }
@@ -201,6 +204,12 @@ class NexusForegroundService : Service() {
             },
             onPhoneControlConfirm = { approved ->
                 phoneControlCoordinator.resolvePendingConfirmation(approved)
+            },
+            onTogglePhoneControlMaster = {
+                togglePhoneControlFromIsland()
+            },
+            onOpenPhoneControlSettings = {
+                openPhoneControlSettingsPage()
             },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
@@ -357,6 +366,193 @@ class NexusForegroundService : Service() {
                 DynamicIslandController.onCloudTurnStateChanged(turn)
             }
         }
+        // 同步 6B 总开关与急停态至灵动岛：开启总开关后自动复用 Standby 胶囊常驻待命。
+        serviceScope.launch {
+            val pcCoord = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this@NexusForegroundService)
+            kotlinx.coroutines.flow.combine(
+                dev.ringagent.app.control.PhoneControlStore.config,
+                pcCoord.liveState,
+            ) { cfg, live ->
+                Triple(cfg.riskAccepted, cfg.masterEnabled, live.emergencyStopped)
+            }.collect { (riskAccepted, masterEnabled, emergencyStopped) ->
+                DynamicIslandController.updatePhoneControlQuickState(
+                    riskAccepted = riskAccepted,
+                    masterEnabled = masterEnabled,
+                    emergencyStopped = emergencyStopped,
+                )
+                dynamicIslandOverlay?.refreshAttachmentIfNeeded()
+            }
+        }
+    }
+
+    /** 灵动岛待命卡/通话卡一键切换手机操控总开关或解除急停锁定（锁屏态仅允许关闭，禁止免解锁开启或解除急停）。 */
+    private fun togglePhoneControlFromIsland() {
+        val coord = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this)
+        val cfg = dev.ringagent.app.control.PhoneControlStore.currentConfig(this)
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        val locked = km?.isKeyguardLocked == true
+        // 先收起当前展开卡片，避免 2.2 秒轻提示结束后底层待命/通话卡凭空重新弹开。
+        DynamicIslandController.collapseCurrent()
+        when {
+            coord.liveState.value.emergencyStopped -> {
+                if (locked) {
+                    DynamicIslandController.showAlert(
+                        title = "请先解锁手机",
+                        message = "锁屏状态下禁止解除急停锁定，请解锁设备后再操作。",
+                        kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                        accentHex = 0xFFF59E0BL,
+                        actionLabel = null,
+                        sourceLabel = "安全保护",
+                        startExpanded = false,
+                        durationMs = 2_400L,
+                    )
+                    return
+                }
+                coord.clearEmergencyStop()
+                DynamicIslandController.showAlert(
+                    title = "已解除急停锁定",
+                    message = "手机操控会话已重置，可继续下达操控指令。",
+                    kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                    accentHex = 0xFF34D399L,
+                    actionLabel = null,
+                    sourceLabel = "手机操控",
+                    startExpanded = false,
+                    durationMs = 2_400L,
+                )
+            }
+            !cfg.riskAccepted -> {
+                if (locked) {
+                    DynamicIslandController.showAlert(
+                        title = "请先解锁手机",
+                        message = "解锁后前往 6B 设置页完成首次风险确认。",
+                        kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                        accentHex = 0xFFF59E0BL,
+                        actionLabel = null,
+                        sourceLabel = "安全保护",
+                        startExpanded = false,
+                        durationMs = 2_400L,
+                    )
+                    return
+                }
+                openPhoneControlSettingsPage()
+            }
+            else -> {
+                val next = !cfg.masterEnabled
+                if (next && locked) {
+                    DynamicIslandController.showAlert(
+                        title = "请先解锁手机",
+                        message = "锁屏状态下禁止开启手机操控总开关，请解锁后再开启。",
+                        kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                        accentHex = 0xFFF59E0BL,
+                        actionLabel = null,
+                        sourceLabel = "安全保护",
+                        startExpanded = false,
+                        durationMs = 2_400L,
+                    )
+                    return
+                }
+                dev.ringagent.app.control.PhoneControlStore.setMasterEnabled(this, enabled = next)
+                museController.flushPendingToolSync()
+                DynamicIslandController.showAlert(
+                    title = if (next) "手机操控已开启" else "手机操控已关闭",
+                    message = if (next) "白名单应用内可随时交由 Muse 协助操作。" else "已暂停并隐藏全部手机操控工具。",
+                    kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                    accentHex = if (next) 0xFF34D399L else 0xFF94A3B8L,
+                    actionLabel = null,
+                    sourceLabel = "快捷开关",
+                    startExpanded = false,
+                    durationMs = 2_200L,
+                )
+            }
+        }
+    }
+
+    /** 通话页一键进入「手机操控模式」：锁屏态拒绝免解锁开启；解锁后缩入灵动岛、听筒切免提、退回桌面避免 Nexus 挡前台。 */
+    private fun handleEnterPhoneControlFromCall() {
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        if (km?.isKeyguardLocked == true) {
+            DynamicIslandController.onCallUiVisibilityChanged(inForeground = false)
+            DynamicIslandController.showAlert(
+                title = "请先解锁手机",
+                message = "锁屏状态下禁止进入或开启手机操控模式，请先解锁设备。",
+                kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                accentHex = 0xFFF59E0BL,
+                actionLabel = null,
+                sourceLabel = "安全保护",
+                startExpanded = true,
+                durationMs = 3_000L,
+            )
+            return
+        }
+        DynamicIslandController.onCallUiVisibilityChanged(inForeground = false)
+        // 听筒贴耳模式不适合边看屏幕边操作，自动切至免提；蓝牙耳机保持不动。
+        if (callAudioRouter.currentRoute == CallAudioRoute.EARPIECE) {
+            callAudioRouter.setRoute(CallAudioRoute.SPEAKER)
+            broadcastAudioState()
+        }
+        val coord = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this)
+        val cfg = dev.ringagent.app.control.PhoneControlStore.currentConfig(this)
+        if (!cfg.riskAccepted) {
+            openPhoneControlSettingsPage()
+            DynamicIslandController.showAlert(
+                title = "请先确认操控风险",
+                message = "完成一次 6B 风险确认并授权引擎后，即可边通话边操控手机。",
+                kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                accentHex = 0xFF0A84FFL,
+                actionLabel = null,
+                sourceLabel = "通话操控",
+                startExpanded = true,
+                durationMs = 3_500L,
+            )
+            return
+        }
+        if (coord.liveState.value.emergencyStopped) {
+            coord.clearEmergencyStop()
+        }
+        if (!cfg.masterEnabled) {
+            dev.ringagent.app.control.PhoneControlStore.setMasterEnabled(this, enabled = true)
+            museController.flushPendingToolSync()
+        }
+        // 回到手机桌面，避免 Nexus 界面留在前台触发防自控硬黑名单拦截。
+        runCatching {
+            startActivity(
+                Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+            )
+        }
+        val enabledControlCount = MuseToolPermissionsStore.currentEnabled(this)
+            .count { dev.ringagent.app.control.PhoneControlPolicy.isControlTool(it) }
+        val tipMessage = when {
+            enabledControlCount == 0 ->
+                "通话已收起至灵动岛；请先前往 6B 设置页开启基础操控工具后再指挥 Muse 操作。"
+            cfg.allowedPackages.isEmpty() ->
+                "通话已收起至灵动岛；应用白名单当前为空，请先勾选允许操控的应用。"
+            else ->
+                "通话已收起至灵动岛，直接开口让 Muse 帮你操作白名单应用。"
+        }
+        DynamicIslandController.showAlert(
+            title = "通话操控模式已就绪",
+            message = tipMessage,
+            kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+            accentHex = if (enabledControlCount == 0 || cfg.allowedPackages.isEmpty()) 0xFFF59E0BL else 0xFF34D399L,
+            actionLabel = null,
+            sourceLabel = "通话协同",
+            startExpanded = enabledControlCount == 0 || cfg.allowedPackages.isEmpty(),
+            durationMs = if (enabledControlCount == 0 || cfg.allowedPackages.isEmpty()) 4_000L else 2_800L,
+        )
+    }
+
+    private fun openPhoneControlSettingsPage() {
+        runCatching {
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra(MainActivity.EXTRA_OPEN_SETTINGS_ROUTE, dev.ringagent.app.ui.SettingsRoute.PHONE_CONTROL.name)
+                },
+            )
+        }
     }
 
     private fun handleIncomingInvite(invite: PendingCallInvite) {
@@ -381,7 +577,7 @@ class NexusForegroundService : Service() {
             }
         }
 
-        // 2. 短暂持有 WakeLock 点亮屏幕，适配 ColorOS 息屏唤醒
+        // 2. 短暂持有 WakeLock 点亮屏幕，适配各系统息屏唤醒
         runCatching {
             val pm = getSystemService(PowerManager::class.java)
             @Suppress("DEPRECATION")
@@ -879,6 +1075,7 @@ class NexusForegroundService : Service() {
             addAction(IncomingCallActivity.ACTION_UI_SET_AUDIO_ROUTE)
             addAction(IncomingCallActivity.ACTION_UI_MINIMIZE_CALL)
             addAction(IncomingCallActivity.ACTION_UI_CALL_FOREGROUND)
+            addAction(IncomingCallActivity.ACTION_UI_ENTER_PHONE_CONTROL)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(callUiReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -888,11 +1085,12 @@ class NexusForegroundService : Service() {
         }
     }
 
-    /** 官方通道已配对、常驻灵动岛开启、离线唤醒开启或正在通话时，保持核心前台服务常驻。 */
+    /** 官方通道已配对、常驻灵动岛开启、6B 手机操控开启、离线唤醒开启或正在通话时，保持核心前台服务常驻。 */
     private fun shouldKeepCoreServiceAlive(): Boolean {
         return isMuseOfficialCallActive ||
             museController.uiState.value.isPaired ||
             AppearanceStore.state.value.islandPersistentIdle ||
+            dev.ringagent.app.control.PhoneControlStore.currentConfig(this).masterEnabled ||
             offlineWakeWord.isEnabled()
     }
 
@@ -945,16 +1143,57 @@ class NexusForegroundService : Service() {
         val notif = buildOngoingNotification(contentText)
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var flags = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (includeMicrophone && hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                flags = flags or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val serviceType = ForegroundServicePolicy.resolveServiceTypeFlags(
+            sdkInt = Build.VERSION.SDK_INT,
+            includeMicrophone = includeMicrophone,
+            hasRecordAudioPermission = hasMic,
+            dataSyncFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            },
+            microphoneFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            },
+            specialUseFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            },
+        )
+        runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID_KEEPALIVE, notif, serviceType)
+        }.onFailure { err ->
+            Log.w(TAG, "startForeground failed with flags=$serviceType, falling back without mic: ${err.message}")
+            val fallbackType = ForegroundServicePolicy.resolveFallbackNonMicFlags(
+                sdkInt = Build.VERSION.SDK_INT,
+                dataSyncFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                },
+                specialUseFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                },
+            )
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID_KEEPALIVE, notif, fallbackType)
+            }.onFailure { fallbackErr ->
+                Log.e(TAG, "Fallback startForeground also failed: ${fallbackErr.message}", fallbackErr)
             }
-            flags
-        } else {
-            0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID_KEEPALIVE, notif, serviceType)
+    }
+
+    /**
+     * Android 15+ 前台服务超时安全兜底回调：即使部分定制系统提前触发超时，也能优雅自停而不抛出 RemoteServiceException 崩溃。
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout triggered by OS (startId=$startId, fgsType=$fgsType), stopping gracefully")
+        stopSelf(startId)
     }
 
     private fun updateForegroundNotification(contentText: String) {

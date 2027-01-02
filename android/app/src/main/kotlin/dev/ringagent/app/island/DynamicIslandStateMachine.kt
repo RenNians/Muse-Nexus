@@ -21,6 +21,10 @@ class DynamicIslandStateMachine(
     private var persistentIdleEnabled: Boolean = false
     private var onlineStatus: Boolean = false
     private var userInteracting: Boolean = false
+    private var phoneControlRiskAccepted: Boolean = false
+    private var phoneControlMasterEnabled: Boolean = false
+    private var phoneControlEmergencyStopped: Boolean = false
+    private var latestReplySnippet: String = ""
 
     private var activeCall: DynamicIslandState.CallActive? = null
     private var phoneControlState: DynamicIslandState.PhoneControlActive? = null
@@ -48,8 +52,9 @@ class DynamicIslandStateMachine(
     fun setAppInForeground(inForeground: Boolean): IslandPresentationSnapshot {
         appInForeground = inForeground
         if (inForeground) {
-            // 回到应用前台时，后台云端思考胶囊不再需要悬浮打扰（聊天页顶栏已有实时状态）。
+            // 回到应用前台时，后台云端思考胶囊不再需要悬浮打扰，且清空后台回复预览防止残留至下次操控。
             thinkingState = thinkingState?.copy(expanded = false)
+            latestReplySnippet = ""
         }
         return recompute()
     }
@@ -70,6 +75,30 @@ class DynamicIslandStateMachine(
 
     fun setOnlineStatus(online: Boolean): IslandPresentationSnapshot {
         onlineStatus = online
+        return recompute()
+    }
+
+    /**
+     * 同步 6B 受控手机操控总开关状态：
+     * 开启总开关后直接复用现有 Standby 胶囊自动亮起，便于在任意应用中快捷开关或急停。
+     */
+    fun setPhoneControlQuickState(
+        riskAccepted: Boolean,
+        masterEnabled: Boolean,
+        emergencyStopped: Boolean = false,
+    ): IslandPresentationSnapshot {
+        phoneControlRiskAccepted = riskAccepted
+        phoneControlMasterEnabled = riskAccepted && masterEnabled
+        phoneControlEmergencyStopped = emergencyStopped
+        if (!persistentIdleEnabled && !phoneControlMasterEnabled) {
+            standbyExpanded = false
+        }
+        return recompute()
+    }
+
+    fun setLatestReplySnippet(snippet: String): IslandPresentationSnapshot {
+        // 仅在存在活跃操控会话时记录后台回复摘要，且传空时立即清理。
+        latestReplySnippet = if (phoneControlState != null) snippet.trim().take(90) else ""
         return recompute()
     }
 
@@ -186,6 +215,7 @@ class DynamicIslandStateMachine(
 
     fun clearPhoneControl(): IslandPresentationSnapshot {
         phoneControlState = null
+        latestReplySnippet = ""
         return recompute()
     }
 
@@ -613,30 +643,49 @@ class DynamicIslandStateMachine(
     private fun recompute(): IslandPresentationSnapshot {
         val fileHub = buildFileHubState()
         val call = activeCall?.takeIf { !callUiInForeground }
+        val pc = phoneControlState
         val alert = pendingAlert
         val thinking = thinkingState?.takeIf { !appInForeground }
+        val showStandbyByPhoneControl = phoneControlRiskAccepted && phoneControlMasterEnabled
+        val standbyStatusText = when {
+            phoneControlEmergencyStopped && showStandbyByPhoneControl -> "手机操控已急停锁定"
+            showStandbyByPhoneControl && onlineStatus -> "操控待命 · 云端在线"
+            showStandbyByPhoneControl -> "操控待命 · 等待连线"
+            onlineStatus -> "云端通道在线"
+            else -> "等待连接云端实例"
+        }
 
         val primary: DynamicIslandState = when {
             demoState != null -> demoState!!
-            // 6B 受控手机操控进行中或等待确认时始终置顶可见，保障随时一秒急停。
-            phoneControlState != null -> phoneControlState!!
-            // 正在展开的文件中心或有待确认/刚完成的提示优先短暂浮现，结束后自动回归后台通话。
+            // 1. 6B 等待资金/高危确认时绝对置顶，绝不被其他提示打断。
+            pc != null && pc.awaitingConfirmation -> pc
+            // 2. 操控期间（非等待确认）收到 Muse 新回复或安全告警时允许短暂浮现，
+            //    同时通过 hasActivePhoneControlInBackground 保留红色「急停」快捷键，收起后无缝切回操控。
+            alert != null && (alert.kind == IslandAlertKind.MESSAGE || alert.kind == IslandAlertKind.ERROR) -> alert
+            // 3. 常规受控手机操控实时监控态
+            pc != null -> pc
+            // 4. 正在展开的文件中心或有待确认/刚完成的提示优先短暂浮现，结束后自动回归后台通话。
             fileHub != null -> fileHub
-            // 紧急/新提醒（如唤醒、技能回执、后台回复）短暂浮现，结束后回归通话。
+            // 5. 其他常规提醒（唤醒、技能回执等）
             alert != null -> alert
             call != null -> call
             thinking != null -> thinking
-            persistentIdleEnabled -> DynamicIslandState.Standby(
+            persistentIdleEnabled || showStandbyByPhoneControl -> DynamicIslandState.Standby(
                 online = onlineStatus,
-                statusText = if (onlineStatus) "云端通道在线" else "等待连接云端实例",
+                statusText = standbyStatusText,
                 expanded = standbyExpanded,
+                phoneControlReady = phoneControlRiskAccepted,
+                phoneControlEnabled = phoneControlMasterEnabled,
+                phoneControlEmergencyStopped = phoneControlEmergencyStopped,
             )
             else -> DynamicIslandState.Hidden
         }
 
         val hasBackgroundCall = call != null && primary !is DynamicIslandState.CallActive
+        val hasBackgroundPc = pc != null && primary !is DynamicIslandState.PhoneControlActive
         var bgCount = 0
         if (hasBackgroundCall) bgCount++
+        if (hasBackgroundPc) bgCount++
         if (thinking != null && primary !is DynamicIslandState.Thinking) bgCount++
         if (fileHub != null && primary !is DynamicIslandState.FileHub) bgCount++
 
@@ -644,6 +693,15 @@ class DynamicIslandStateMachine(
             primary = primary,
             backgroundActivityCount = bgCount,
             hasActiveCallInBackground = hasBackgroundCall,
+            hasActivePhoneControlInBackground = hasBackgroundPc,
+            backgroundCallSubtitle = call?.subtitle.orEmpty(),
+            backgroundCallMuted = call?.isMuted == true,
+            backgroundCallSpeaking = call?.speaking == true,
+            backgroundCallAudioLevel = call?.audioLevel ?: 0f,
+            phoneControlQuickReady = phoneControlRiskAccepted,
+            phoneControlQuickEnabled = phoneControlMasterEnabled,
+            phoneControlEmergencyStopped = phoneControlEmergencyStopped,
+            latestReplySnippet = latestReplySnippet,
         )
         return snapshot
     }
@@ -653,6 +711,7 @@ class DynamicIslandStateMachine(
         const val FILE_FAILURE_AUTO_HIDE_MS = 4_500L
         const val FILE_CANCEL_AUTO_HIDE_MS = 2_200L
         const val DEFAULT_ALERT_DURATION_MS = 3_000L
+        const val MESSAGE_ALERT_DURATION_MS = 5_000L
         const val POST_COLLAPSE_HIDE_MS = 2_500L
         const val DEMO_AUTO_HIDE_MS = 20_000L
         private const val MAX_FILE_HUB_ENTRIES = 8

@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -92,11 +93,15 @@
             </intent-filter>
         </service>
 
-        <!-- 前台长连接保活与通话收音服务 -->
+        <!-- 前台长连接保活与通话收音服务（Android 14+ 使用 specialUse 规避 Android 15/16 dataSync 6 小时强杀配额） -->
         <service
             android:name=".NexusForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|microphone" />
+            android:foregroundServiceType="specialUse|dataSync|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="persistent_encrypted_companion_channel_and_dynamic_island_host" />
+        </service>
 
         <!-- 为本地已保存文件提供安全只读 content:// URI 授权，支持系统快捷打开 -->
         <provider

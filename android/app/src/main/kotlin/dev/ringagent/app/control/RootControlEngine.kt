@@ -38,14 +38,41 @@ class RootControlEngine(
         return ForegroundAppContext(packageName = pair.first, activityName = pair.second)
     }
 
-    override suspend fun inspectUiTree(screenWidth: Int, screenHeight: Int): Result<UiTreeSnapshot> {
-        val fg = readForegroundContext()
+    override suspend fun inspectUiTree(
+        screenWidth: Int,
+        screenHeight: Int,
+        knownForeground: ForegroundAppContext?,
+    ): Result<UiTreeSnapshot> {
         val xml = RootControlBridge.dumpUiHierarchyXml().getOrElse { return Result.failure(it) }
         val (xmlPkg, rawNodes) = PhoneControlUiTreeParser.parseUiAutomatorXml(xml)
-        val resolvedPkg = fg?.packageName?.ifBlank { xmlPkg } ?: xmlPkg
+        // 同屏存在硬黑名单可见窗口（如分屏银行/支付）直接上浮该包名交由门禁硬拦截。
+        val blacklistedVisible = PhoneControlUiTreeParser.findHardBlacklistedVisiblePackage(rawNodes)
+        if (blacklistedVisible != null) {
+            return Result.success(
+                UiTreeSnapshot(
+                    packageName = blacklistedVisible,
+                    activityName = "",
+                    screenWidth = screenWidth.coerceAtLeast(1),
+                    screenHeight = screenHeight.coerceAtLeast(1),
+                    capturedAtMs = System.currentTimeMillis(),
+                    engine = kind,
+                    elements = emptyList(),
+                ),
+            )
+        }
+        // 以真实抓回的 xmlPkg 为第一事实源：包名变化时立刻重读实时前台，绝不用陈旧 knownForeground 覆写。
+        val fg = if (knownForeground != null && knownForeground.packageName.isNotBlank() &&
+            (xmlPkg.isBlank() || xmlPkg == knownForeground.packageName)
+        ) {
+            knownForeground
+        } else {
+            readForegroundContext()
+        }
+        val resolvedPkg = xmlPkg.ifBlank { fg?.packageName.orEmpty() }
+        val resolvedAct = if (fg != null && fg.packageName == resolvedPkg) fg.activityName else ""
         val snapshot = PhoneControlUiTreeParser.buildSnapshot(
             packageName = resolvedPkg,
-            activityName = fg?.activityName.orEmpty(),
+            activityName = resolvedAct,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             capturedAtMs = System.currentTimeMillis(),
@@ -61,13 +88,33 @@ class RootControlEngine(
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Result<Unit> =
         RootControlBridge.swipe(x1, y1, x2, y2, durationMs)
 
-    override suspend fun inputText(text: String, targetNode: UiNodeElement?): Result<Unit> {
+    override suspend fun inputText(
+        text: String,
+        targetNode: UiNodeElement?,
+        clearFirst: Boolean,
+        submit: Boolean,
+    ): Result<Boolean> {
         if (targetNode != null) {
             RootControlBridge.tap(targetNode.bounds.centerX, targetNode.bounds.centerY)
         }
-        return ClipboardPasteHelper.inputViaClipboardPaste(appContext, text) {
+        if (clearFirst) {
+            RootControlBridge.clearFocusedText()
+        }
+        val pasteResult = ClipboardPasteHelper.inputViaClipboardPaste(appContext, text) {
             RootControlBridge.keyEvent(ClipboardPasteHelper.KEYCODE_PASTE)
         }
+        if (pasteResult.isFailure) return Result.failure(pasteResult.exceptionOrNull()!!)
+        val submitted = if (submit) {
+            RootControlBridge.keyEvent(ClipboardPasteHelper.KEYCODE_ENTER).isSuccess
+        } else {
+            false
+        }
+        return Result.success(submitted)
+    }
+
+    /** 释放持久 Root Shell 会话。 */
+    fun releaseSession() {
+        RootControlBridge.releaseSession()
     }
 
     override suspend fun pressKey(key: PhoneControlSafeKey): Result<Unit> =

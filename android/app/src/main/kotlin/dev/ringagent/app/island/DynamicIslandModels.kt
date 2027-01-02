@@ -56,6 +56,9 @@ sealed interface DynamicIslandState {
         val online: Boolean = true,
         val statusText: String = "云端通道在线",
         val expanded: Boolean = false,
+        val phoneControlReady: Boolean = false,
+        val phoneControlEnabled: Boolean = false,
+        val phoneControlEmergencyStopped: Boolean = false,
     ) : DynamicIslandState
 
     /** 应用在后台时，Muse 正在思考、查资料或执行任务的轻量态。 */
@@ -135,6 +138,15 @@ data class IslandPresentationSnapshot(
     val primary: DynamicIslandState = DynamicIslandState.Hidden,
     val backgroundActivityCount: Int = 0,
     val hasActiveCallInBackground: Boolean = false,
+    val hasActivePhoneControlInBackground: Boolean = false,
+    val backgroundCallSubtitle: String = "",
+    val backgroundCallMuted: Boolean = false,
+    val backgroundCallSpeaking: Boolean = false,
+    val backgroundCallAudioLevel: Float = 0f,
+    val phoneControlQuickReady: Boolean = false,
+    val phoneControlQuickEnabled: Boolean = false,
+    val phoneControlEmergencyStopped: Boolean = false,
+    val latestReplySnippet: String = "",
 )
 
 /**

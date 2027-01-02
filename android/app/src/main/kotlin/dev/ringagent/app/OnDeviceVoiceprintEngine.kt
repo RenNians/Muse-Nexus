@@ -23,6 +23,7 @@ data class LocalVoiceprintStatus(
     val enabled: Boolean = true,
     val enrolled: Boolean = false,
     val enrolledCount: Int = 0,
+    val sensitivity: VoiceprintSensitivity = VoiceprintSensitivity.BALANCED,
     val loadError: String = "",
     val lastScoreHint: String = "",
 )
@@ -71,6 +72,16 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
         }
     }
 
+    fun getSensitivity(): VoiceprintSensitivity =
+        VoiceprintSensitivity.fromWireValue(prefs.getString(KEY_SENSITIVITY, VoiceprintSensitivity.BALANCED.wireValue))
+
+    fun setSensitivity(sensitivity: VoiceprintSensitivity): LocalVoiceprintStatus {
+        prefs.edit().putString(KEY_SENSITIVITY, sensitivity.wireValue).apply()
+        synchronized(lock) {
+            return statusSnapshotLocked()
+        }
+    }
+
     /** 确保模型文件已就绪、CAM++ 提取器已初始化并读取已保存的主人声纹。 */
     fun ensureInitialized(): LocalVoiceprintStatus {
         synchronized(lock) {
@@ -106,26 +117,56 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
         ensureInitialized()
     }
 
-    /** 在手机本地录入一条 16kHz / 16-bit / 单声道 PCM 主人声纹样本并落盘保存。 */
+    /**
+     * 在手机本地录入一条 16kHz / 16-bit / 单声道 PCM 主人声纹样本并落盘保存。
+     * 先经 Silero VAD（失败回落能量门限）裁去首尾空白静音，避免环境底噪稀释 CAM++ 特征向量。
+     */
     suspend fun enrollPcm(pcmBytes: ByteArray): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val durSec = (pcmBytes.size / 2.0f) / SAMPLE_RATE
-            if (durSec < 0.6f) {
-                throw IllegalArgumentException("录音过短（${String.format("%.1f", durSec)}s），请至少说满 1 秒以上再停止")
+            if (durSec < 0.8f) {
+                throw IllegalArgumentException("录音过短（${String.format("%.1f", durSec)}s），请至少清晰读完一句（约 2–4 秒）")
             }
-            val samples = pcm16ToFloatArray(pcmBytes)
+            val rawSamples = pcm16ToFloatArray(pcmBytes)
             synchronized(lock) {
                 val st = ensureInitialized()
                 val ex = extractor ?: throw IllegalStateException(st.loadError.ifBlank { "声纹引擎未就绪" })
-                val emb = extractEmbeddingLocked(ex, samples)
+                val cleanSpeech = extractVoicedSpeechLocked(rawSamples)
+                val cleanSec = VoiceprintPolicy.durationSeconds(cleanSpeech.size, SAMPLE_RATE)
+                if (cleanSec < VoiceprintPolicy.MIN_EFFECTIVE_SPEECH_SEC) {
+                    throw IllegalArgumentException("未检测到足够清晰的人声（有效语音仅 ${String.format("%.1f", cleanSec)}s），请靠近麦克风自然朗读")
+                }
+                val emb = extractEmbeddingLocked(ex, cleanSpeech)
                 embeddings.add(emb)
                 if (embeddings.size > MAX_SAMPLES) {
                     embeddings.removeAt(0)
                 }
                 centroid = computeCentroid(embeddings)
                 saveProfileLocked()
-                Log.i(TAG, "本地声纹录入成功，当前样本数=${embeddings.size}")
+                Log.i(TAG, "本地声纹录入成功，有效人声=${String.format("%.2f", cleanSec)}s，当前样本数=${embeddings.size}")
                 embeddings.size
+            }
+        }
+    }
+
+    /** 即时自测一段 16kHz PCM 语音是否匹配当前主人声纹，便于用户录完当场验证准确度。 */
+    suspend fun verifySamplePcm(pcmBytes: ByteArray): Result<LocalVoiceprintCheck> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rawSamples = pcm16ToFloatArray(pcmBytes)
+            synchronized(lock) {
+                val st = ensureInitialized()
+                if (extractor == null) {
+                    throw IllegalStateException(st.loadError.ifBlank { "声纹引擎未就绪" })
+                }
+                if (centroid.isEmpty()) {
+                    throw IllegalStateException("请先至少录制 1 句本人声纹后再自测")
+                }
+                val cleanSpeech = extractVoicedSpeechLocked(rawSamples)
+                val cleanSec = VoiceprintPolicy.durationSeconds(cleanSpeech.size, SAMPLE_RATE)
+                if (cleanSec < 0.35f) {
+                    throw IllegalArgumentException("未检测到清晰人声，请说满 1 秒以上再停止")
+                }
+                verifyFloatSamples(cleanSpeech, getSensitivity().verifyThreshold)
             }
         }
     }
@@ -204,9 +245,77 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
         enabled = isLockEnabled(),
         enrolled = centroid.isNotEmpty(),
         enrolledCount = embeddings.size,
+        sensitivity = getSensitivity(),
         loadError = loadError,
         lastScoreHint = lastScoreHint,
     )
+
+    /**
+     * 先利用本地 Silero VAD 切出所有有效人声段并拼接，去除录入首尾等待静音与突发环境空帧；
+     * 若轻声朗读导致 VAD 未切出足够语音，则平滑回落至能量门限首尾裁剪。
+     */
+    private fun extractVoicedSpeechLocked(rawSamples: FloatArray): FloatArray {
+        val vadTrimmed = if (sileroFile.isFile) {
+            runCatching {
+                val vad = Vad(
+                    assetManager = null,
+                    config = VadModelConfig(
+                        sileroVadModelConfig = SileroVadModelConfig(
+                            model = sileroFile.absolutePath,
+                            threshold = 0.42f,
+                            minSilenceDuration = 0.30f,
+                            minSpeechDuration = 0.20f,
+                            windowSize = 512,
+                            maxSpeechDuration = 15.0f,
+                        ),
+                        sampleRate = SAMPLE_RATE,
+                        numThreads = 1,
+                        provider = "cpu",
+                        debug = false,
+                    ),
+                )
+                try {
+                    val windowSize = 512
+                    var offset = 0
+                    while (offset + windowSize <= rawSamples.size) {
+                        vad.acceptWaveform(rawSamples.copyOfRange(offset, offset + windowSize))
+                        offset += windowSize
+                    }
+                    vad.flush()
+                    val voicedChunks = mutableListOf<FloatArray>()
+                    var totalLen = 0
+                    while (!vad.empty()) {
+                        val seg = vad.front().samples
+                        vad.pop()
+                        if (seg.isNotEmpty()) {
+                            voicedChunks.add(seg)
+                            totalLen += seg.size
+                        }
+                    }
+                    if (totalLen <= 0) {
+                        FloatArray(0)
+                    } else {
+                        val merged = FloatArray(totalLen)
+                        var cursor = 0
+                        for (chunk in voicedChunks) {
+                            chunk.copyInto(merged, cursor)
+                            cursor += chunk.size
+                        }
+                        merged
+                    }
+                } finally {
+                    runCatching { vad.release() }
+                }
+            }.getOrDefault(FloatArray(0))
+        } else {
+            FloatArray(0)
+        }
+
+        if (VoiceprintPolicy.durationSeconds(vadTrimmed.size, SAMPLE_RATE) >= 0.35f) {
+            return vadTrimmed
+        }
+        return VoiceprintPolicy.trimSilenceByEnergy(rawSamples, SAMPLE_RATE)
+    }
 
     private fun extractEmbeddingLocked(ex: SpeakerEmbeddingExtractor, samples: FloatArray): FloatArray {
         val stream = ex.createStream()
@@ -279,6 +388,7 @@ class OnDeviceVoiceprintEngine private constructor(private val appContext: Conte
     companion object {
         private const val TAG = "NexusVoiceprint"
         private const val KEY_LOCK_ENABLED = "voiceprint_lock_enabled"
+        private const val KEY_SENSITIVITY = "voiceprint_sensitivity"
         const val SAMPLE_RATE = 16_000
         const val SILERO_MODEL_NAME = "silero_vad.onnx"
         const val CAMPPLUS_MODEL_NAME = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
@@ -422,7 +532,7 @@ class OnDeviceCallVoiceGate(
                 trailingSilenceFrames = 8
             } else if (segment.samples.size >= (OnDeviceVoiceprintEngine.SAMPLE_RATE * 0.35f).toInt()) {
                 // 短句（比如 0.4s 的“停一下”/“喂”）在句尾做一次最终声纹核验
-                val check = engine.verifyFloatSamples(segment.samples, OnDeviceVoiceprintEngine.DEFAULT_THRESHOLD)
+                val check = engine.verifyFloatSamples(segment.samples, engine.getSensitivity().verifyThreshold)
                 if (check.isOwner) {
                     Log.i(TAG, "短句声纹通过 (score=${String.format("%.2f", check.score)})，补发整句")
                     emitInChunks(OnDeviceVoiceprintEngine.floatArrayToPcm16(segment.samples))
@@ -455,7 +565,7 @@ class OnDeviceCallVoiceGate(
             ) {
                 lastVerifySamples = pendingSpeechFloats.size
                 val snapshot = FloatArray(pendingSpeechFloats.size) { i -> pendingSpeechFloats[i] }
-                val check = engine.verifyFloatSamples(snapshot, OnDeviceVoiceprintEngine.BARGE_IN_THRESHOLD)
+                val check = engine.verifyFloatSamples(snapshot, engine.getSensitivity().bargeInThreshold)
                 if (check.isOwner) {
                     ownerVerifiedInTurn = true
                     Log.i(TAG, "实时声纹通过 (score=${String.format("%.2f", check.score)})，立即放行上行语音")
