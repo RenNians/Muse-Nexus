@@ -31,6 +31,24 @@ object PrivacyRedactor {
         "security code", "login code", "auth code", "access code", "confirmation code", "2fa", "otp",
     )
 
+    // Android 15/16 系统的敏感通知保护会将验证码等通知替换成系统脱敏占位文本，
+    // 这类占位字符串无实质信息且明确代表敏感内容，直接在本地拦截而不外发。
+    private val systemRedactedSubstrings = listOf(
+        "sensitivenotificationcontenthidden",
+        "sensitivecontenthidden",
+        "notificationcontenthidden",
+        "已隐藏敏感通知内容",
+        "敏感通知内容已隐藏",
+        "隐藏了敏感通知内容",
+        "敏感内容已隐藏",
+        "系统已隐藏敏感通知内容",
+        "通知内容已隐藏",
+    )
+    private val systemRedactedExactBodies = setOf(
+        "contenthidden",
+        "contentshidden",
+    )
+
     private val bankCardRegex = Regex("""(?<!\d)\d{16,19}(?!\d)""")
     private val cnIdCardRegex = Regex("""(?<!\d)[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)""")
 
@@ -41,6 +59,14 @@ object PrivacyRedactor {
         }
         // 部分短信会在关键词中插入空格或零宽字符规避规则；检测用去空白副本，展示仍用原文脱敏。
         val normalized = combined.replace(Regex("[\\s\\u200B-\\u200D\\uFEFF]+"), "").lowercase()
+        val normalizedBody = body.replace(Regex("[\\s\\u200B-\\u200D\\uFEFF]+"), "").lowercase()
+
+        if (systemRedactedSubstrings.any { normalized.contains(it) } ||
+            normalizedBody in systemRedactedExactBodies ||
+            normalized in systemRedactedExactBodies
+        ) {
+            return Decision.Block("系统已隐藏敏感通知内容")
+        }
 
         val hasPickupCode = pickupCodeKeywords.any { normalized.contains(it) }
         val isParcel = hasPickupCode || parcelKeywords.any { normalized.contains(it) }

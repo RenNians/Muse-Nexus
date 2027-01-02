@@ -199,6 +199,30 @@ class MuseTurnActivityTrackerTest {
     }
 
     @Test
+    fun genericEnglishActivityTextIsLocalizedWithoutHidingSpecificProgress() {
+        val tracker = MuseTurnActivityTracker { 0L }
+        tracker.onReceiptAccepted(receipt)
+
+        // 真机官方会把通用状态放进 activity_text，而不是只放进 activity_code。
+        val working = tracker.consumeEvent(agentStatus("working", "is working..."))
+        assertTrue(working.active)
+        assertEquals("正在处理中", working.label)
+
+        val responding = tracker.consumeEvent(agentStatus("responding", "  is responding  "))
+        assertTrue(responding.active)
+        assertEquals("正在回复", responding.label)
+
+        val researching = tracker.consumeEvent(agentStatus("researching", "researching"))
+        assertTrue(researching.active)
+        assertEquals("正在查资料", researching.label)
+
+        // 带具体任务信息的细节仍原样保留，不能被通用中文覆盖成空泛的状态。
+        val specific = tracker.consumeEvent(agentStatus("working", "Checking script lengths"))
+        assertTrue(specific.active)
+        assertEquals("Checking script lengths", specific.label)
+    }
+
+    @Test
     fun missingReceiptFallbackExpiresAndNeverBlocksARealReceipt() {
         var now = 500L
         val tracker = MuseTurnActivityTracker { now }

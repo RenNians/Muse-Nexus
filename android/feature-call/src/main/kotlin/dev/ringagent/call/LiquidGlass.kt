@@ -72,8 +72,13 @@ enum class RingThemeMode {
 /**
  * 外观与灵动岛个性化配置。
  *
- * `islandTopOffsetDp` 为相对系统状态栏底部的额外偏移量（单位 dp，默认 6dp），
- * 避免悬浮岛被状态栏吞噬上半部分触摸。
+ * - `islandCompactScale`：收拢态灵动岛缩放倍率（0.75f..1.25f，默认 1.0f 紧凑贴孔）；
+ * - `islandPreferCutoutOverlay`：开启无障碍盖层权限后优先使用挖孔融合模式（盖在状态栏上方且不挡左右下拉）；
+ * - `islandMessagePreviewDetails`：后台收到新回复时是否在灵动岛展开正文摘要（默认关闭，保护公共场景隐私）；
+ * - `islandTopOffsetDp`：顶部位置微调偏移（dp）；
+ * - `chatAvatarSizeDp`：聊天顶栏悬浮 Muse 头像直径（54f..96f dp，默认 72f）；
+ * - `chatAvatarTopOffsetDp`：聊天顶栏悬浮头像顶部高度偏移（0f..28f dp，默认 6f）；
+ * - `chatAvatarContentZoom`：头像内部 3D 形象画面缩放倍率（0.60f..1.80f，1.0f 为默认完整上半身）。
  */
 @Immutable
 data class RingAppearanceConfig(
@@ -86,6 +91,12 @@ data class RingAppearanceConfig(
     val borderGlow: Float = 0.16f,
     val islandPersistentIdle: Boolean = false,
     val islandTopOffsetDp: Float = 0f,
+    val islandCompactScale: Float = 1.0f,
+    val islandPreferCutoutOverlay: Boolean = true,
+    val islandMessagePreviewDetails: Boolean = false,
+    val chatAvatarSizeDp: Float = 72f,
+    val chatAvatarTopOffsetDp: Float = 6f,
+    val chatAvatarContentZoom: Float = 1.0f,
     val onboardingCompleted: Boolean = false,
 ) {
     val isDark: Boolean get() = themeMode == RingThemeMode.DARK

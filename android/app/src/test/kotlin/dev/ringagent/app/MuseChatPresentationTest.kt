@@ -408,4 +408,80 @@ class MuseChatPresentationTest {
         assertEquals(stored, restored)
         assertTrue(MuseChatPresentation.decodeInboundAudios("not-json").isEmpty())
     }
+
+    @Test
+    fun audioCaptionDuplicatesOfficialLabelButKeepsAdditionalExplanation() {
+        val official = ChatInboundAudio(
+            id = "audio:voice-1",
+            remotePath = "workspace/generated/voice.mp3",
+            mimeType = "audio/mpeg",
+            label = "Voice message",
+        )
+        // 真机上官方把相同的通用标题同时放进正文与资源 label，只保留音频卡片上的那一份。
+        assertEquals("", MuseChatPresentation.visibleAssistantCaption("Voice message", listOf(official)))
+        assertEquals("", MuseChatPresentation.visibleAssistantCaption("  voice message.  ", listOf(official)))
+        assertEquals("", MuseChatPresentation.visibleAssistantCaption("语音消息", listOf(official)))
+        // “Voice message” 只是控件类型占位，不是语音内容或用户想看的标题，卡片内也不再重复。
+        assertNull(MuseChatPresentation.visibleAudioLabel(official))
+
+        val chineseLabel = official.copy(label = "第一章")
+        assertEquals("第一章", MuseChatPresentation.visibleAudioLabel(chineseLabel))
+        assertEquals("", MuseChatPresentation.visibleAssistantCaption("第一章", listOf(chineseLabel)))
+        assertEquals(
+            "第一章\n这里还有补充说明",
+            MuseChatPresentation.visibleAssistantCaption("第一章\n这里还有补充说明", listOf(chineseLabel)),
+        )
+
+        // 没有官方附件时属于旧版/普通文本，不能吞掉用户本来应看到的正文。
+        assertEquals("Voice message", MuseChatPresentation.visibleAssistantCaption("Voice message", emptyList()))
+    }
+
+    @Test
+    fun eventTimestampPrefersOccurredAtOverLaterDisplayUpdateAndHandlesFormats() {
+        val editedLater = JSONObject(
+            """
+            {
+              "occurred_at_ms": 1798801000000,
+              "payload": {
+                "display_text_updated_at_ms": 1798809999000
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(1798801000000L, MuseChatPresentation.eventTimestampMsOrNull(editedLater))
+
+        val secondsTs = JSONObject("""{"created_at_ms": 1798801000}""")
+        assertEquals(1798801000000L, MuseChatPresentation.eventTimestampMsOrNull(secondsTs))
+
+        val isoTs = JSONObject("""{"created_at": "2027-01-02T06:00:00Z"}""")
+        assertEquals(1798869600000L, MuseChatPresentation.eventTimestampMsOrNull(isoTs))
+
+        val missingTs = JSONObject("""{"event_name": "message.assistant"}""")
+        assertNull(MuseChatPresentation.eventTimestampMsOrNull(missingTs))
+    }
+
+    @Test
+    fun parsesRealtimeUserImageMarkerWhenMetadataAttachmentsOmitted() {
+        val liveEchoWithoutMetadata = JSONObject(
+            """
+            {
+              "event_name": "message.user",
+              "role": "user",
+              "message_id": "user-msg-live-1",
+              "payload": {
+                "role": "user",
+                "display_text": "视频通话中拍了一张照片给你看\n[image:image/jpeg workspace/user/media_library/image/call_img_1700000000000.jpg]"
+              }
+            }
+            """.trimIndent(),
+        )
+        val images = MuseChatPresentation.parseUserImages(liveEchoWithoutMetadata)
+        assertEquals(1, images.size)
+        assertEquals(
+            "workspace/user/media_library/image/call_img_1700000000000.jpg",
+            images.single().remotePath,
+        )
+        assertEquals("image/jpeg", images.single().mimeType)
+        assertEquals("视频通话中拍了一张照片给你看", MuseChatPresentation.userText(liveEchoWithoutMetadata))
+    }
 }

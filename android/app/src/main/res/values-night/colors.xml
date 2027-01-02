@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 暗黑系统主题下的深邃磨砂玻璃桌面小组件配色 -->
+    <color name="widget_surface_start">#E2161E2E</color>
+    <color name="widget_surface_end">#EC0C121E</color>
+    <color name="widget_surface_stroke">#30FFFFFF</color>
+    <color name="widget_title_color">#FFF8FAFC</color>
+    <color name="widget_subtitle_color">#FF94A3B8</color>
+    <color name="widget_btn_surface_fill">#24FFFFFF</color>
+    <color name="widget_btn_surface_stroke">#26FFFFFF</color>
+    <color name="widget_btn_surface_text">#FFF1F5F9</color>
+    <color name="widget_btn_primary_start">#FF3B82F6</color>
+    <color name="widget_btn_primary_end">#FF2563EB</color>
+    <color name="widget_btn_primary_stroke">#48FFFFFF</color>
+    <color name="widget_avatar_ring_fill">#FF1E293B</color>
+    <color name="widget_avatar_ring_stroke">#4DFFFFFF</color>
+    <color name="widget_dot_ring_color">#FF111827</color>
+    <color name="widget_status_pill_fill">#20FFFFFF</color>
+</resources>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 兼容 Android 9 及私有副本通过 FileProvider 安全授权外部应用读取 -->
+    <external-files-path name="nexus_downloads" path="Download/Nexus/" />
+    <files-path name="nexus_internal_files" path="Nexus/" />
+    <cache-path name="nexus_cache_files" path="shared_files/" />
+    <cache-path name="nexus_call_photos" path="call_photos/" />
+</paths>

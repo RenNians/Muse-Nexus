@@ -21,43 +21,35 @@ class ChatTimelineTest {
         ChatUiMessage(id = id, role = role, text = id, timestampMs = timestampMs)
 
     @Test
-    fun firstMessageAlwaysShowsDividerAndShortGapDoesNot() {
+    fun firstMessageShowsDateDividerAndSameDayMessagesNeverRepeatDivider() {
         val messages = listOf(
             msg("a", ts(2027, 1, 15, 9, 0, 0)),
             msg("b", ts(2027, 1, 15, 9, 1, 30)),
-            msg("c", ts(2027, 1, 15, 9, 4, 59)),
+            msg("c", ts(2027, 1, 15, 14, 35, 0)),
         )
         val marks = ChatTimeline.markers(messages, now, zone)
         assertTrue(marks[0].showDivider)
-        assertEquals("09:00", marks[0].label)
+        assertEquals("今天", marks[0].label)
+        assertEquals("09:00", marks[0].timeLabel)
         assertFalse(marks[1].showDivider)
+        assertEquals("09:01", marks[1].timeLabel)
         assertFalse(marks[2].showDivider)
+        assertEquals("14:35", marks[2].timeLabel)
     }
 
     @Test
-    fun gapOfFiveMinutesShowsNewDivider() {
-        val messages = listOf(
-            msg("a", ts(2027, 1, 15, 9, 0, 0)),
-            msg("b", ts(2027, 1, 15, 9, 4, 59)),
-            msg("c", ts(2027, 1, 15, 9, 9, 59)),
-        )
-        val marks = ChatTimeline.markers(messages, now, zone)
-        assertFalse(marks[1].showDivider)
-        assertTrue(marks[2].showDivider)
-        assertEquals("09:09", marks[2].label)
-    }
-
-    @Test
-    fun midnightAlwaysCreatesSeparatorEvenWhenGapIsSmall() {
+    fun midnightAlwaysCreatesDateDividerEvenWhenGapIsSmall() {
         val messages = listOf(
             msg("a", ts(2027, 1, 14, 23, 59)),
             msg("b", ts(2027, 1, 15, 0, 1)),
         )
         val marks = ChatTimeline.markers(messages, now, zone)
         assertTrue(marks[0].showDivider)
-        assertEquals("昨天 23:59", marks[0].label)
+        assertEquals("昨天", marks[0].label)
+        assertEquals("23:59", marks[0].timeLabel)
         assertTrue(marks[1].showDivider)
-        assertEquals("00:01", marks[1].label)
+        assertEquals("今天", marks[1].label)
+        assertEquals("00:01", marks[1].timeLabel)
     }
 
     @Test
@@ -70,17 +62,21 @@ class ChatTimelineTest {
             msg("yesterday", ts(2027, 1, 14, 23, 50)),
             msg("today", ts(2027, 1, 15, 8, 5)),
         )
-        val labels = ChatTimeline.markers(messages, now, zone).map { it.label }
+        val marks = ChatTimeline.markers(messages, now, zone)
         assertEquals(
             listOf(
-                "2025年12月31日 23:50",
-                "2026年12月31日 23:50",
-                "1月5日 09:00",
-                "星期三 23:50",
-                "昨天 23:50",
-                "08:05",
+                "2025年12月31日",
+                "2026年12月31日",
+                "1月5日",
+                "星期三",
+                "昨天",
+                "今天",
             ),
-            labels,
+            marks.map { it.label },
+        )
+        assertEquals(
+            listOf("23:50", "23:50", "09:00", "23:50", "23:50", "08:05"),
+            marks.map { it.timeLabel },
         )
     }
 
@@ -135,10 +131,13 @@ class ChatTimelineTest {
         assertEquals(ChatTimeline.markers(appended, now, zone), next.marks)
         assertEquals(ChatTimeline.marksById(appended, ChatTimeline.markers(appended, now, zone)), next.marksById)
         assertFalse(next.marksById.getValue("d").showDivider)
-        assertTrue(next.marksById.getValue("e").showDivider)
-        assertEquals("10:00", next.marksById.getValue("e").label)
-        // f 的时间比注入的 nowMs 还晚（跨到次日），按现有规则显示具体月日。
-        assertEquals("1月16日 00:01", next.marksById.getValue("f").label)
+        assertEquals("09:10", next.marksById.getValue("d").timeLabel)
+        assertFalse(next.marksById.getValue("e").showDivider)
+        assertEquals("10:00", next.marksById.getValue("e").timeLabel)
+        // f 跨到次日，出现新的日期分隔且气泡时间正确。
+        assertTrue(next.marksById.getValue("f").showDivider)
+        assertEquals("1月16日", next.marksById.getValue("f").label)
+        assertEquals("00:01", next.marksById.getValue("f").timeLabel)
     }
 
     @Test
@@ -150,22 +149,26 @@ class ChatTimelineTest {
         )
         val first = ChatTimeline.updateSnapshot(null, messages, now, zone)
 
-        // 中间消息的时间被修正到更早：它及之后的标记需重算，整体仍与全量一致。
+        // 中间消息的时间被修正到前一天：它及之后的日期分隔与单条时间都要同步重算。
         val edited = messages.toMutableList().apply {
-            this[1] = this[1].copy(timestampMs = ts(2027, 1, 15, 9, 0))
+            this[1] = this[1].copy(timestampMs = ts(2027, 1, 14, 23, 50))
             this[2] = this[2].copy(timestampMs = ts(2027, 1, 15, 9, 3))
         }
         val afterEdit = ChatTimeline.updateSnapshot(first, edited, now, zone)
         assertEquals(ChatTimeline.markers(edited, now, zone), afterEdit.marks)
         assertTrue(afterEdit.marksById.getValue("b").showDivider)
-        assertEquals("09:00", afterEdit.marksById.getValue("b").label)
-        assertFalse(afterEdit.marksById.getValue("c").showDivider)
+        assertEquals("昨天", afterEdit.marksById.getValue("b").label)
+        assertEquals("23:50", afterEdit.marksById.getValue("b").timeLabel)
+        assertTrue(afterEdit.marksById.getValue("c").showDivider)
+        assertEquals("今天", afterEdit.marksById.getValue("c").label)
+        assertEquals("09:03", afterEdit.marksById.getValue("c").timeLabel)
 
         // 过了午夜，“今天”变成“昨天”，即便消息没变也要刷新相对日期文案。
         val nextDay = ts(2027, 1, 16, 0, 5)
         val afterMidnight = ChatTimeline.updateSnapshot(afterEdit, edited, nextDay, zone)
         assertNotSame(afterEdit, afterMidnight)
-        assertEquals("昨天 09:20", afterMidnight.marksById.getValue("a").label)
+        assertEquals("昨天", afterMidnight.marksById.getValue("a").label)
+        assertEquals("09:20", afterMidnight.marksById.getValue("a").timeLabel)
         assertEquals(ChatTimeline.markers(edited, nextDay, zone), afterMidnight.marks)
     }
 

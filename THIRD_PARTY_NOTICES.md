@@ -13,7 +13,8 @@ This file accompanies original Nexus source and binary distributions. Original N
 | OkHttp、Okio | 网络栈（包括官方 SDK 的传递依赖） | Square / Maven Central | Apache-2.0 |
 | Gson | JSON（官方 SDK 的传递依赖） | Google / Maven Central | Apache-2.0 |
 | Bouncy Castle | 加密算法（官方 SDK 的传递依赖） | Legion of the Bouncy Castle / Maven Central | MIT 风格 Bouncy Castle Licence |
-| Muse Gadget Android SDK `media-rtc`、`wakeword` | 官方配对、加密连接、语音与唤醒 | `com.github.nuitsjp.muse-gadget-android:v0.5.0`，GitHub `nuitsjp/muse-gadget-android` | MIT，Copyright (c) 2026 Atsushi Nakamura |
+| Muse Gadget Android SDK `media-rtc`、`wakeword` | 官方配对、加密连接、语音与唤醒 | `com.github.nuitsjp.muse-gadget-android:v0.5.1`，GitHub `nuitsjp/muse-gadget-android` | MIT，Copyright (c) 2026 Atsushi Nakamura |
+| Shizuku API & Provider | 可选免 Root ADB 操控引擎（UserService Binder 通道） | `dev.rikka.shizuku:api:13.1.5`、`dev.rikka.shizuku:provider:13.1.5`，Maven Central / GitHub `RikkaApps/Shizuku-API` | MIT，Copyright (c) RikkaApps |
 | sherpa-onnx Android 预编译库 | 端侧 VAD、声纹与自定义唤醒推理 | 官方发布 `v1.12.21` 的 `sherpa-onnx-static-link-onnxruntime-1.12.21.aar`；本地文件 `android/app/libs/sherpa-onnx.aar`，SHA-256 `8b2b8403eac82ed2804cbf8baeaa3883f45e119d9c9e756fb9fe5e8d5365059d` | Apache-2.0（上游 `k2-fsa/sherpa-onnx`） |
 | ONNX Runtime | 官方 sherpa AAR 内含的模型推理运行时 | 随 sherpa-onnx v1.12.21 官方产物分发 | MIT（Microsoft Corporation） |
 

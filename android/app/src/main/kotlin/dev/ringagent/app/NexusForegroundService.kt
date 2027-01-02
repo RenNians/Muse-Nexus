@@ -20,9 +20,12 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import dev.ringagent.app.island.DynamicIslandAccessibilityService
+import dev.ringagent.app.widget.NexusAppWidgetProvider
 import dev.ringagent.call.CallNotificationHelper
 import dev.ringagent.call.CallRinger
 import dev.ringagent.call.IncomingCallActivity
@@ -76,6 +79,9 @@ class NexusForegroundService : Service() {
     private var isMuseOfficialCallActive: Boolean = false
 
     @Volatile
+    private var isActiveCallVideo: Boolean = false
+
+    @Volatile
     private var callConnectedAtMs: Long = 0L
 
     @Volatile
@@ -119,14 +125,34 @@ class NexusForegroundService : Service() {
         super.onCreate()
         AppearanceStore.init(this)
         RingChatAndFeedStore.init(this)
+        DeviceStatusPermissions.init(this)
+        MuseToolPermissionsStore.init(this)
+        dev.ringagent.app.control.PhoneControlStore.init(this)
+        val phoneControlCoordinator = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this)
+        MuseAvatarRepository.setOnAvatarUpdatedListener { ctx ->
+            NexusAppWidgetProvider.requestRefresh(ctx)
+        }
         callRinger = CallRinger(this)
         callAudioRouter = CallAudioRouter(this)
         museController = MuseGadgetController.getInstance(this)
-        fileTransferManager = FileTransferManager(this)
+        fileTransferManager = FileTransferManager.getInstance(this)
         offlineWakeWord = OfflineWakeWordController(this)
         dynamicIslandOverlay = DynamicIslandOverlay(
             context = this,
             onReturnToCall = { reopenActiveCallUi() },
+            onToggleSpeaker = {
+                val nextRoute = when (callAudioRouter.currentRoute) {
+                    CallAudioRoute.SPEAKER -> CallAudioRoute.EARPIECE
+                    CallAudioRoute.EARPIECE -> if (callAudioRouter.isBluetoothAvailable()) {
+                        CallAudioRoute.BLUETOOTH
+                    } else {
+                        CallAudioRoute.SPEAKER
+                    }
+                    CallAudioRoute.BLUETOOTH -> CallAudioRoute.SPEAKER
+                }
+                callAudioRouter.setRoute(nextRoute)
+                broadcastAudioState()
+            },
             onToggleMute = {
                 applyMuteState(!museController.isMuted())
             },
@@ -136,8 +162,21 @@ class NexusForegroundService : Service() {
             onConfirmFile = { transferId ->
                 fileTransferManager.confirmDownload(transferId)
             },
+            onConfirmAllFiles = {
+                DynamicIslandController.pendingConfirmationFileIds().forEach { id ->
+                    fileTransferManager.confirmDownload(id)
+                }
+            },
             onRejectFile = { transferId ->
                 fileTransferManager.rejectTransfer(transferId)
+            },
+            onOpenFile = { transferId, forceChooser ->
+                fileTransferManager.openSavedFile(this, transferId, forceChooser = forceChooser)
+                    .onFailure { err ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            Toast.makeText(this, err.message ?: "无法打开文件", Toast.LENGTH_LONG).show()
+                        }
+                    }
             },
             onOpenAppChat = {
                 runCatching {
@@ -157,6 +196,12 @@ class NexusForegroundService : Service() {
                     expandIsland = false,
                 )
             },
+            onPhoneControlEmergencyStop = {
+                phoneControlCoordinator.triggerEmergencyStop("用户点击灵动岛急停")
+            },
+            onPhoneControlConfirm = { approved ->
+                phoneControlCoordinator.resolvePendingConfirmation(approved)
+            },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
             fileTransferManager.handleIncomingOffer(req)
@@ -173,13 +218,18 @@ class NexusForegroundService : Service() {
             )
         }
         museController.setIncomingCloudReplyHandler { reply, completed ->
+            val replyText = reply.text.ifBlank { reply.streamed }.trim()
+            if (isMuseOfficialCallActive && isActiveCallVideo && replyText.isNotBlank()) {
+                latestCallSubtitle = replyText
+                MuseVideoCallBridge.onSubtitle(replyText)
+                DynamicIslandController.onCallSubtitle(replyText)
+            }
             if (completed && !MainActivity.isActivityInForeground) {
                 val displayName = museController.uiState.value.museName?.ifBlank { "Muse" } ?: "Muse"
-                DynamicIslandController.showAlert(
-                    title = "$displayName 回复了消息",
-                    message = reply.text.ifBlank { reply.streamed },
-                    accentHex = 0xFF0A84FFL,
-                    actionLabel = "打开对话",
+                DynamicIslandController.showBackgroundReply(
+                    senderName = displayName,
+                    rawReplyText = reply.text.ifBlank { reply.streamed },
+                    showDetails = AppearanceStore.state.value.islandMessagePreviewDetails,
                 )
             }
         }
@@ -235,12 +285,25 @@ class NexusForegroundService : Service() {
                     )
                 }
             }
+            ACTION_START_MUSE_VIDEO_CALL -> {
+                if (isMuseOfficialCallActive) {
+                    reopenActiveCallUi()
+                } else {
+                    startMuseDirectVideoCall(
+                        callerName = intent.getStringExtra(IncomingCallActivity.EXTRA_CALLER_NAME).orEmpty()
+                            .ifBlank { museController.uiState.value.museName ?: "Muse" },
+                    )
+                }
+            }
             ACTION_PREVIEW_DYNAMIC_ISLAND -> {
                 startForegroundNotification(buildIdleNotificationText())
                 dynamicIslandOverlay?.refreshAttachmentIfNeeded()
                 when (intent.getStringExtra(EXTRA_DEMO_KIND)) {
                     "call" -> DynamicIslandController.showDemoCall()
                     "file" -> DynamicIslandController.showDemoFile()
+                    "multi_file" -> DynamicIslandController.showDemoMultiFile()
+                    "thinking" -> DynamicIslandController.showDemoThinking()
+                    "wakeup" -> DynamicIslandController.showDemoWakeup()
                     else -> DynamicIslandController.showDemoMessage()
                 }
             }
@@ -267,6 +330,7 @@ class NexusForegroundService : Service() {
         offlineWakeWord.stop()
         cleanupActiveCall()
         dynamicIslandOverlay?.destroy()
+        dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this).releaseEngineConnections()
         dynamicIslandOverlay = null
         museController.setIncomingRingHandler(null)
         museController.setIncomingFileHandler(null)
@@ -282,9 +346,15 @@ class NexusForegroundService : Service() {
         serviceScope.launch {
             museController.uiState.collect {
                 syncIslandOnlineStatus()
+                NexusAppWidgetProvider.requestRefresh(this@NexusForegroundService)
                 if (!isMuseOfficialCallActive) {
                     updateForegroundNotification(buildIdleNotificationText())
                 }
+            }
+        }
+        serviceScope.launch {
+            museController.cloudTurnState.collect { turn ->
+                DynamicIslandController.onCloudTurnStateChanged(turn)
             }
         }
     }
@@ -389,6 +459,83 @@ class NexusForegroundService : Service() {
         )
     }
 
+    /** 主动从 Nexus 界面或桌面小组件发起官方 H.264 实时视频通话。 */
+    private fun startMuseDirectVideoCall(callerName: String) {
+        val videoCallId = "muse-video-${System.currentTimeMillis()}"
+        currentCallId = videoCallId
+        currentInvite = PendingCallInvite(
+            callId = videoCallId,
+            callerName = callerName,
+            mode = "video",
+            greetingText = "",
+        )
+        offlineWakeWord.pauseForCall()
+        MuseSoundPlayerBridge.setMutedForCall(true)
+        isMuseOfficialCallActive = true
+        isActiveCallVideo = true
+        _museCallActive.value = true
+        acquireCallWakeLocks()
+        callConnectedAtMs = System.currentTimeMillis()
+        latestCallSubtitle = "正在建立 Muse 官方实时视频通道..."
+
+        MuseVideoCallBridge.onCallStarted(
+            callId = videoCallId,
+            callerName = callerName,
+            connectedAtMs = callConnectedAtMs,
+            initialSubtitle = latestCallSubtitle,
+        )
+        DynamicIslandController.onCallStarted(
+            callId = videoCallId,
+            callerName = callerName,
+            connectedAtMs = callConnectedAtMs,
+            initialSubtitle = latestCallSubtitle,
+        )
+        DynamicIslandController.onCallUiVisibilityChanged(inForeground = true)
+        startForegroundNotification("正在与 $callerName 进行官方实时视频通话", includeMicrophone = true)
+        reopenActiveCallUi()
+        broadcastAudioState()
+
+        val result = museController.startVideoCall(
+            onSessionConnected = {
+                callAudioRouter.startCallAudio()
+                broadcastAudioState()
+            },
+            onConnected = { transport ->
+                MuseVideoCallBridge.onConnected(transport)
+                callAudioRouter.reapplyCurrentRoute()
+                broadcastAudioState()
+                serviceScope.launch {
+                    delay(450L)
+                    if (isMuseOfficialCallActive && isActiveCallVideo) {
+                        callAudioRouter.reapplyCurrentRoute()
+                        broadcastAudioState()
+                    }
+                }
+            },
+            onVideoFrame = { width, height ->
+                MuseVideoCallBridge.onVideoFrame(width, height)
+            },
+            onStatusNote = { note ->
+                latestCallSubtitle = note
+                MuseVideoCallBridge.onSubtitle(note)
+                DynamicIslandController.onCallSubtitle(note)
+            },
+            onAudioLevel = { level, speaking ->
+                MuseVideoCallBridge.onAudioLevel(level, speaking)
+                DynamicIslandController.onCallAudioLevel(level, speaking)
+            },
+            onEnded = { _ ->
+                if (isMuseOfficialCallActive && currentCallId == videoCallId) {
+                    cleanupActiveCall()
+                }
+            },
+        )
+        result.onFailure { err ->
+            MuseVideoCallBridge.onSubtitle(err.message ?: "无法发起官方视频通话")
+            cleanupActiveCall()
+        }
+    }
+
     /** 主动从 Nexus 主界面直接拨打云端 Muse 的官方原生语音电话。 */
     private fun startMuseDirectVoiceCall(
         callerName: String,
@@ -420,7 +567,10 @@ class NexusForegroundService : Service() {
             DynamicIslandController.expandActiveCall()
             return
         }
-        val canDrawIsland = Settings.canDrawOverlays(this)
+        val canDrawIsland = Settings.canDrawOverlays(this) || DynamicIslandAccessibilityService.isServiceConnected()
+        if (canDrawIsland) {
+            DynamicIslandController.showWakeupListening(sourceLabel = "语音唤醒")
+        }
         startMuseDirectVoiceCall(
             callerName = museController.uiState.value.museName ?: "Muse",
             greetingText = "",
@@ -462,7 +612,9 @@ class NexusForegroundService : Service() {
         expandIsland: Boolean = false,
     ) {
         offlineWakeWord.pauseForCall()
+        MuseSoundPlayerBridge.setMutedForCall(true)
         isMuseOfficialCallActive = true
+        isActiveCallVideo = false
         _museCallActive.value = true
         acquireCallWakeLocks()
         callConnectedAtMs = System.currentTimeMillis()
@@ -600,6 +752,8 @@ class NexusForegroundService : Service() {
         ChatVoicePlayer.stop()
         val endedCaller = currentInvite?.callerName?.ifBlank { museController.uiState.value.museName ?: "Muse" }
             ?: (museController.uiState.value.museName ?: "Muse")
+        val endedWasVideo = isActiveCallVideo
+        val callKindLabel = if (endedWasVideo) "视频通话" else "语音通话"
         val endedConnectedAt = callConnectedAtMs
         val endedSubtitle = latestCallSubtitle
         if (endedConnectedAt > 0L) {
@@ -608,18 +762,18 @@ class NexusForegroundService : Service() {
             val summary = if (endedSubtitle.isNotBlank()) {
                 "通话时长 $durationLabel · $endedSubtitle"
             } else {
-                "实时语音通话已结束 · 时长 $durationLabel"
+                "实时${callKindLabel}已结束 · 时长 $durationLabel"
             }
             RingChatAndFeedStore.recordFeed(
                 category = FeedCategory.CALL,
-                title = "与 $endedCaller 语音通话（$durationLabel）",
+                title = "与 $endedCaller ${callKindLabel}（$durationLabel）",
                 detail = summary.take(120),
             )
             RingChatAndFeedStore.appendMessage(
                 ChatUiMessage(
                     id = "call_log_${System.currentTimeMillis()}",
                     role = ChatRole.SYSTEM,
-                    text = "语音通话已结束 · 时长 $durationLabel",
+                    text = "${callKindLabel}已结束 · 时长 $durationLabel",
                     badge = "通话记录",
                 )
             )
@@ -630,7 +784,10 @@ class NexusForegroundService : Service() {
         latestCallSubtitle = ""
         val wasMuseOfficial = isMuseOfficialCallActive
         isMuseOfficialCallActive = false
+        isActiveCallVideo = false
         _museCallActive.value = false
+        MuseVideoCallBridge.onCallEnded()
+        MuseSoundPlayerBridge.setMutedForCall(false)
         DynamicIslandController.onCallEnded()
         if (wasMuseOfficial) {
             museController.stopVoiceCall("cleanup")
@@ -656,12 +813,27 @@ class NexusForegroundService : Service() {
     }
 
     private fun broadcastAudioState() {
+        val route = callAudioRouter.currentRoute
+        val btAvail = callAudioRouter.isBluetoothAvailable()
+        val muted = museController.isMuted()
+        if (isActiveCallVideo) {
+            MuseVideoCallBridge.onAudioState(
+                route = route.wireValue,
+                muted = muted,
+                bluetoothAvailable = btAvail,
+            )
+        }
+        DynamicIslandController.onCallAudioRouteChanged(
+            speakerOn = route == CallAudioRoute.SPEAKER,
+            bluetoothAvailable = btAvail,
+            audioRouteWireValue = route.wireValue,
+        )
         sendBroadcast(
             Intent(IncomingCallActivity.ACTION_SERVICE_AUDIO_STATE).apply {
                 setPackage(packageName)
-                putExtra(IncomingCallActivity.EXTRA_AUDIO_ROUTE, callAudioRouter.currentRoute.wireValue)
-                putExtra(IncomingCallActivity.EXTRA_MUTED, museController.isMuted())
-                putExtra(IncomingCallActivity.EXTRA_BLUETOOTH_AVAILABLE, callAudioRouter.isBluetoothAvailable())
+                putExtra(IncomingCallActivity.EXTRA_AUDIO_ROUTE, route.wireValue)
+                putExtra(IncomingCallActivity.EXTRA_MUTED, muted)
+                putExtra(IncomingCallActivity.EXTRA_BLUETOOTH_AVAILABLE, btAvail)
             }
         )
     }
@@ -672,20 +844,26 @@ class NexusForegroundService : Service() {
         broadcastAudioState()
     }
 
-    /** 将后台或灵动岛中正在进行的通话重新恢复为全屏液态玻璃界面。 */
+    /** 将后台或灵动岛中正在进行的通话重新恢复为全屏液态玻璃界面（按语音/视频模式自动路由）。 */
     private fun reopenActiveCallUi() {
         val callId = currentCallId ?: return
         val invite = currentInvite
-        val intent = CallNotificationHelper.buildFullScreenIntent(
-            context = this,
-            callId = callId,
-            callerName = invite?.callerName?.ifBlank { "Muse" } ?: "Muse",
-            mode = invite?.mode ?: "normal",
-            greetingText = invite?.greetingText.orEmpty(),
-            autoAnswered = true,
-        ).apply {
-            putExtra(IncomingCallActivity.EXTRA_CONNECTED_AT_MS, callConnectedAtMs)
-            putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, latestCallSubtitle)
+        val intent = if (isActiveCallVideo) {
+            Intent(this, MuseVideoCallActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+        } else {
+            CallNotificationHelper.buildFullScreenIntent(
+                context = this,
+                callId = callId,
+                callerName = invite?.callerName?.ifBlank { "Muse" } ?: "Muse",
+                mode = invite?.mode ?: "normal",
+                greetingText = invite?.greetingText.orEmpty(),
+                autoAnswered = true,
+            ).apply {
+                putExtra(IncomingCallActivity.EXTRA_CONNECTED_AT_MS, callConnectedAtMs)
+                putExtra(IncomingCallActivity.EXTRA_TRANSCRIPT_TEXT, latestCallSubtitle)
+            }
         }
         DynamicIslandController.onCallUiVisibilityChanged(inForeground = true)
         runCatching { startActivity(intent) }
@@ -735,14 +913,20 @@ class NexusForegroundService : Service() {
 
     private fun buildNotificationContentIntent(): PendingIntent {
         val targetIntent = if (isMuseOfficialCallActive) {
-            CallNotificationHelper.buildFullScreenIntent(
-                context = this,
-                callId = currentCallId ?: "muse-direct",
-                callerName = currentInvite?.callerName ?: "Muse",
-                mode = currentInvite?.mode ?: "normal",
-                greetingText = currentInvite?.greetingText.orEmpty(),
-                autoAnswered = true,
-            )
+            if (isActiveCallVideo) {
+                Intent(this, MuseVideoCallActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+            } else {
+                CallNotificationHelper.buildFullScreenIntent(
+                    context = this,
+                    callId = currentCallId ?: "muse-direct",
+                    callerName = currentInvite?.callerName ?: "Muse",
+                    mode = currentInvite?.mode ?: "normal",
+                    greetingText = currentInvite?.greetingText.orEmpty(),
+                    autoAnswered = true,
+                )
+            }
         } else {
             Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -821,6 +1005,7 @@ class NexusForegroundService : Service() {
         const val ACTION_NOTIF_ACCEPT = "dev.ringagent.service.NOTIF_ACCEPT"
         const val ACTION_NOTIF_REJECT = "dev.ringagent.service.NOTIF_REJECT"
         const val ACTION_START_MUSE_DIRECT_CALL = "dev.ringagent.service.START_MUSE_DIRECT_CALL"
+        const val ACTION_START_MUSE_VIDEO_CALL = "dev.ringagent.service.START_MUSE_VIDEO_CALL"
         const val ACTION_PREVIEW_DYNAMIC_ISLAND = "dev.ringagent.service.PREVIEW_DYNAMIC_ISLAND"
         const val ACTION_WAKEUP_TO_ISLAND = "dev.ringagent.service.WAKEUP_TO_ISLAND"
         const val ACTION_HANGUP_ACTIVE_CALL = "dev.ringagent.service.HANGUP_ACTIVE_CALL"

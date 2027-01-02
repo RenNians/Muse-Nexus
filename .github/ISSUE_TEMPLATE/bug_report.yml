@@ -21,7 +21,7 @@ body:
     id: version
     attributes:
       label: "Nexus 版本 / Version"
-      placeholder: "v0.7.1-beta"
+      placeholder: "v0.7.2-beta"
     validations:
       required: true
   - type: input

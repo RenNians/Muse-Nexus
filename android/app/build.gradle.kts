@@ -15,8 +15,8 @@ android {
         applicationId = "dev.ringagent.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.7.1-beta"
+        versionCode = 11
+        versionName = "0.7.2-beta"
         ndk {
             // 只打包真实移动设备使用的 ARM 架构；官方 sherpa AAR 还带有 x86 模拟器库，
             // 不在这里过滤会把近 50 MB 的桌面模拟器二进制一起塞进正式安装包。
@@ -80,9 +80,13 @@ dependencies {
     // 本地 sherpa-onnx 安卓预编译 AAR（放入 android/app/libs/sherpa-onnx.aar）
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
 
-    // Meta 官方 Muse Gadget SDK 安卓 Kotlin 实现（含 Noise XX、BLE 配对、原生双向 Opus 实时语音与离线唤醒）
-    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:v0.5.0")
-    implementation("com.github.nuitsjp.muse-gadget-android:wakeword:v0.5.0")
+    // Meta 官方 Muse Gadget SDK 安卓 Kotlin 实现（含 Noise XX、BLE 配对、原生双向 Opus 实时语音、H.264 视频通话、形象同步、音效与离线唤醒）
+    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:v0.5.1")
+    implementation("com.github.nuitsjp.muse-gadget-android:wakeword:v0.5.1")
+
+    // 可选：Shizuku 官方免 Root ADB 引擎通道（MIT 许可，未安装 Shizuku 时自动平滑降级）
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")

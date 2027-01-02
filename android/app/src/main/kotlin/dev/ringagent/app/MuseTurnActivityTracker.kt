@@ -193,6 +193,16 @@ class MuseTurnActivityTracker(
         val turn = tracked.turn
         val code = turn.activityCode
         val detail = tracked.activityDetail
+        // 官方有时把通用状态放在 activity_text 里（如 “is working”），而不是只放进 code。
+        // 先按完整短语识别，避免把界面中心状态直接暴露成英文；带实际任务信息的细节仍原样保留。
+        val generic = detail
+            ?.trim()
+            ?.trimEnd('.', '…', '。')
+            ?.replace(Regex("""\s+"""), " ")
+            ?.lowercase()
+        if (generic != null) {
+            ACTIVITY_LABELS[generic]?.let { return it }
+        }
         if (!detail.isNullOrBlank() && !detail.equals(code, ignoreCase = true)) return detail
         if (code == null) return "正在执行任务"
         return ACTIVITY_LABELS[code] ?: "正在处理中"
@@ -227,6 +237,16 @@ class MuseTurnActivityTracker(
             "generating" to "正在生成",
             "executing" to "正在执行",
             "other" to "正在处理中",
+            "is working" to "正在处理中",
+            "is responding" to "正在回复",
+            "is thinking" to "正在思考",
+            "is researching" to "正在查资料",
+            "is planning" to "正在规划",
+            "is listening" to "正在聆听",
+            "is speaking" to "正在说话",
+            "is processing" to "正在处理中",
+            "is generating" to "正在生成",
+            "is executing" to "正在执行",
         )
     }
 }

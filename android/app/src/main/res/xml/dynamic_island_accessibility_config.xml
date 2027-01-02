@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 最小权限无障碍覆盖层声明：不申请读取窗口内容，仅用于提供状态栏之上的可交互灵动岛画布与系统面板避让。 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canPerformGestures="false"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/dynamic_island_a11y_description"
+    android:notificationTimeout="120" />

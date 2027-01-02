@@ -8,17 +8,16 @@
 
 Nexus is an open-source Android companion for Meta Muse. It uses the official **Muse Gadget SDK** to let cloud Muse call the phone, send voice messages, surface reminders and use a small set of phone tools. Conversations, memory and reasoning stay in the cloud; the device handles permissions, UI and local capabilities. No self-hosted relay is required.
 
-> **v0.7.1-beta** is the current public pre-release. APIs, UI details and data formats may change during beta.
+> The latest public pre-release is **v0.7.2-beta**. APIs, UI details and data formats may change during beta.
 
 ## Features
 
-- **Official connection**: official SDK token, BLE pairing, encrypted transport, real-time voice and native voice bubbles.
-- **Chat timeline**: streaming text, official option widgets, official image cards, message status/retry, draft recovery and unread state. Thinking, replying, tool activity and background tasks follow official receipts and `MuseTurn` state instead of a local pretend-thinking timer.
-- **Voice controls**: official Muse reply audio can be paused, resumed, scrubbed and played at 0.75×–2×. Text returned with a voice reply is labelled as a transcript, not on-device speech recognition. Real-time voice calls remain a separate channel.
-- **Stage images before sending**: pick multiple photos in the system picker; selected thumbnails stay above the composer where you can add a caption, remove one, or send with the text. Nothing is uploaded before you press Send. Oversized images are compressed locally to the official attachment limit.
-- **Eight phone tools** in the `nexus.*` namespace: ring, send voice bubble, status, dynamic-island alert, system alarm, open app, clipboard, and file delivery to the phone. See the [tool manual](docs/muse-tools.md) (Chinese).
-- **Notifications and focus**: forwarding is opt-in per app and channel; verification codes and financial secrets are filtered on-device first.
-- **On-device speech**: Silero VAD, CAM++ speaker verification and sherpa-onnx keyword spotting run locally.
+- **Official SDK v0.5.1 & on-demand cloud wake**: official SDK token, BLE pairing, Noise XX encrypted transport, real-time voice & H.264 video calls, multi-state 3D dynamic avatar sync, native voice bubbles and sound effects; observable on-demand VM wake controller breaks the `UNREACHABLE` + expired-token 401 deadlock via official token refresh and clearly distinguishes waking, `Retry-After` cooldown, revoked credentials, and local network/proxy issues.
+- **Chat & reading experience**: authoritative timeline merge/dedup, block & inline Markdown rendering (tables, `<details>`, task lists, safe external links), official option & image cards, fullscreen image zoom/save, in-place retry or edit-and-resend for failed messages, and real `MuseTurn` status indicators.
+- **Voice, video & widgets**: native voice reply controls (pause, resume, seek, 0.75×–2×) with clearly labelled transcripts; H.264 real-time video calls with in-call camera/gallery photo capture; 4×2 and 2×2 Android home-screen companion widgets.
+- **Inbound file bubbles & modular Dynamic Island**: unified ledger for `nexus.send_file` and official encrypted attachments with persistent per-file bubbles and system open; zero-screen-read accessibility cutout overlay with floating-window fallback, auto-expanded file completion, subtle wake alerts, and live Kill Switch.
+- **23 phone tools & privacy authorization center**: unified `nexus.*` catalog with protocol-level filtering and execution-layer gating, including 6 opt-in **experimental controlled phone control** tools (hot-switchable Accessibility / Shizuku ADB / Root engines, empty-by-default app whitelist, unbypassable payment/lockscreen blacklist, 3-tier confirmation, Dynamic Island red Kill Switch, and 100-entry audit log). See the [tool manual](docs/muse-tools.md) (Chinese).
+- **Notifications & on-device speech**: dedicated 3-tab notification forwarding center with local sensitive-content filtering; local Silero VAD, CAM++ speaker verification, and safe-compiled sherpa-onnx offline keyword spotting.
 - **Transparency**: Settings → About Nexus shows the version, licenses, privacy notice and a user-initiated GitHub release check.
 
 ## Download and updates
@@ -69,7 +68,7 @@ Original source, documentation, tests and artwork are licensed under **AGPL-3.0-
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/architecture.md](docs/architecture.md). Reproducible bugs, tests, documentation and device-verified pull requests are welcome. Please do not disclose security reports publicly.
+Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/architecture.md](docs/architecture.md); contributors and maintainers handing over work can start with the [developer handoff guide](HANDOFF.md) (Simplified Chinese). Reproducible bugs, tests, documentation and device-verified pull requests are welcome. Please do not disclose security reports publicly.
 
 ## Brand and compatibility
 

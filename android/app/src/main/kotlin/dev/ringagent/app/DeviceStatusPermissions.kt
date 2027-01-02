@@ -1,7 +1,10 @@
 package dev.ringagent.app
 
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -23,6 +26,9 @@ enum class DeviceStatusField(val key: String, val label: String, val group: Stri
     NETWORK("network", "网络类型", "网络与屏幕", "只区分 Wi‑Fi、移动网络等大类，不读取 Wi‑Fi 名称、IP 或流量记录。"),
     SCREEN_ON("screen_on", "屏幕是否点亮", "网络与屏幕", "只判断屏幕亮着还是熄屏，不读取屏幕上的内容。"),
     DEVICE_LOCKED("device_locked", "是否处于锁屏", "网络与屏幕", "只判断锁屏状态，不读取锁屏密码、图案或生物识别信息。"),
+    RINGER_MODE("ringer_mode", "响铃与勿扰模式", "场景与音频", "只区分响铃、震动、静音或勿扰状态，帮助 Muse 判断此刻是否适合出声提醒，不读取勿扰白名单联系人。"),
+    AUDIO_OUTPUT("audio_output", "蓝牙耳机与音频出口", "场景与音频", "只判断是否连接蓝牙音频或有线耳机，不读取蓝牙设备名称、型号或 MAC 地址。"),
+    MEDIA_PLAYING("media_playing", "媒体是否正在播放", "场景与音频", "只判断当前是否有音乐或视频正在播放，不读取歌名、视频标题或正在使用的应用名称。"),
     MODEL("model", "手机型号", "设备信息", "读取系统公开的设备型号名称，用来判断你使用的是什么机型。"),
     ANDROID_VERSION("android_version", "Android 版本", "设备信息", "读取系统版本号，方便判断某些功能是否可用。"),
     NOTIF_FORWARDING_ENABLED("notif_forwarding_enabled", "通知转发总开关状态", "Nexus 统计", "只告诉 Muse 通知转发是否开启，不包含任何通知或短信内容。"),
@@ -121,7 +127,52 @@ object DeviceStatusPermissions {
             result[DeviceStatusField.NOTIF_FORWARDED_TOTAL] = stats.first
             result[DeviceStatusField.OTP_BLOCKED_TOTAL] = stats.second
         }
+        runCatching {
+            val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            result[DeviceStatusField.RINGER_MODE] = classifyRingerMode(
+                interruptionFilter = nm.currentInterruptionFilter,
+                ringerMode = am.ringerMode,
+            )
+            val outputTypes = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+            result[DeviceStatusField.AUDIO_OUTPUT] = classifyAudioOutput(outputTypes)
+            result[DeviceStatusField.MEDIA_PLAYING] = am.isMusicActive
+        }
         return result
+    }
+
+    /** 纯分类逻辑：综合勿扰模式与铃声模式，返回中立中文标签（便于 JVM 单测）。 */
+    internal fun classifyRingerMode(interruptionFilter: Int, ringerMode: Int): String {
+        val isDnd = interruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY ||
+            interruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE ||
+            interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALARMS
+        if (isDnd) return "勿扰"
+        return when (ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "静音"
+            AudioManager.RINGER_MODE_VIBRATE -> "震动"
+            else -> "响铃"
+        }
+    }
+
+    /** 纯分类逻辑：从输出设备类型集合中识别蓝牙音频 / 有线耳机 / 扬声器，不暴露设备名或地址。 */
+    internal fun classifyAudioOutput(deviceTypes: Collection<Int>): String {
+        val bluetoothTypes = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_HEARING_AID,
+        )
+        val wiredTypes = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+        return when {
+            deviceTypes.any { it in bluetoothTypes } -> "蓝牙音频"
+            deviceTypes.any { it in wiredTypes } -> "有线耳机"
+            else -> "扬声器"
+        }
     }
 
     /** 供 nexus.status 使用的授权过滤结果。未授权字段完全省略，不会写成 0 或 false。 */
@@ -144,6 +195,38 @@ object DeviceStatusPermissions {
         val out = JSONObject()
         filteredEntries(allowedNow, raw).forEach { (field, value) -> out.put(field.key, value) }
         return out
+    }
+
+    private const val STATUS_PREFIX_START = "[手机状态（由 Nexus 在本机附带）："
+
+    /** 将 Nexus 自动附带的手机状态前缀与用户原始正文拆分，便于气泡干净展示及历史认领匹配。 */
+    data class SplitStatusPrefixedMessage(
+        val statusSummary: String?,
+        val body: String,
+    )
+
+    /**
+     * 拆分由 [composeStatusPrefix] 生成的本机状态前缀。
+     * 仅匹配精确的 Nexus 前缀头且后面确实跟着正文，普通消息或用户手写的其他方括号文本保持原样。
+     */
+    fun splitStatusPrefix(raw: String): SplitStatusPrefixedMessage {
+        if (!raw.startsWith(STATUS_PREFIX_START)) {
+            return SplitStatusPrefixedMessage(statusSummary = null, body = raw)
+        }
+        val newlineIdx = raw.indexOf('\n')
+        if (newlineIdx <= STATUS_PREFIX_START.length) {
+            return SplitStatusPrefixedMessage(statusSummary = null, body = raw)
+        }
+        val headerLine = raw.substring(0, newlineIdx).trimEnd('\r', ' ')
+        if (!headerLine.endsWith("]")) {
+            return SplitStatusPrefixedMessage(statusSummary = null, body = raw)
+        }
+        val summary = headerLine.substring(STATUS_PREFIX_START.length, headerLine.length - 1).trim()
+        val body = raw.substring(newlineIdx + 1)
+        if (summary.isEmpty() || body.isBlank()) {
+            return SplitStatusPrefixedMessage(statusSummary = null, body = raw)
+        }
+        return SplitStatusPrefixedMessage(statusSummary = summary, body = body)
     }
 
     /**
@@ -171,6 +254,9 @@ object DeviceStatusPermissions {
         val canScreen = DeviceStatusField.SCREEN_ON in allowedNow && raw[DeviceStatusField.SCREEN_ON] != null
         val canLock = DeviceStatusField.DEVICE_LOCKED in allowedNow && raw[DeviceStatusField.DEVICE_LOCKED] != null
         val canNetwork = DeviceStatusField.NETWORK in allowedNow && raw[DeviceStatusField.NETWORK] != null
+        val canRinger = DeviceStatusField.RINGER_MODE in allowedNow && raw[DeviceStatusField.RINGER_MODE] != null
+        val canAudioOut = DeviceStatusField.AUDIO_OUTPUT in allowedNow && raw[DeviceStatusField.AUDIO_OUTPUT] != null
+        val canMedia = DeviceStatusField.MEDIA_PLAYING in allowedNow && raw[DeviceStatusField.MEDIA_PLAYING] != null
         val parts = mutableListOf<String>()
         if (canBattery) {
             val chargePart = if (canCharging) {
@@ -196,7 +282,10 @@ object DeviceStatusPermissions {
             if (s.isNotEmpty()) parts += s
         }
         if (canNetwork) parts += "网络 ${raw[DeviceStatusField.NETWORK]}"
+        if (canRinger) parts += "${raw[DeviceStatusField.RINGER_MODE]}模式"
+        if (canAudioOut) parts += "音频出口：${raw[DeviceStatusField.AUDIO_OUTPUT]}"
+        if (canMedia) parts += if (raw[DeviceStatusField.MEDIA_PLAYING] == true) "媒体播放中" else "当前无媒体播放"
         if (parts.isEmpty()) return message
-        return "[手机状态（由 Nexus 在本机附带）：${parts.joinToString("；")}]\n$message"
+        return "${STATUS_PREFIX_START}${parts.joinToString("；")}]\n$message"
     }
 }

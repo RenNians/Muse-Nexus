@@ -56,7 +56,8 @@ data class ChatInboundAudio(
 object MuseChatPresentation {
     private val widgetMarker = Regex("""\[\[hatch_widget:([^\]]+)\]\]""")
     private val safeRemotePath = Regex("""^workspace/[A-Za-z0-9_./-]+$""")
-    private val userImageMarker = Regex("""\[image:image/[A-Za-z0-9.+-]+\s+(?:sandbox://)?([^\]\s]+)]""")
+    private val mediaLibraryImagePath = Regex("""^workspace/user/media_library/image/[A-Za-z0-9_./-]+$""")
+    private val userImageMarker = Regex("""\[image:(image/[A-Za-z0-9.+-]+)\s+(?:sandbox://)?([^\]\s]+)]""")
     private val supportedAudioMimes = setOf(
         "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave",
         "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac", "audio/ogg",
@@ -82,20 +83,53 @@ object MuseChatPresentation {
         return stripWidgetMarkers(raw)
     }
 
+    private val genericAudioCaptions = setOf(
+        "voice message",
+        "audio message",
+        "语音消息",
+        "语音留言",
+        "语音气泡",
+    )
+
+    private fun normalizeAudioCaption(raw: String): String = raw
+        .trim()
+        .trimEnd('.', '…', '。')
+        .replace(Regex("""\s+"""), " ")
+        .lowercase()
+
+    /**
+     * 音频资源的 label 是可选的。官方对没有专门标题的语音会填 “Voice message”，
+     * 这类通用占位只重复控件类型，不作为气泡文案展示；有意义的标题原样保留。
+     */
+    fun visibleAudioLabel(audio: ChatInboundAudio): String? {
+        val label = audio.label?.trim().orEmpty()
+        return label.takeIf { it.isNotEmpty() && normalizeAudioCaption(it) !in genericAudioCaptions }
+    }
+
+    /**
+     * 官方语音消息常把同一个 label（例如 “Voice message”）同时放进正文和音频资源。
+     * 外层气泡不再重复该名称或通用占位；真正独立的说明文字仍保留。
+     */
+    fun visibleAssistantCaption(raw: String, audios: List<ChatInboundAudio>): String {
+        val text = raw.trim()
+        if (text.isEmpty() || audios.isEmpty()) return text
+        val normalized = normalizeAudioCaption(text)
+        val labels = audios.mapNotNull { audio ->
+            audio.label?.takeIf { it.isNotBlank() }?.let(::normalizeAudioCaption)
+        }
+        return if (normalized in genericAudioCaptions || normalized in labels) "" else text
+    }
+
     /**
      * 取官方用户消息的可展示正文。用户附图在官方文本里以 `[image:类型 工作区路径]` 占位，
      * 只清理确实能对应该消息图片附件的标记；普通文字里手写的相似内容保持原样。
      */
     fun userText(row: JSONObject): String {
-        val payload = row.optJSONObject("payload") ?: row
-        val raw = row.optString("display_text", "")
-            .ifBlank { payload.optString("display_text", "").orEmpty() }
-            .ifBlank { row.optString("content", "") }
-            .ifBlank { payload.optString("content", "").orEmpty() }
+        val raw = rawUserText(row)
         val remotePaths = parseUserImages(row).mapTo(HashSet()) { it.remotePath }
         if (raw.isBlank() || remotePaths.isEmpty()) return raw.trim()
         return userImageMarker.replace(raw) { match ->
-            val path = match.groupValues[1].removePrefix("sandbox://")
+            val path = match.groupValues[2].removePrefix("sandbox://")
             if (path in remotePaths) "" else match.value
         }
             .replace(Regex("""[ \t]+\n"""), "\n")
@@ -103,9 +137,51 @@ object MuseChatPresentation {
             .trim()
     }
 
+    /** 提取正文里符合官方工作区图片路径白名单的文件名集合，用于实时回显认领本机刚发出的图片气泡。 */
+    fun extractWorkspaceImageFileNames(raw: String): Set<String> {
+        if (!raw.contains("[image:")) return emptySet()
+        val names = LinkedHashSet<String>()
+        for (match in userImageMarker.findAll(raw)) {
+            val path = match.groupValues[2].removePrefix("sandbox://")
+            if (isSafeMediaLibraryImagePath(path)) {
+                val fileName = path.substringAfterLast('/')
+                if (fileName.isNotBlank()) names += fileName
+            }
+        }
+        return names
+    }
+
+    /** 清理正文里符合官方工作区图片路径白名单的 `[image:...]` 占位标记，避免原始路径泄露到展示或比对中。 */
+    fun stripEmbeddedWorkspaceImageMarkers(raw: String): String {
+        if (!raw.contains("[image:")) return raw.trim()
+        return userImageMarker.replace(raw) { match ->
+            val path = match.groupValues[2].removePrefix("sandbox://")
+            if (isSafeMediaLibraryImagePath(path)) "" else match.value
+        }
+            .replace(Regex("""[ \t]+\n"""), "\n")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    private fun rawUserText(row: JSONObject): String {
+        val payload = row.optJSONObject("payload") ?: row
+        return row.optString("display_text", "")
+            .ifBlank { payload.optString("display_text", "").orEmpty() }
+            .ifBlank { row.optString("content", "") }
+            .ifBlank { payload.optString("content", "").orEmpty() }
+    }
+
+    private fun isSafeMediaLibraryImagePath(path: String): Boolean =
+        mediaLibraryImagePath.matches(path) && !path.contains("..") && !path.contains("//")
+
     /**
-     * 解析官方用户消息携带的图片附件。附件清单是首选来源，部分网关变体只在 parts 里
-     * 返回 file_ref；两者都沿用与助手图片相同的路径与 MIME 白名单，并生成稳定的本地 ID。
+     * 解析官方用户消息携带的图片附件。
+     *
+     * 优先来源依次为：
+     * 1. `metadata.attachments`；
+     * 2. `metadata.parts` 中的 `file_ref`；
+     * 3. 实时流 `message.user` 回显偶尔尚未下发 `metadata` 时，安全兜底解析正文中严格符合
+     *    `workspace/user/media_library/image/...` 白名单的官方占位标记，防止生成重复纯文字气泡。
      */
     fun parseUserImages(row: JSONObject): List<ChatInboundImage> {
         val payload = row.optJSONObject("payload") ?: row
@@ -118,12 +194,30 @@ object MuseChatPresentation {
                 appendUserImage(item, result)
             }
         }
-        if (result.isEmpty()) {
-            val parts = parseArray(metadata.opt("parts"))
-            if (parts != null) {
-                for (i in 0 until parts.length()) {
-                    val part = asObject(parts.opt(i)) ?: continue
-                    if (part.optString("type") == "file_ref") appendUserImage(part, result)
+        val parts = parseArray(metadata.opt("parts"))
+        if (result.isEmpty() && parts != null) {
+            for (i in 0 until parts.length()) {
+                val part = asObject(parts.opt(i)) ?: continue
+                if (part.optString("type") == "file_ref") appendUserImage(part, result)
+            }
+        }
+        // 当网关实时事件尚未携带 metadata.attachments / parts 时，兜底识别正文内的官方工作区图片占位符。
+        val hasExplicitAttachments = (attachments != null && attachments.length() > 0) ||
+            (parts != null && parts.length() > 0)
+        if (result.isEmpty() && !hasExplicitAttachments) {
+            val raw = rawUserText(row)
+            if (raw.contains("[image:")) {
+                for (match in userImageMarker.findAll(raw)) {
+                    val mime = match.groupValues[1]
+                    val path = match.groupValues[2].removePrefix("sandbox://")
+                    if (!isSafeMediaLibraryImagePath(path)) continue
+                    val id = "file:$path"
+                    if (result.any { it.id == id }) continue
+                    result += ChatInboundImage(
+                        id = id,
+                        remotePath = path,
+                        mimeType = mime,
+                    )
                 }
             }
         }
@@ -159,15 +253,41 @@ object MuseChatPresentation {
         return visibility.isBlank() || visibility == "public"
     }
 
-    fun eventTimestampMs(row: JSONObject, payload: JSONObject? = row.optJSONObject("payload")): Long {
-        val candidates = listOf(
-            payload?.optLong("display_text_updated_at_ms", 0L) ?: 0L,
-            row.optLong("display_text_updated_at_ms", 0L),
+    /** 解析事件权威时间戳（毫秒）；缺少有效字段时返回 null，避免把历史事件误标为当前时间。 */
+    fun eventTimestampMsOrNull(row: JSONObject, payload: JSONObject? = row.optJSONObject("payload")): Long? {
+        val numericCandidates = listOf(
             row.optLong("occurred_at_ms", 0L),
             payload?.optLong("occurred_at_ms", 0L) ?: 0L,
+            row.optLong("created_at_ms", 0L),
+            payload?.optLong("created_at_ms", 0L) ?: 0L,
+            row.optLong("timestamp_ms", 0L),
+            payload?.optLong("timestamp_ms", 0L) ?: 0L,
+            payload?.optLong("display_text_updated_at_ms", 0L) ?: 0L,
+            row.optLong("display_text_updated_at_ms", 0L),
         )
-        return candidates.firstOrNull { it > 0L } ?: System.currentTimeMillis()
+        numericCandidates.firstOrNull { it > 0L }?.let { raw ->
+            // 兼容 10 位秒级时间戳与 13 位毫秒级时间戳。
+            return if (raw < 10_000_000_000L) raw * 1_000L else raw
+        }
+        val isoCandidates = listOf(
+            row.optString("occurred_at", ""),
+            payload?.optString("occurred_at", "").orEmpty(),
+            row.optString("created_at", ""),
+            payload?.optString("created_at", "").orEmpty(),
+            row.optString("timestamp", ""),
+            payload?.optString("timestamp", "").orEmpty(),
+        )
+        for (raw in isoCandidates) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val parsed = runCatching { java.time.Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+            if (parsed != null && parsed > 0L) return parsed
+        }
+        return null
     }
+
+    fun eventTimestampMs(row: JSONObject, payload: JSONObject? = row.optJSONObject("payload")): Long =
+        eventTimestampMsOrNull(row, payload) ?: System.currentTimeMillis()
 
     fun parseOptionWidgets(row: JSONObject): List<ChatOptionWidget> {
         val payload = row.optJSONObject("payload") ?: row
@@ -212,6 +332,64 @@ object MuseChatPresentation {
             )
         }
         return result
+    }
+
+    /**
+     * 解析官方聊天流里的文件展示事件（delta.presentation / message.presentation 且 kind=file）。
+     * 只接受工作区内的合法相对路径，拒绝路径穿越与 missing=true；返回标准 ChatInboundFile 供总账本与气泡展示。
+     */
+    fun parseInboundFile(row: JSONObject): ChatInboundFile? {
+        val payload = row.optJSONObject("payload") ?: row
+        val kind = payload.optString("kind", "").lowercase()
+        if (kind !in setOf("file", "document", "attachment")) return null
+        val data = asObject(payload.opt("data")) ?: JSONObject()
+        val fileObj = asObject(data.opt("file"))
+            ?: asObject(payload.opt("file"))
+            ?: parseArray(data.opt("files"))?.optJSONObject(0)
+            ?: return null
+        if (fileObj.optBoolean("missing", false)) return null
+        val rawPath = listOf("path", "remote_path", "file_path", "sandbox_path")
+            .map { fileObj.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() }
+            ?.removePrefix("sandbox://")
+            ?: return null
+        if (!safeRemotePath.matches(rawPath) || rawPath.contains("..") || rawPath.contains("//")) return null
+
+        val ts = eventTimestampMsOrNull(row, payload) ?: System.currentTimeMillis()
+        val rawName = listOf("file_name", "filename", "name")
+            .map { fileObj.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() }
+            ?: rawPath.substringAfterLast('/')
+        val safeName = InboundFilePolicy.sanitizeFileName(rawName, ts)
+        val rawMime = listOf("mime", "mime_type", "content_type")
+            .map { fileObj.optString(it, "").trim().substringBefore(';') }
+            .firstOrNull { it.isNotBlank() }
+            ?: "application/octet-stream"
+        val sizeBytes = firstPositiveLong(fileObj, "byte_len", "bytes_len", "size_bytes", "size", "bytes")
+            .takeIf { it > 0L }
+        val label = listOf("label", "title", "caption")
+            .map { fileObj.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() && it != safeName }
+        val rawStableId = row.optString("message_id", "").ifBlank {
+            payload.optString("message_id", "")
+        }.ifBlank {
+            payload.optString("id", "")
+        }.ifBlank {
+            rawPath
+        }
+        val stableId = ChatHistoryMerger.canonicalCloudMessageId(rawStableId) ?: rawStableId
+        return ChatInboundFile(
+            transferId = "ws_$stableId",
+            batchId = "ws_$stableId",
+            fileName = safeName,
+            mimeType = rawMime,
+            sizeBytes = sizeBytes,
+            status = InboundFileStatus.AWAITING_CONFIRMATION,
+            statusDetail = "点击下载到本地并打开",
+            caption = label,
+            remoteWorkspacePath = rawPath,
+            updatedAtMs = ts,
+        )
     }
 
     /** 解析图片展示事件；只接受工作区内的图片路径，拒绝路径穿越与未知协议。 */

@@ -19,6 +19,21 @@ class MuseToolCatalogTest {
             "nexus.open_app",
             "nexus.set_clipboard",
             "nexus.send_file",
+            "sound.play",
+            "nexus.vibrate",
+            "nexus.set_timer",
+            "nexus.flashlight",
+            "nexus.media_control",
+            "nexus.set_volume",
+            "nexus.create_event",
+            "nexus.open_url",
+            "nexus.navigate",
+            "nexus.ui_inspect",
+            "nexus.ui_tap",
+            "nexus.ui_swipe",
+            "nexus.ui_input",
+            "nexus.ui_key",
+            "nexus.ui_screenshot",
         )
         assertEquals(expectedOrder, MuseToolCatalog.tools.map { it.id })
         assertEquals(expectedOrder.size, MuseToolCatalog.tools.map { it.id }.toSet().size)
@@ -37,6 +52,10 @@ class MuseToolCatalogTest {
             assertTrue("${tool.id} 参数说明不完整", tool.parameters.all { it.name.isNotBlank() && it.description.isNotBlank() })
             assertTrue("${tool.id} SDK 描述为空", tool.sdkDescription.isNotBlank())
             assertFalse("${tool.id} SDK 描述不能换行", tool.sdkDescription.contains('\n'))
+            assertTrue(
+                "${tool.id} SDK 描述超过官方 300 字节上限",
+                tool.sdkDescription.toByteArray(Charsets.UTF_8).size <= 300,
+            )
             // 自动生成的“我的提示词”末尾仍引用同一份真实工具目录。
             val sheet = MuseToolCatalog.promptCheatSheet()
             assertTrue("提示词速查缺少 ${tool.id}", sheet.contains(tool.id))
@@ -49,7 +68,7 @@ class MuseToolCatalogTest {
         // 状态工具本身不接收参数：它总是只返回用户已授权的字段，授权开关在 App 内单独管理。
         assertTrue(status.parameters.isEmpty())
         assertTrue(status.summary.contains("已授权"))
-        assertEquals(10, DeviceStatusField.entries.size)
+        assertEquals(13, DeviceStatusField.entries.size)
     }
 
     @Test

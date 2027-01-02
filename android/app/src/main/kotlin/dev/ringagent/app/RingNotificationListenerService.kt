@@ -2,12 +2,17 @@ package dev.ringagent.app
 
 import android.app.Notification
 import android.app.Person
+import android.content.ComponentName
+import android.content.Context
 import android.os.Bundle
 import android.os.Build
 import android.os.Process
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -15,8 +20,9 @@ import java.util.concurrent.RejectedExecutionException
 /**
  * Nexus 通知与短信转发服务。
  *
- * 处理顺序：排除自身/常驻通知与群组汇总 → 按用户授权的应用决定是否处理 → 解析最新消息
- * → 本地隐私过滤 → 转发。验证码拦截先于任何转发，被拦截的正文不离开设备。
+ * 处理顺序：排除自身通知 → 记录应用与通道活跃 → 总开关与应用/通道授权判断 → 系统噪音剥离
+ * → 智能群组汇总与多字段正文解析 → 本地隐私脱敏/验证码拦截 → 7 类内容筛选 → 事件去重 → 串行转发。
+ * 所有环节都会写入固定上限 50 条的内存环形诊断表，未授权或敏感拦截通知绝不留存正文。
  */
 class RingNotificationListenerService : NotificationListenerService() {
 
@@ -32,10 +38,14 @@ class RingNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         connectedInstance = this
+        _isConnected.value = true
     }
 
     override fun onListenerDisconnected() {
-        if (connectedInstance === this) connectedInstance = null
+        if (connectedInstance === this) {
+            connectedInstance = null
+            _isConnected.value = false
+        }
         super.onListenerDisconnected()
     }
 
@@ -49,35 +59,125 @@ class RingNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
-        if (connectedInstance === this) connectedInstance = null
+        if (connectedInstance === this) {
+            connectedInstance = null
+            _isConnected.value = false
+        }
         worker.shutdownNow()
         super.onDestroy()
     }
 
     private fun handleNotificationPosted(sbn: StatusBarNotification) {
         val pkg = sbn.packageName ?: return
-        if (pkg == packageName || sbn.isOngoing) return
+        if (pkg == packageName) return
         val notification = sbn.notification ?: return
         val channelId = notification.channelId
-        // 只记通道号，不读取或保存正文；放在授权判断之前，未开启的应用也能逐步补全真实通道。
-        NotificationForwardingStore.recordObservedChannel(this, pkg, channelId)
-        // 先判断应用授权，未授权的第三方通知不解析内容、不占用去重指纹。
-        if (!NotificationForwardingStore.isForwardAllowed(this, pkg)) return
+
+        // 即使尚未开启应用转发，也记录应用包名与通道号（不读正文），
+        // 方便用户在「应用管理」的「近期收到」中快速定位并授权。
+        if (!sbn.isOngoing) {
+            NotificationForwardingStore.recordObservedActivity(this, pkg, channelId)
+        } else {
+            NotificationForwardingStore.recordObservedChannel(this, pkg, channelId)
+        }
+
+        // 总开关关闭时保持安静，不解析正文也不刷诊断列表。
+        if (!NotificationForwardingStore.isEnabled(this)) return
+
+        val appLabel = resolveAppLabel(pkg)
+        if (!NotificationForwardingStore.isAppEnabled(this, pkg)) {
+            // 未授权应用的常驻后台/播放控制条不刷屏诊断表，其余普通通知记录一条不含正文的诊断以支持一键开启。
+            if (!sbn.isOngoing) {
+                NotificationDiagnosticsStore.record(
+                    packageName = pkg,
+                    appLabel = appLabel,
+                    channelId = channelId,
+                    contentType = null,
+                    outcome = NotificationDiagnosticOutcome.BLOCKED,
+                    blockKind = NotificationDiagnosticBlockKind.APP_NOT_ALLOWED,
+                    reason = "应用未开启转发",
+                )
+            }
+            return
+        }
+
         if (!NotificationForwardingStore.isChannelAllowed(this, pkg, channelId)) {
+            NotificationDiagnosticsStore.record(
+                packageName = pkg,
+                appLabel = appLabel,
+                channelId = channelId,
+                contentType = null,
+                outcome = NotificationDiagnosticOutcome.BLOCKED,
+                blockKind = NotificationDiagnosticBlockKind.CHANNEL_DISABLED,
+                reason = "该通知通道已手动关闭（${channelId ?: "默认"}）",
+            )
             Log.i(TAG, "Skipped notification by user channel from $pkg")
             return
         }
-        val extras = notification.extras ?: return
 
-        val parsed = parseNotification(notification, extras) ?: return
+        val extras = notification.extras ?: Bundle.EMPTY
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val rawBody = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+
+        val noiseReason = NotificationNoiseFilter.detectNoise(
+            NotificationNoiseSignal(
+                isOngoing = sbn.isOngoing,
+                category = notification.category,
+                template = extras.getString(Notification.EXTRA_TEMPLATE),
+                hasMediaSession = extras.containsKey(Notification.EXTRA_MEDIA_SESSION),
+                progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0),
+                progressIndeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false),
+                channelId = channelId,
+                title = rawTitle,
+                body = rawBody,
+            )
+        )
+        if (noiseReason != null) {
+            NotificationDiagnosticsStore.record(
+                packageName = pkg,
+                appLabel = appLabel,
+                channelId = channelId,
+                contentType = null,
+                outcome = NotificationDiagnosticOutcome.BLOCKED,
+                blockKind = NotificationDiagnosticBlockKind.NOISE_FILTERED,
+                reason = noiseReason,
+            )
+            return
+        }
+
+        val parseOutcome = parseNotification(sbn, notification, extras, appLabel)
+        val parsed = when (parseOutcome) {
+            is NotificationMessageParser.ParseOutcome.Parsed -> parseOutcome.notification
+            is NotificationMessageParser.ParseOutcome.Skipped -> {
+                NotificationDiagnosticsStore.record(
+                    packageName = pkg,
+                    appLabel = appLabel,
+                    channelId = channelId,
+                    contentType = null,
+                    outcome = NotificationDiagnosticOutcome.BLOCKED,
+                    blockKind = NotificationDiagnosticBlockKind.PARSE_EMPTY,
+                    reason = parseOutcome.reason,
+                )
+                return
+            }
+        }
 
         when (val decision = PrivacyRedactor.inspect(parsed.sender, parsed.body)) {
             is PrivacyRedactor.Decision.Block -> {
                 NotificationForwardingStore.recordBlocked(this)
+                NotificationDiagnosticsStore.record(
+                    packageName = pkg,
+                    appLabel = appLabel,
+                    channelId = channelId,
+                    contentType = null,
+                    outcome = NotificationDiagnosticOutcome.BLOCKED,
+                    blockKind = NotificationDiagnosticBlockKind.PRIVACY_REDACTED,
+                    reason = decision.reason,
+                )
                 Log.i(TAG, "Blocked sensitive notification from $pkg (${decision.reason})")
             }
             is PrivacyRedactor.Decision.Allow -> {
-                val appLabel = resolveAppLabel(pkg)
                 val contentType = NotificationContentClassifier.classify(
                     NotificationSignal(
                         packageName = pkg,
@@ -92,6 +192,16 @@ class RingNotificationListenerService : NotificationListenerService() {
                 )
                 // 隐私拦截永远先执行；这里只做用户主动选择的类型过滤，被过滤的通知不计数、不进入去重表。
                 if (!NotificationForwardingStore.isTypeAllowed(this, contentType)) {
+                    NotificationDiagnosticsStore.record(
+                        packageName = pkg,
+                        appLabel = appLabel,
+                        channelId = channelId,
+                        contentType = contentType,
+                        outcome = NotificationDiagnosticOutcome.BLOCKED,
+                        blockKind = NotificationDiagnosticBlockKind.TYPE_DISABLED,
+                        reason = "已关闭「${contentType.label}」类型",
+                        sanitizedPreview = decision.sanitizedText,
+                    )
                     Log.i(TAG, "Skipped notification by user content type=${contentType.key} from $pkg channel=$channelId")
                     return
                 }
@@ -106,7 +216,19 @@ class RingNotificationListenerService : NotificationListenerService() {
                     body = parsed.body,
                 )
                 val prev = recentFingerprints[fingerprint]
-                if (prev != null && now - prev < NotificationForwardPolicy.DUPLICATE_WINDOW_MS) return
+                if (prev != null && now - prev < NotificationForwardPolicy.DUPLICATE_WINDOW_MS) {
+                    NotificationDiagnosticsStore.record(
+                        packageName = pkg,
+                        appLabel = appLabel,
+                        channelId = channelId,
+                        contentType = contentType,
+                        outcome = NotificationDiagnosticOutcome.BLOCKED,
+                        blockKind = NotificationDiagnosticBlockKind.DUPLICATE_WINDOW,
+                        reason = "60 秒内重复回调，已自动去重",
+                        sanitizedPreview = decision.sanitizedText,
+                    )
+                    return
+                }
                 recentFingerprints[fingerprint] = now
                 if (recentFingerprints.size > NotificationForwardPolicy.MAX_TRACKED_EVENTS) {
                     recentFingerprints.entries.removeIf { now - it.value > NotificationForwardPolicy.CLEANUP_AFTER_MS }
@@ -123,27 +245,55 @@ class RingNotificationListenerService : NotificationListenerService() {
                         durationMs = 4_500L,
                     )
                 }
-                MuseGadgetController.getInstance(this).forwardNotificationToMuse(message) { ok ->
+                MuseGadgetController.getInstance(this).forwardNotificationToMuse(message) { ok, errorReason ->
                     if (ok) {
                         NotificationForwardingStore.recordSent(this)
+                        NotificationDiagnosticsStore.record(
+                            packageName = pkg,
+                            appLabel = appLabel,
+                            channelId = channelId,
+                            contentType = contentType,
+                            outcome = NotificationDiagnosticOutcome.FORWARDED,
+                            blockKind = NotificationDiagnosticBlockKind.NONE,
+                            reason = "已送达云端 Muse 通道",
+                            sanitizedPreview = decision.sanitizedText,
+                        )
                     } else {
                         // 提交失败时释放指纹并计入失败统计，允许同一条提醒稍后重试。
                         recentFingerprints.remove(fingerprint)
                         NotificationForwardingStore.recordFailed(this)
-                        Log.w(TAG, "Notification was not accepted by Muse channel from $pkg")
+                        NotificationDiagnosticsStore.record(
+                            packageName = pkg,
+                            appLabel = appLabel,
+                            channelId = channelId,
+                            contentType = contentType,
+                            outcome = NotificationDiagnosticOutcome.FAILED,
+                            blockKind = NotificationDiagnosticBlockKind.SEND_ERROR,
+                            reason = errorReason ?: "云端通道暂不可用",
+                            sanitizedPreview = decision.sanitizedText,
+                        )
+                        Log.w(TAG, "Notification was not accepted by Muse channel from $pkg: $errorReason")
                     }
                 }
             }
         }
     }
 
-    private fun parseNotification(notification: Notification, extras: Bundle): ParsedNotification? {
+    private fun parseNotification(
+        sbn: StatusBarNotification,
+        notification: Notification,
+        extras: Bundle,
+        appLabel: String,
+    ): NotificationMessageParser.ParseOutcome {
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0 ||
             extras.getBoolean("android.isGroupSummary", false)
+        val hasActiveSiblingContent = if (isGroupSummary) hasActiveSiblingWithContent(sbn) else false
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+        val tickerText = notification.tickerText?.toString()
         val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.map { it?.toString().orEmpty() }.orEmpty()
 
         // MessagingStyle 的消息记录可能包含整段对话，仅抽取元数据交给纯逻辑解析器取最新一条。
@@ -163,7 +313,7 @@ class RingNotificationListenerService : NotificationListenerService() {
                 messages += NotificationMessageParser.MessageItem(sender, messageText, timestamp)
             }
         }
-        return NotificationMessageParser.parse(
+        return NotificationMessageParser.parseWithReason(
             title = title,
             conversationTitle = conversationTitle,
             textLines = lines,
@@ -171,7 +321,36 @@ class RingNotificationListenerService : NotificationListenerService() {
             text = text,
             messages = messages,
             isGroupSummary = isGroupSummary,
+            hasActiveSiblingContent = hasActiveSiblingContent,
+            subText = subText,
+            tickerText = tickerText,
+            appLabel = appLabel,
         )
+    }
+
+    /**
+     * 判断当前群组汇总通知之外，通知栏里是否已有同应用、同分组键且带正文的独立子通知。
+     * 仅在确有独立子通知时才跳过汇总外壳，避免漏转只发单条汇总通知的第三方/厂商推送。
+     */
+    private fun hasActiveSiblingWithContent(summarySbn: StatusBarNotification): Boolean {
+        val groupKey = summarySbn.groupKey?.takeIf { it.isNotBlank() } ?: return false
+        val pkg = summarySbn.packageName ?: return false
+        val actives = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
+        return actives.any { other ->
+            if (other.key == summarySbn.key || other.packageName != pkg || other.groupKey != groupKey) {
+                return@any false
+            }
+            val n = other.notification ?: return@any false
+            val otherExtras = n.extras ?: Bundle.EMPTY
+            val otherIsSummary = (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0 ||
+                otherExtras.getBoolean("android.isGroupSummary", false)
+            if (otherIsSummary) return@any false
+            !otherExtras.getCharSequence(Notification.EXTRA_BIG_TEXT).isNullOrBlank() ||
+                !otherExtras.getCharSequence(Notification.EXTRA_TEXT).isNullOrBlank() ||
+                !otherExtras.getCharSequence(Notification.EXTRA_SUB_TEXT).isNullOrBlank() ||
+                !otherExtras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES).isNullOrEmpty() ||
+                !otherExtras.getParcelableArray(Notification.EXTRA_MESSAGES).isNullOrEmpty()
+        }
     }
 
     private fun resolveAppLabel(pkg: String): String {
@@ -188,6 +367,21 @@ class RingNotificationListenerService : NotificationListenerService() {
 
         @Volatile
         private var connectedInstance: RingNotificationListenerService? = null
+
+        private val _isConnected = MutableStateFlow(false)
+        /** 监听服务是否与系统 NotificationManagerService 处于活跃绑定态。 */
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        /** 在已获得通知使用权但系统回收/断开监听服务时，请求系统重新绑定监听服务。 */
+        fun requestRebindSafe(context: Context): Boolean {
+            return runCatching {
+                val cn = ComponentName(context.applicationContext, RingNotificationListenerService::class.java)
+                requestRebind(cn)
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "requestRebind failed: ${err.javaClass.simpleName}: ${err.message}")
+            }.getOrDefault(false)
+        }
 
         /**
          * 查询指定应用在系统中登记的通知通道。必须在 IO 线程调用；部分厂商系统可能返回空列表或拒绝访问，

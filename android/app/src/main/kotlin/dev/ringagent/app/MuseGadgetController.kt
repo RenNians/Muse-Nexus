@@ -5,6 +5,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -25,6 +28,7 @@ import jp.nuits.muse.protocol.LiveReplies
 import jp.nuits.muse.protocol.MuseApi
 import jp.nuits.muse.protocol.NoiseHeader
 import jp.nuits.muse.protocol.Parameter
+import jp.nuits.muse.protocol.RealtimeCall
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.ResponseSizeException
 import jp.nuits.muse.protocol.ServerHosts
@@ -38,6 +42,8 @@ import jp.nuits.muse.protocol.sendVoice
 import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.protocol.subscribeChat
 import jp.nuits.muse.protocol.withCallSession
+import jp.nuits.muse.rtc.RealtimeVideoCall
+import jp.nuits.muse.rtc.VideoCallEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,11 +53,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -76,6 +88,12 @@ data class MuseSdkUiState(
     val museName: String? = null,
     val isVoiceCallActive: Boolean = false,
     val lastCallNote: String = "",
+    val toolSyncStatus: MuseToolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE,
+    val lastToolSyncTimeLabel: String = "",
+    val wakePhase: WakePhase = WakePhase.IDLE,
+    val wakeStatusMessage: String = "",
+    val wakeChipLabel: String? = null,
+    val wakeCooldownSeconds: Int = 0,
 )
 
 /**
@@ -220,6 +238,8 @@ class MuseGadgetController private constructor(context: Context) {
     private val store = GadgetStateStore(File(appContext.noBackupFilesDir, "muse"))
     private val butlerSkills = ButlerSkillExecutor(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // 通知转发专用串行互斥锁：防止多条通知在瞬间并发握手多个短连接造成顺序错乱或通道竞争。
+    private val notifForwardMutex = Mutex()
 
     private val _uiState = MutableStateFlow(buildInitialState())
     val uiState: StateFlow<MuseSdkUiState> = _uiState.asStateFlow()
@@ -237,10 +257,75 @@ class MuseGadgetController private constructor(context: Context) {
     private var turnExpiryJob: Job? = null
 
     @Volatile
+    private var lastDisconnectReason: String? = null
+
+    /** 最近一次已知的云端 VM ID（在 Connecting/Registered 时记住，供离线唤醒与续连复用）。 */
+    @Volatile
+    private var lastKnownVmId: String? = null
+
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
+
+    @Volatile
+    private var isInWaitingBackoff: Boolean = false
+
+    @Volatile
+    private var networkCallbackRegistered: Boolean = false
+
+    @Volatile
+    private var networkReconnectJob: Job? = null
+
+    private val vmWakeController by lazy {
+        MuseVmWakeController(
+            store = store,
+            scope = scope,
+            isOnlineProvider = { isChannelOnline() },
+            lastKnownVmIdProvider = { lastKnownVmId ?: _uiState.value.connectedVmId },
+            isInWaitingBackoffProvider = { isInWaitingBackoff },
+            onWakeStateChanged = { wakeState -> applyWakeStateToUi(wakeState) },
+            onRequestGentleReconnect = { reason -> triggerGentleWakeReconnect(reason) },
+            onWakeFeedbackToIsland = { title, message, isSuccess ->
+                DynamicIslandController.showAlert(
+                    title = title,
+                    message = message,
+                    kind = if (isSuccess) dev.ringagent.app.island.IslandAlertKind.INFO else dev.ringagent.app.island.IslandAlertKind.WAKEUP,
+                    accentHex = if (isSuccess) 0xFF34D399L else 0xFFF59E0BL,
+                    actionLabel = "打开对话",
+                    sourceLabel = "云端连接",
+                    startExpanded = false,
+                    durationMs = 3_000L,
+                )
+            },
+        )
+    }
+
+    /** 当前已创建官方通道所对应的能力指纹（工具开关 + status 字段）；用于避免无意义重连。 */
+    @Volatile
+    private var activeLinkFingerprint: String? = null
+
+    /** 是否存在因实时语音通话延后、或防抖等待中的协议层工具清单同步任务。 */
+    @Volatile
+    private var pendingCapabilitySync: Boolean = false
+
+    private var capabilitySyncJob: Job? = null
+
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val handle = network.networkHandle
+            val prev = lastNetworkHandle
+            lastNetworkHandle = handle
+            // 仅在真正发生默认网络/VPN 切换（非首次注册回调，且绝不响应信号强度抖动）时才触发快速重连。
+            if (prev != -1L && prev != handle) {
+                scheduleNetworkTriggeredReconnect("network_switched")
+            }
+        }
+    }
+
+    @Volatile
     private var activeChatLink: LinkSession? = null
 
     @Volatile
-    private var activeVoiceCall: RealtimeVoiceCall? = null
+    private var activeCall: RealtimeCall? = null
     private var voiceCallJob: Job? = null
     private val voiceCallGeneration = AtomicLong(0)
     private val micMuted = AtomicBoolean(false)
@@ -254,9 +339,6 @@ class MuseGadgetController private constructor(context: Context) {
     @Volatile
     private var incomingCloudReplyHandler: ((reply: ChatReply, completed: Boolean) -> Unit)? = null
 
-    @Volatile
-    private var pendingVoiceNoteFlagUntilMs: Long = 0L
-
     /** 本次实时连接已触发过历史补齐的会话 ID，避免每条推送都重复拉取。 */
     @Volatile
     private var historySyncSessionId: String? = null
@@ -266,12 +348,170 @@ class MuseGadgetController private constructor(context: Context) {
     private val inboundAudioJobs = ConcurrentHashMap<String, Job>()
     private val widgetSelectionJobs = ConcurrentHashMap<String, Job>()
 
+    init {
+        MuseToolPermissionsStore.init(appContext)
+        DeviceStatusPermissions.init(appContext)
+        dev.ringagent.app.control.PhoneControlStore.init(appContext)
+        // 启动时立刻预读本机磁盘已缓存的 Muse 专属官方形象，确保首帧即可展示。
+        store.loadPairing()?.let { saved ->
+            MuseAvatarRepository.warmLoadCached(
+                appContext,
+                MuseAvatarRepository.buildOwnerKey(saved.nodeId, saved.preferredVmId),
+            )
+        }
+        // 把官方 Noise XX 工作区文件流式读取器注入 FileTransferManager，
+        // 使官方聊天流 delta.presentation(kind=file) 与 nexus.send_file 共用同一套总账本与下载保存能力。
+        FileTransferManager.getInstance(appContext).setWorkspaceFileFetcher { remotePath, maxBytes, output, onChunk ->
+            downloadOfficialWorkspaceFile(remotePath, maxBytes, output, onChunk)
+        }
+        observeToolCapabilityChanges()
+    }
+
+    private fun effectiveAuthorizedTools(): Set<String> {
+        val pc = dev.ringagent.app.control.PhoneControlStore.currentConfig(appContext)
+        return MuseToolPermissionPolicy.effectiveEnabledTools(
+            enabledToolIds = MuseToolPermissionsStore.currentEnabled(appContext),
+            phoneControlMasterEnabled = pc.masterEnabled && pc.riskAccepted,
+            phoneControlScreenshotEnabled = pc.screenshotEnabled,
+        )
+    }
+
+    private fun currentCapabilityFingerprint(): String {
+        val pc = dev.ringagent.app.control.PhoneControlStore.currentConfig(appContext)
+        return MuseToolPermissionPolicy.buildCapabilityFingerprint(
+            enabledToolIds = MuseToolPermissionsStore.currentEnabled(appContext),
+            authorizedStatusFields = DeviceStatusPermissions.allowed.value,
+            phoneControlMasterEnabled = pc.masterEnabled && pc.riskAccepted,
+            phoneControlScreenshotEnabled = pc.screenshotEnabled,
+        )
+    }
+
+    private fun observeToolCapabilityChanges() {
+        scope.launch {
+            combine(
+                MuseToolPermissionsStore.enabledTools,
+                DeviceStatusPermissions.allowed,
+                dev.ringagent.app.control.PhoneControlStore.config,
+            ) { enabledIds, allowedFields, pc ->
+                MuseToolPermissionPolicy.buildCapabilityFingerprint(
+                    enabledToolIds = enabledIds,
+                    authorizedStatusFields = allowedFields,
+                    phoneControlMasterEnabled = pc.masterEnabled && pc.riskAccepted,
+                    phoneControlScreenshotEnabled = pc.screenshotEnabled,
+                )
+            }.collect { latestFingerprint ->
+                val registered = activeLinkFingerprint ?: return@collect
+                if (latestFingerprint == registered) {
+                    // 用户在防抖窗口内把开关拨回原状态时，取消待同步重连，避免无意义断线。
+                    capabilitySyncJob?.cancel()
+                    capabilitySyncJob = null
+                    pendingCapabilitySync = false
+                    val restored = if (_uiState.value.connectedVmId != null) {
+                        MuseToolSyncStatus.SYNCED
+                    } else {
+                        MuseToolSyncStatus.IDLE_OFFLINE
+                    }
+                    _uiState.value = _uiState.value.copy(toolSyncStatus = restored)
+                    return@collect
+                }
+                handleCapabilityChange(immediate = false, forceResync = false)
+            }
+        }
+    }
+
+    /**
+     * 离开工具授权页时调用：若仍有防抖等待中的权限同步，立即刷新云端控制通道，
+     * 避免用户改完权限切回聊天页后还要多等防抖倒计时。
+     */
+    fun flushPendingToolSync() {
+        if (!pendingCapabilitySync && capabilitySyncJob?.isActive != true) return
+        handleCapabilityChange(immediate = true, forceResync = false)
+    }
+
+    /**
+     * 用户手动点击「立即同步」：强制后台重建 `GadgetService` 控制通道并推送最新工具清单。
+     * 不影响独立会话上的实时语音通话。
+     */
+    fun forceSyncToolCapabilities() {
+        handleCapabilityChange(immediate = true, forceResync = true)
+    }
+
+    private fun handleCapabilityChange(immediate: Boolean, forceResync: Boolean) {
+        val isPaired = store.loadPairing() != null
+        val hasRunningLink = gadgetService?.isRunning == true && gadgetServiceJob?.isActive == true
+        val fingerprintChanged = activeLinkFingerprint != null && currentCapabilityFingerprint() != activeLinkFingerprint
+        when (
+            MuseToolPermissionPolicy.decideCapabilitySync(
+                isPaired = isPaired,
+                hasRunningLink = hasRunningLink,
+                fingerprintChanged = fingerprintChanged,
+                immediate = immediate,
+                forceResync = forceResync,
+            )
+        ) {
+            MuseToolSyncDecision.NO_ACTION -> {
+                capabilitySyncJob?.cancel()
+                capabilitySyncJob = null
+                pendingCapabilitySync = false
+                if (!isPaired) {
+                    _uiState.value = _uiState.value.copy(toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE)
+                }
+            }
+            MuseToolSyncDecision.OFFLINE_STORED_ONLY -> {
+                capabilitySyncJob?.cancel()
+                capabilitySyncJob = null
+                pendingCapabilitySync = false
+                _uiState.value = _uiState.value.copy(toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE)
+            }
+            MuseToolSyncDecision.SCHEDULE_DEBOUNCED_RECONNECT -> {
+                pendingCapabilitySync = true
+                _uiState.value = _uiState.value.copy(toolSyncStatus = MuseToolSyncStatus.PENDING_DEBOUNCE)
+                capabilitySyncJob?.cancel()
+                capabilitySyncJob = scope.launch {
+                    delay(MuseToolPermissionPolicy.SYNC_DEBOUNCE_MS)
+                    if (currentCapabilityFingerprint() != activeLinkFingerprint) {
+                        handleCapabilityChange(immediate = true, forceResync = false)
+                    }
+                }
+            }
+            MuseToolSyncDecision.IMMEDIATE_RECONNECT -> {
+                capabilitySyncJob?.cancel()
+                capabilitySyncJob = null
+                pendingCapabilitySync = false
+                executeCapabilityReconnect()
+            }
+        }
+    }
+
+    /**
+     * 官方 Gadget SDK v0.5.0 在 LinkSession.openControlStream 时一次性快照 DeviceDescription.guide 与
+     * commands_v2/device.skills，不支持会话内热更新；因此必须后台重建 GadgetService 重连以同步新工具清单。
+     * 该过程仅操作控制长连接，绝不触碰独立语音通话会话 `activeVoiceCall`。
+     */
+    private fun executeCapabilityReconnect() {
+        if (store.loadPairing() == null) return
+        Log.i(TAG, "[ToolSync] rebuilding GadgetService to sync updated tool permissions")
+        ensureLinkRunning(forceRebuildForToolSync = true)
+    }
+
+    private fun formatSyncClock(nowMs: Long = System.currentTimeMillis()): String =
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(nowMs))
+
     /** 同步维护旧布尔流与新的生成阶段快照，两个入口读到的始终是同一事实。 */
     private fun publishTurnState(state: MuseTurnState = turnTracker.state): MuseTurnState {
         turnExpiryJob?.cancel()
         turnExpiryJob = null
         _cloudTurnState.value = state
         _cloudTyping.value = state.active
+        if (state.active) {
+            MuseAvatarRepository.updateLiveActivity(
+                activityCode = state.activityCode,
+                activityText = state.label,
+                isBusy = true,
+            )
+        } else if (!MuseAvatarRepository.liveActivity.value.isBusy) {
+            MuseAvatarRepository.resetLiveActivity()
+        }
         if (state.active) {
             val delayMs = turnTracker.nextDeadlineDelayMs()
             if (delayMs != null) {
@@ -286,6 +526,7 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     private fun resetTurnState() {
+        MuseAvatarRepository.resetLiveActivity()
         publishTurnState(turnTracker.reset())
     }
 
@@ -407,6 +648,10 @@ class MuseGadgetController private constructor(context: Context) {
     /** 解除当前配对并停止官方长连接。 */
     fun unpair() {
         stopVoiceCall("unpaired")
+        MuseSoundPlayerBridge.interruptForCall()
+        MuseAvatarRepository.clear(appContext)
+        lastKnownVmId = null
+        vmWakeController.reset()
         stopLink()
         stopBlePairing("已解除配对")
         store.unpair()
@@ -422,92 +667,132 @@ class MuseGadgetController private constructor(context: Context) {
 
     /**
      * 若已完成配对且常驻连接尚未运行，则拉起官方 `GadgetService`（Noise XX 加密长连接）。
+     * 当权限变更需要刷新协议层注册清单时，允许传入 [forceRebuildForToolSync] 强制重建通道实例。
      */
-    fun ensureLinkRunning() {
+    fun ensureLinkRunning(forceRebuildForToolSync: Boolean = false) {
         val pairing = store.loadPairing()
         if (pairing == null) {
-            _uiState.value = _uiState.value.copy(isPaired = false, linkStatus = "未配对（请先完成一次蓝牙配对）")
+            activeLinkFingerprint = null
+            pendingCapabilitySync = false
+            _uiState.value = _uiState.value.copy(
+                isPaired = false,
+                linkStatus = "未配对（请先完成一次蓝牙配对）",
+                toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE,
+            )
             return
         }
-        if (gadgetService?.isRunning == true && gadgetServiceJob?.isActive == true) {
+        if (!forceRebuildForToolSync && gadgetService?.isRunning == true && gadgetServiceJob?.isActive == true) {
+            registerNetworkWatcherIfNeeded()
             return
         }
 
-        stopLink()
+        stopLink(keepNetworkWatcher = true, forCapabilitySync = forceRebuildForToolSync, preserveWakeState = true)
+        registerNetworkWatcherIfNeeded()
+        lastDisconnectReason = null
+        val enabledToolIds = effectiveAuthorizedTools()
+        val authorizedStatusFields = DeviceStatusPermissions.allowed.value
+        val pcConfig = dev.ringagent.app.control.PhoneControlStore.currentConfig(appContext)
+        activeLinkFingerprint = MuseToolPermissionPolicy.buildCapabilityFingerprint(
+            enabledToolIds = MuseToolPermissionsStore.currentEnabled(appContext),
+            authorizedStatusFields = authorizedStatusFields,
+            phoneControlMasterEnabled = pcConfig.masterEnabled && pcConfig.riskAccepted,
+            phoneControlScreenshotEnabled = pcConfig.screenshotEnabled,
+        )
         val device = DeviceDescription(
             nodeId = pairing.nodeId,
             displayName = "Nexus Phone",
-            version = "0.6.0",
+            version = BuildConfig.VERSION_NAME,
             modelId = "ringagent-android",
             modelName = "${Build.MANUFACTURER} ${Build.MODEL}".take(64).replace("\"", ""),
-            guide = "Nexus is the user's personal Android phone butler. " +
-                "Skills: nexus.ring (full-screen incoming call), nexus.send_voice (send a voice message bubble in chat), " +
-                "nexus.send_file (Dynamic Island file/image transfer), " +
-                "nexus.status (battery/network/lock state), nexus.alert (Dynamic Island popup), " +
-                "nexus.set_alarm (system alarm), nexus.open_app (launch app), nexus.set_clipboard (copy text).",
+            guide = MuseToolPermissionPolicy.buildDeviceGuide(enabledToolIds),
         )
 
         val service = GadgetService(
             store = store,
             device = device,
-            commands = { buildDeviceCommands() },
+            commands = { buildDeviceCommands(this) },
             reportCrashes = false,
             onEvent = { event -> handleServiceEvent(event) },
         )
         gadgetService = service
+        val wakeOverride = resolveActiveWakeLinkStatus()
         _uiState.value = _uiState.value.copy(
             isPaired = true,
             pairedNodeId = pairing.nodeId,
-            linkStatus = "正在连接云端 Muse 官方加密通道...",
+            linkStatus = when {
+                forceRebuildForToolSync -> "正在重新连接以同步最新工具权限清单..."
+                wakeOverride != null -> wakeOverride
+                else -> "正在连接云端 Muse 官方加密通道..."
+            },
+            toolSyncStatus = if (forceRebuildForToolSync) {
+                MuseToolSyncStatus.SYNCING
+            } else {
+                MuseToolSyncStatus.IDLE_OFFLINE
+            },
         )
         gadgetServiceJob = scope.launch {
             runCatching { service.run() }
                 .onFailure { err ->
                     if (err !is CancellationException) {
                         _uiState.value = _uiState.value.copy(
+                            connectedVmId = null,
                             linkStatus = "官方通道异常：${err.message ?: err.javaClass.simpleName}",
                         )
                     }
                 }
         }
-        ensureChatSubscriptionRunning()
+        // 不在此处抢跑另建 withCallSession，等待 GadgetService 注册成功后由 ServiceEvent.Registered 直接复用主通道，
+        // 避免同设备双 Noise 会话在启动阶段互相踢线。
     }
 
     /**
      * 启动并保持常驻 `/chat/subscribe` 实时聊天推送流。
      * 一条加密通道同时复用为非阻塞连发消息入口与云端流式回复监听，支持连续多条发送、合并阅读与网页端消息实时同步。
      */
-    fun ensureChatSubscriptionRunning() {
-        val pairing = store.loadPairing() ?: return
-        if (chatSubJob?.isActive == true) return
+    /**
+     * 优先复用已在线的官方主加密通道（GadgetService.session），其次复用当前聊天订阅会话。
+     * 官方 Noise XX 通道原生支持多路复用，复用主通道可避免 VPN 或弱网下另开第二条会话被断开（Noise session ended）。
+     */
+    private fun activeReusableLink(): LinkSession? {
+        gadgetService?.session?.takeIf { it.isReadyAndOpen }?.let { return it }
+        return activeChatLink?.takeIf { it.isReadyAndOpen }
+    }
+
+    /**
+     * 启动并保持常驻 `/chat/subscribe` 实时聊天推送流。
+     * 优先复用 GadgetService 已认证在线的主加密通道；若主通道尚未就绪再回退到独立会话。
+     */
+    fun ensureChatSubscriptionRunning(forceRestart: Boolean = false) {
+        if (store.loadPairing() == null) return
+        if (chatSubJob?.isActive == true) {
+            if (!forceRestart) return
+            val currentLink = activeChatLink
+            val sharedLink = gadgetService?.session?.takeIf { it.isReadyAndOpen }
+            // 已经跑在当前主通道上时不重复重启；若仍在退避或跑在旧/回退会话上则立刻切到新主通道。
+            if (sharedLink != null && currentLink === sharedLink && currentLink.isReadyAndOpen) return
+            chatSubJob?.cancel()
+            chatSubJob = null
+        }
         chatSubJob = scope.launch {
             var backoffMs = 1_500L
             while (isActive) {
                 val curPairing = store.loadPairing() ?: break
                 try {
-                    val targetVmId = _uiState.value.connectedVmId
-                        ?: resolveVmId(curPairing.accessToken, curPairing.apiUrlV2, curPairing.preferredVmId)
-                    Log.i(TAG, "[ChatSub] opening persistent /chat/subscribe vmId=$targetVmId")
-                    store.withCallSession(targetVmId) { link ->
-                        activeChatLink = link
-                        backoffMs = 1_500L
-                        val live = LiveReplies()
-                        val completedIds = LinkedHashSet<String>()
-                        try {
-                            link.subscribeChat(
-                                null,
-                                {
-                                    Log.i(TAG, "[ChatSub] READY on vmId=$targetVmId")
-                                },
-                            ) { ev ->
-                                handleLiveChatEvent(ev, live, completedIds)
-                            }
-                        } finally {
-                            if (activeChatLink === link) {
-                                activeChatLink = null
-                            }
-                            historySyncSessionId = null
-                            resetTurnState()
+                    val sharedLink = gadgetService?.session?.takeIf { it.isReadyAndOpen }
+                    if (sharedLink != null) {
+                        val targetVmId = sharedLink.vmId.ifBlank { _uiState.value.connectedVmId.orEmpty() }
+                        Log.i(TAG, "[ChatSub] reusing GadgetService session for /chat/subscribe vmId=$targetVmId")
+                        runChatSubscriptionOnLink(sharedLink, targetVmId) { backoffMs = 1_500L }
+                    } else if (gadgetServiceJob?.isActive == true) {
+                        // 主通道正在自动重连，短暂让出等待主通道就绪，避免另起第二条连接互相抢占。
+                        delay(1_000L)
+                        continue
+                    } else {
+                        val targetVmId = _uiState.value.connectedVmId
+                            ?: resolveVmId(curPairing.accessToken, curPairing.apiUrlV2, curPairing.preferredVmId)
+                        Log.i(TAG, "[ChatSub] opening fallback /chat/subscribe vmId=$targetVmId")
+                        store.withCallSession(targetVmId) { link ->
+                            runChatSubscriptionOnLink(link, targetVmId) { backoffMs = 1_500L }
                         }
                     }
                 } catch (ce: CancellationException) {
@@ -518,6 +803,33 @@ class MuseGadgetController private constructor(context: Context) {
                     backoffMs = (backoffMs * 2L).coerceAtMost(20_000L)
                 }
             }
+        }
+    }
+
+    private suspend fun runChatSubscriptionOnLink(
+        link: LinkSession,
+        targetVmId: String,
+        onReady: () -> Unit,
+    ) {
+        activeChatLink = link
+        onReady()
+        val live = LiveReplies()
+        val completedIds = LinkedHashSet<String>()
+        try {
+            link.subscribeChat(
+                null,
+                {
+                    Log.i(TAG, "[ChatSub] READY on vmId=$targetVmId")
+                },
+            ) { ev ->
+                handleLiveChatEvent(ev, live, completedIds)
+            }
+        } finally {
+            if (activeChatLink === link) {
+                activeChatLink = null
+            }
+            historySyncSessionId = null
+            resetTurnState()
         }
     }
 
@@ -533,6 +845,17 @@ class MuseGadgetController private constructor(context: Context) {
         val sessionId = payload?.optString("session_id").orEmpty()
         if (sessionId.isNotBlank()) ensureCanonicalHistorySync(sessionId)
         if (eventName == "agent.status" || eventName == "task.status") {
+            val rawStatus = payload?.optString("status", "").orEmpty().trim().lowercase()
+            val rawActivityCode = payload?.optString("activity_code", "").orEmpty().trim()
+            val rawActivityText = payload?.optString("activity_text", "").orEmpty().trim()
+            val terminal = rawStatus in setOf("completed", "failed", "errored", "cancelled", "canceled")
+            val idleCode = rawActivityCode.lowercase() in setOf("", "idle", "online")
+            val busy = !terminal && (!idleCode || (rawStatus.isNotEmpty() && rawStatus != "idle"))
+            MuseAvatarRepository.updateLiveActivity(
+                activityCode = rawActivityCode.ifBlank { rawStatus.ifBlank { null } },
+                activityText = rawActivityText.ifBlank { null },
+                isBusy = busy,
+            )
             return
         }
 
@@ -551,6 +874,7 @@ class MuseGadgetController private constructor(context: Context) {
             when (payload?.optString("kind", "").orEmpty().lowercase()) {
                 "image" -> handleImagePresentation(ev, payload)
                 "audio", "voice", "voice_note" -> handleAudioPresentation(ev, payload)
+                "file", "document", "attachment" -> handleFilePresentation(ev, payload)
             }
             return
         }
@@ -559,6 +883,7 @@ class MuseGadgetController private constructor(context: Context) {
         val content = MuseChatPresentation.stripWidgetMarkers(reply.text.ifBlank { reply.streamed })
         val widgets = MuseChatPresentation.parseOptionWidgets(ev)
         val audios = MuseChatPresentation.parseAudios(ev)
+        val eventTimestampMs = MuseChatPresentation.eventTimestampMsOrNull(ev, payload)
         if (content.isBlank()) {
             if (reply.done && (widgets.isNotEmpty() || audios.isNotEmpty())) {
                 RingChatAndFeedStore.upsertCloudAssistantMessage(
@@ -567,6 +892,8 @@ class MuseGadgetController private constructor(context: Context) {
                     streaming = false,
                     widgets = widgets.takeIf { it.isNotEmpty() },
                     inboundAudios = audios.takeIf { it.isNotEmpty() },
+                    timestampMs = eventTimestampMs,
+                    isLive = true,
                 )
                 if (audios.isNotEmpty()) {
                     val stored = RingChatAndFeedStore.findMessageByCloudId(reply.messageId)
@@ -586,6 +913,8 @@ class MuseGadgetController private constructor(context: Context) {
                 text = content,
                 streaming = true,
                 inboundAudios = audios.takeIf { it.isNotEmpty() },
+                timestampMs = eventTimestampMs,
+                isLive = true,
             )
             if (audios.isNotEmpty()) scheduleMissingInboundAudios(reply.messageId, audios)
         } else {
@@ -593,32 +922,20 @@ class MuseGadgetController private constructor(context: Context) {
             if (completedIds.size > 200) {
                 completedIds.iterator().let { it.next(); it.remove() }
             }
-            val shouldMakeVoiceBubble = firstCompletion && System.currentTimeMillis() <= pendingVoiceNoteFlagUntilMs
-            if (shouldMakeVoiceBubble) {
-                pendingVoiceNoteFlagUntilMs = 0L
-            }
-            val saved = RingChatAndFeedStore.upsertCloudAssistantMessage(
+            RingChatAndFeedStore.upsertCloudAssistantMessage(
                 cloudMessageId = reply.messageId,
                 text = content,
                 streaming = false,
-                isVoiceMessage = shouldMakeVoiceBubble,
                 widgets = widgets.takeIf { it.isNotEmpty() },
                 inboundAudios = audios.takeIf { it.isNotEmpty() },
+                timestampMs = eventTimestampMs,
+                isLive = true,
             )
             if (audios.isNotEmpty()) {
                 val stored = RingChatAndFeedStore.findMessageByCloudId(reply.messageId)
                 scheduleMissingInboundAudios(reply.messageId, stored?.inboundAudios ?: audios)
             }
             if (firstCompletion) {
-                if (shouldMakeVoiceBubble) {
-                    scope.launch {
-                        val outFile = File(File(appContext.cacheDir, "tts"), "${saved.id}.mp3")
-                        synthesizeReplySpeech(reply.messageId, outFile).onSuccess { file ->
-                            val dur = ChatVoicePlayer.readAudioDurationSec(file)
-                            RingChatAndFeedStore.attachTtsAudio(saved.id, file.absolutePath, dur, asVoiceBubble = true)
-                        }
-                    }
-                }
                 incomingCloudReplyHandler?.invoke(reply, true)
             }
         }
@@ -633,7 +950,7 @@ class MuseGadgetController private constructor(context: Context) {
 
     private fun ensureCanonicalHistorySync(sessionId: String) {
         if (historySyncSessionId == sessionId) return
-        val link = activeChatLink ?: return
+        val link = activeReusableLink() ?: return
         historySyncSessionId = sessionId
         scope.launch(Dispatchers.IO) {
             try {
@@ -666,59 +983,129 @@ class MuseGadgetController private constructor(context: Context) {
         val rows = runCatching {
             JSONObject(String(bytes, Charsets.UTF_8)).optJSONObject("result")?.optJSONArray("chat_events")
         }.getOrNull() ?: return
-        var imported = 0
+        // 先整批解析为有序列表再一次性原子合并，既保证严格遵循官方顺序，也避免循环里高频落盘。
+        val entries = ArrayList<CanonicalHistoryEntry>(rows.length())
+        val widgetUpdates = ArrayList<MuseChatPresentation.WidgetStateUpdate>()
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
             if (!isPublicChatRow(row)) continue
             val eventName = row.optString("event_name", "").ifBlank { row.optString("event", "") }
             val payload = row.optJSONObject("payload")
-            val timestamp = MuseChatPresentation.eventTimestampMs(row, payload)
+            val timestamp = MuseChatPresentation.eventTimestampMsOrNull(row, payload)
             when (eventName) {
                 "message.user" -> {
                     val role = row.optString("role").ifBlank { payload?.optString("role").orEmpty() }
                     if (role != "user") continue
-                    if (handleUserMessage(row, payload, timestamp)) imported++
+                    val id = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
+                    if (id.isBlank()) continue
+                    val text = MuseChatPresentation.userText(row)
+                    val images = MuseChatPresentation.parseUserImages(row)
+                    if (text.isBlank() && images.isEmpty()) continue
+                    entries += CanonicalHistoryEntry.UserMessage(
+                        cloudMessageId = id,
+                        text = text,
+                        timestampMs = timestamp,
+                        inboundImages = images,
+                    )
                 }
                 "message.assistant" -> {
                     if (!MuseChatPresentation.isPublicAssistant(row)) continue
                     val state = payload?.optString("status", "").orEmpty()
                     if (state.isNotBlank() && state != "completed") continue
-                    val id = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
+                    val rawId = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
+                    val id = ChatHistoryMerger.canonicalCloudMessageId(rawId).orEmpty()
                     if (id.isBlank()) continue
                     val text = MuseChatPresentation.assistantText(row)
                     val widgets = MuseChatPresentation.parseOptionWidgets(row)
                     val audios = MuseChatPresentation.parseAudios(row)
                     if (text.isBlank() && widgets.isEmpty() && audios.isEmpty()) continue
-                    RingChatAndFeedStore.upsertCloudAssistantMessage(
+                    entries += CanonicalHistoryEntry.AssistantMessage(
                         cloudMessageId = id,
                         text = text,
-                        streaming = false,
-                        widgets = widgets.takeIf { it.isNotEmpty() },
-                        inboundAudios = audios.takeIf { it.isNotEmpty() },
                         timestampMs = timestamp,
+                        widgets = widgets,
+                        inboundAudios = audios,
+                        isPresentationSupplement = false,
                     )
-                    if (audios.isNotEmpty()) {
-                        val stored = RingChatAndFeedStore.findMessageByCloudId(id)
-                        scheduleMissingInboundAudios(id, stored?.inboundAudios ?: audios)
-                    }
-                    imported++
                 }
                 "delta.presentation" -> {
-                    val changed = when (payload?.optString("kind", "").orEmpty().lowercase()) {
-                        "image" -> handleImagePresentation(row, payload)
-                        "audio", "voice", "voice_note" -> handleAudioPresentation(row, payload)
-                        else -> false
+                    val kind = payload?.optString("kind", "").orEmpty().lowercase()
+                    when (kind) {
+                        "image" -> {
+                            val images = MuseChatPresentation.parseImages(row)
+                            val rawCloudId = row.optString("message_id", "").ifBlank {
+                                payload?.optString("message_id", "").orEmpty()
+                            }.ifBlank { row.optString("id", "") }
+                            val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
+                            if (images.isNotEmpty() && cloudId.isNotBlank()) {
+                                val label = MuseChatPresentation.assistantText(row).ifBlank {
+                                    images.firstOrNull()?.label.orEmpty()
+                                }.ifBlank { "图片" }
+                                entries += CanonicalHistoryEntry.AssistantMessage(
+                                    cloudMessageId = cloudId,
+                                    text = label,
+                                    timestampMs = timestamp,
+                                    inboundImages = images,
+                                    isPresentationSupplement = true,
+                                )
+                            }
+                        }
+                        "audio", "voice", "voice_note" -> {
+                            val audios = MuseChatPresentation.parseAudios(row)
+                            val rawCloudId = row.optString("message_id", "").ifBlank {
+                                payload?.optString("message_id", "").orEmpty()
+                            }.ifBlank { payload?.optString("host_message_id", "").orEmpty() }
+                                .ifBlank { row.optString("id", "") }
+                                .ifBlank { payload?.optString("id", "").orEmpty() }
+                            val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
+                            if (audios.isNotEmpty() && cloudId.isNotBlank()) {
+                                val label = MuseChatPresentation.assistantText(row).ifBlank {
+                                    audios.firstOrNull()?.label.orEmpty()
+                                }.ifBlank { "语音" }
+                                entries += CanonicalHistoryEntry.AssistantMessage(
+                                    cloudMessageId = cloudId,
+                                    text = label,
+                                    timestampMs = timestamp,
+                                    inboundAudios = audios,
+                                    isPresentationSupplement = true,
+                                )
+                            }
+                        }
+                        "file", "document", "attachment" -> {
+                            val inboundFile = MuseChatPresentation.parseInboundFile(row)
+                            val rawCloudId = row.optString("message_id", "").ifBlank {
+                                payload?.optString("message_id", "").orEmpty()
+                            }.ifBlank { payload?.optString("id", "").orEmpty() }
+                                .ifBlank { row.optString("id", "") }
+                            val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
+                            if (inboundFile != null && cloudId.isNotBlank()) {
+                                entries += CanonicalHistoryEntry.AssistantMessage(
+                                    cloudMessageId = cloudId,
+                                    text = inboundFile.caption.orEmpty(),
+                                    timestampMs = timestamp,
+                                    inboundFile = inboundFile,
+                                    isPresentationSupplement = true,
+                                )
+                            }
+                        }
                     }
-                    if (changed) imported++
                 }
                 "widget.state_updated" -> {
-                    MuseChatPresentation.parseWidgetStateUpdate(row)?.let { update ->
-                        RingChatAndFeedStore.applyRemoteWidgetState(update.widgetId, update.selectedText, update.version)
-                    }
+                    MuseChatPresentation.parseWidgetStateUpdate(row)?.let { widgetUpdates += it }
                 }
             }
         }
-        Log.i(TAG, "[ChatSync] canonical history merged rows=${rows.length()} changed=$imported")
+        val merged = RingChatAndFeedStore.mergeCanonicalHistory(entries, widgetUpdates)
+        for (msg in merged) {
+            val cid = msg.cloudMessageId ?: continue
+            if (msg.inboundImages.isNotEmpty() && msg.localImagePath.isNullOrBlank()) {
+                scheduleInboundImageDownloads(cid, msg.inboundImages)
+            }
+            if (msg.inboundAudios.isNotEmpty()) {
+                scheduleMissingInboundAudios(cid, msg.inboundAudios)
+            }
+        }
+        Log.i(TAG, "[ChatSync] canonical history merged rows=${rows.length()} entries=${entries.size} total=${merged.size}")
     }
 
     /**
@@ -728,14 +1115,14 @@ class MuseGadgetController private constructor(context: Context) {
     private fun handleUserMessage(
         row: JSONObject,
         payload: JSONObject?,
-        timestampMs: Long = MuseChatPresentation.eventTimestampMs(row, payload),
+        timestampMs: Long? = MuseChatPresentation.eventTimestampMsOrNull(row, payload),
     ): Boolean {
         val id = row.optString("message_id", "").ifBlank { payload?.optString("message_id", "").orEmpty() }
         if (id.isBlank()) return false
         val text = MuseChatPresentation.userText(row)
         val images = MuseChatPresentation.parseUserImages(row)
         if (text.isBlank() && images.isEmpty()) return false
-        val changed = RingChatAndFeedStore.importCloudUserMessage(id, text, timestampMs, images)
+        val changed = RingChatAndFeedStore.importCloudUserMessage(id, text, timestampMs, images, isLive = true)
         if (changed) {
             val stored = RingChatAndFeedStore.findMessageByCloudId(id)
             if (stored?.localImagePath.isNullOrBlank()) scheduleInboundImageDownloads(id, images)
@@ -747,9 +1134,10 @@ class MuseGadgetController private constructor(context: Context) {
         if (payload?.optString("kind") != "image") return false
         val images = MuseChatPresentation.parseImages(row)
         if (images.isEmpty()) return false
-        val cloudId = row.optString("message_id", "").ifBlank {
+        val rawCloudId = row.optString("message_id", "").ifBlank {
             payload.optString("message_id", "")
         }.ifBlank { row.optString("id", "") }
+        val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
         if (cloudId.isBlank()) return false
         val label = MuseChatPresentation.assistantText(row).ifBlank {
             images.firstOrNull()?.label.orEmpty()
@@ -759,7 +1147,9 @@ class MuseGadgetController private constructor(context: Context) {
             text = label,
             streaming = false,
             inboundImages = images,
-            timestampMs = MuseChatPresentation.eventTimestampMs(row, payload),
+            timestampMs = MuseChatPresentation.eventTimestampMsOrNull(row, payload),
+            isPresentationSupplement = true,
+            isLive = true,
         )
         scheduleInboundImageDownloads(cloudId, images)
         return true
@@ -771,11 +1161,12 @@ class MuseGadgetController private constructor(context: Context) {
         if (kind !in setOf("audio", "voice", "voice_note")) return false
         val audios = MuseChatPresentation.parseAudios(row)
         if (audios.isEmpty()) return false
-        val cloudId = row.optString("message_id", "").ifBlank {
+        val rawCloudId = row.optString("message_id", "").ifBlank {
             payload?.optString("message_id", "").orEmpty()
         }.ifBlank { payload?.optString("host_message_id", "").orEmpty() }
             .ifBlank { row.optString("id", "") }
             .ifBlank { payload?.optString("id", "").orEmpty() }
+        val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
         if (cloudId.isBlank()) return false
         val label = MuseChatPresentation.assistantText(row).ifBlank {
             audios.firstOrNull()?.label.orEmpty()
@@ -785,11 +1176,84 @@ class MuseGadgetController private constructor(context: Context) {
             text = label,
             streaming = false,
             inboundAudios = audios,
-            timestampMs = MuseChatPresentation.eventTimestampMs(row, payload),
+            timestampMs = MuseChatPresentation.eventTimestampMsOrNull(row, payload),
+            isPresentationSupplement = true,
+            isLive = true,
         )
         val stored = RingChatAndFeedStore.findMessageByCloudId(cloudId)
         scheduleMissingInboundAudios(cloudId, stored?.inboundAudios ?: audios)
         return true
+    }
+
+    /** 官方聊天流下发的文件展示事件（delta.presentation kind=file）写入总账本并按自动策略决定是否立即下载。 */
+    private fun handleFilePresentation(row: JSONObject, payload: JSONObject?): Boolean {
+        val inboundFile = MuseChatPresentation.parseInboundFile(row) ?: return false
+        val rawCloudId = row.optString("message_id", "").ifBlank {
+            payload?.optString("message_id", "").orEmpty()
+        }.ifBlank { payload?.optString("id", "").orEmpty() }
+            .ifBlank { row.optString("id", "") }
+        val cloudId = ChatHistoryMerger.canonicalCloudMessageId(rawCloudId).orEmpty()
+        if (cloudId.isBlank()) return false
+        RingChatAndFeedStore.upsertCloudAssistantMessage(
+            cloudMessageId = cloudId,
+            text = inboundFile.caption.orEmpty(),
+            streaming = false,
+            inboundFile = inboundFile,
+            timestampMs = MuseChatPresentation.eventTimestampMsOrNull(row, payload),
+            isPresentationSupplement = true,
+            isLive = true,
+        )
+        FileTransferManager.getInstance(appContext).onLiveOfficialChatFileArrived(inboundFile.transferId)
+        return true
+    }
+
+    /** 通过官方 Noise XX 加密通道流式拉取工作区文件（GET /fs/raw/<remotePath>）。 */
+    private suspend fun downloadOfficialWorkspaceFile(
+        remotePath: String,
+        maxBytes: Long,
+        output: java.io.OutputStream,
+        onChunk: (receivedBytes: Long) -> Unit,
+    ): Long {
+        val link = activeReusableLink()
+            ?: throw IllegalStateException("官方加密通道未连接，请稍后重试")
+        val headers = listOf(
+            NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+            NoiseHeader("x-app-id", "musegadget"),
+        )
+        val bufferLimit = maxBytes.coerceAtMost(256L * 1024L * 1024L).toInt() + 64 * 1024
+        var httpStatus = 0
+        val written = link.streamHttp(
+            method = "GET",
+            path = "/fs/raw/$remotePath",
+            headers = headers,
+            maxBufferBytes = bufferLimit,
+        ) { status, stream ->
+            httpStatus = status
+            if (status != 200) {
+                -1L
+            } else {
+                var total = 0L
+                val buffered = output.buffered(32 * 1024)
+                while (true) {
+                    val chunk = stream.readChunk() ?: break
+                    total += chunk.size
+                    if (total > maxBytes) {
+                        throw IllegalStateException("文件超过安全下载上限 ${InboundFilePolicy.formatSizeLabel(maxBytes)}，已中止")
+                    }
+                    buffered.write(chunk)
+                    onChunk(total)
+                }
+                buffered.flush()
+                total
+            }
+        }
+        if (httpStatus != 200) {
+            throw IllegalStateException("官方文件拉取失败（HTTP $httpStatus）")
+        }
+        if (written < 0L) {
+            throw IllegalStateException("官方文件读取异常，请点击重试")
+        }
+        return written
     }
 
     private fun scheduleMissingInboundAudios(cloudMessageId: String, audios: List<ChatInboundAudio>) {
@@ -813,7 +1277,7 @@ class MuseGadgetController private constructor(context: Context) {
      * 文件扩展名来自已校验 MIME，与远端路径解耦；失败只标记该语音，不影响文字与其他资源。
      */
     private suspend fun downloadInboundAudio(cloudMessageId: String, audio: ChatInboundAudio) {
-        val link = activeChatLink ?: return
+        val link = activeReusableLink() ?: return
         val headers = listOf(
             NoiseHeader("x-request-id", UUID.randomUUID().toString()),
             NoiseHeader("x-app-id", "musegadget"),
@@ -930,7 +1394,7 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     private suspend fun downloadInboundImage(cloudMessageId: String, image: ChatInboundImage) {
-        val link = activeChatLink ?: return
+        val link = activeReusableLink() ?: return
         val headers = listOf(
             NoiseHeader("x-request-id", UUID.randomUUID().toString()),
             NoiseHeader("x-app-id", "musegadget"),
@@ -1144,7 +1608,7 @@ class MuseGadgetController private constructor(context: Context) {
             .toString()
             .toByteArray(Charsets.UTF_8)
         try {
-            val existing = activeChatLink?.takeIf { it.isReadyAndOpen }
+            val existing = activeReusableLink()
             val (status, bytes) = if (existing != null) {
                 existing.request("POST", "/chat/stream", body = buildBody(existing.device.nodeId), headers = headers)
             } else {
@@ -1203,7 +1667,7 @@ class MuseGadgetController private constructor(context: Context) {
                     .put("state", JSONObject().put("selectedText", label))
                     .toString()
                     .toByteArray(Charsets.UTF_8)
-                val existing = activeChatLink?.takeIf { it.isReadyAndOpen }
+                val existing = activeReusableLink()
                 val status = if (existing != null) {
                     existing.request("POST", "/widgets/state", body = body, headers = headers).first
                 } else {
@@ -1223,7 +1687,164 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     /** 停止官方常驻长连接与实时聊天订阅。 */
-    fun stopLink() {
+    /**
+     * 立即中断退避等待（例如刚开启/切换代理或网络恢复后），重新建立官方加密通道。
+     */
+    fun forceReconnect() {
+        if (store.loadPairing() == null) return
+        Log.i(TAG, "[Link] forceReconnect requested by user or network change")
+        stopLink(keepNetworkWatcher = true, preserveWakeState = true)
+        ensureLinkRunning()
+    }
+
+    /**
+     * 用户主动点击「唤醒 Muse / 立即重连」：
+     * 先经由可观测唤醒控制器探测并主动唤醒云端实例（命中 401 时自动刷新 Token 打破死锁），
+     * 再在不粗暴打断正常握手的前提下按需拉起或加速重连。
+     */
+    fun wakeCloudVmAndReconnect() {
+        if (store.loadPairing() == null) return
+        Log.i(TAG, "[Link] wakeCloudVmAndReconnect requested by user")
+        scope.launch {
+            val outcome = vmWakeController.requestWake(WakeTrigger.USER_MANUAL)
+            if (isChannelOnline()) return@launch
+            when (outcome.phase) {
+                WakePhase.COOLDOWN,
+                WakePhase.AUTH_EXPIRED,
+                WakePhase.VM_UNAVAILABLE,
+                -> return@launch
+                WakePhase.WAKING,
+                WakePhase.NETWORK_ERROR,
+                WakePhase.IDLE,
+                WakePhase.CHECKING,
+                -> {
+                    if (gadgetService?.isRunning != true || gadgetServiceJob?.isActive != true) {
+                        ensureLinkRunning()
+                    } else if (isInWaitingBackoff) {
+                        stopLink(keepNetworkWatcher = true, preserveWakeState = true)
+                        ensureLinkRunning()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isChannelOnline(): Boolean =
+        gadgetService?.session?.isReadyAndOpen == true
+
+    private fun resolveActiveWakeLinkStatus(nowMs: Long = System.currentTimeMillis()): String? {
+        val wakeState = vmWakeController.state.value
+        return when (wakeState.phase) {
+            WakePhase.IDLE -> null
+            WakePhase.WAKING -> if (wakeState.isWakingActive(nowMs)) wakeState.formatStatusMessage(nowMs) else null
+            WakePhase.COOLDOWN -> if (wakeState.remainingCooldownSec(nowMs) > 0) wakeState.formatStatusMessage(nowMs) else null
+            WakePhase.CHECKING,
+            WakePhase.NETWORK_ERROR,
+            WakePhase.AUTH_EXPIRED,
+            WakePhase.VM_UNAVAILABLE,
+            -> wakeState.formatStatusMessage(nowMs).takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun applyWakeStateToUi(wakeState: CloudVmWakeState) {
+        val nowMs = System.currentTimeMillis()
+        val formattedMessage = wakeState.formatStatusMessage(nowMs)
+        val cooldownSec = wakeState.remainingCooldownSec(nowMs)
+        val chipLabel = wakeState.formatShortChip(nowMs)
+        val current = _uiState.value
+        val online = isChannelOnline()
+
+        // 苏醒中驱动官方动态形象播放 WAKING 短片；离开苏醒态且未处于云端忙态时恢复待机。
+        if (!online && wakeState.isWakingActive(nowMs)) {
+            MuseAvatarRepository.updateLiveActivity(
+                activityCode = null,
+                activityText = "云端苏醒中",
+                isBusy = false,
+                isWaking = true,
+            )
+        } else if (MuseAvatarRepository.liveActivity.value.isWaking) {
+            MuseAvatarRepository.resetLiveActivity()
+        }
+
+        val updatedLinkStatus = if (!online && wakeState.phase != WakePhase.IDLE && formattedMessage.isNotBlank()) {
+            formattedMessage
+        } else {
+            current.linkStatus
+        }
+        _uiState.value = current.copy(
+            linkStatus = updatedLinkStatus,
+            wakePhase = wakeState.phase,
+            wakeStatusMessage = formattedMessage,
+            wakeChipLabel = if (online) null else chipLabel,
+            wakeCooldownSeconds = cooldownSec,
+        )
+    }
+
+    private fun triggerGentleWakeReconnect(reason: String) {
+        if (store.loadPairing() == null) return
+        if (isChannelOnline()) return
+        if (!isInWaitingBackoff) return
+        Log.i(TAG, "[Link] gentle wake reconnect triggered reason=$reason")
+        stopLink(keepNetworkWatcher = true, preserveWakeState = true)
+        ensureLinkRunning()
+    }
+
+    private fun registerNetworkWatcherIfNeeded() {
+        if (networkCallbackRegistered) return
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(defaultNetworkCallback)
+            networkCallbackRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "[Link] registerDefaultNetworkCallback failed: ${err.message}")
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        networkReconnectJob?.cancel()
+        networkReconnectJob = null
+        if (!networkCallbackRegistered) return
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.unregisterNetworkCallback(defaultNetworkCallback) }
+        networkCallbackRegistered = false
+    }
+
+    private fun scheduleNetworkTriggeredReconnect(trigger: String) {
+        if (store.loadPairing() == null) return
+        // 仅在已经进入退避等待且主通道未就绪时才打断等待，绝不打断正在握手中的 Connecting 过程。
+        if (!isInWaitingBackoff) return
+        if (_uiState.value.connectedVmId != null && gadgetService?.session?.isReadyAndOpen == true) return
+        networkReconnectJob?.cancel()
+        networkReconnectJob = scope.launch {
+            delay(1_200L)
+            if (store.loadPairing() != null &&
+                isInWaitingBackoff &&
+                (_uiState.value.connectedVmId == null || gadgetService?.session?.isReadyAndOpen != true)
+            ) {
+                Log.i(TAG, "[Link] triggering fast reconnect on $trigger")
+                stopLink(keepNetworkWatcher = true)
+                ensureLinkRunning()
+            }
+        }
+    }
+
+    fun stopLink(
+        keepNetworkWatcher: Boolean = false,
+        forCapabilitySync: Boolean = false,
+        preserveWakeState: Boolean = false,
+    ) {
+        if (!keepNetworkWatcher) {
+            unregisterNetworkWatcher()
+        }
+        if (!preserveWakeState) {
+            vmWakeController.reset()
+        }
+        if (!forCapabilitySync) {
+            capabilitySyncJob?.cancel()
+            capabilitySyncJob = null
+            pendingCapabilitySync = false
+            activeLinkFingerprint = null
+        }
         chatSubJob?.cancel()
         chatSubJob = null
         activeChatLink = null
@@ -1232,9 +1853,20 @@ class MuseGadgetController private constructor(context: Context) {
         gadgetService = null
         gadgetServiceJob?.cancel()
         gadgetServiceJob = null
+        val wakeStatus = if (preserveWakeState) resolveActiveWakeLinkStatus() else null
         _uiState.value = _uiState.value.copy(
             connectedVmId = null,
-            linkStatus = if (store.loadPairing() != null) "已断开" else "未配对",
+            linkStatus = when {
+                forCapabilitySync -> "正在刷新官方通道工具清单..."
+                wakeStatus != null -> wakeStatus
+                store.loadPairing() != null -> "已断开"
+                else -> "未配对"
+            },
+            toolSyncStatus = if (forCapabilitySync) {
+                MuseToolSyncStatus.SYNCING
+            } else {
+                MuseToolSyncStatus.IDLE_OFFLINE
+            },
         )
     }
 
@@ -1382,7 +2014,7 @@ class MuseGadgetController private constructor(context: Context) {
                                 runCatching { call.requestHangup("replaced") }
                                 throw CancellationException("voice call superseded")
                             }
-                            activeVoiceCall = call
+                            activeCall = call
                             try {
                                 call.run(gatedMic, diagSink).also { r ->
                                     val stats = call.micStats
@@ -1396,7 +2028,7 @@ class MuseGadgetController private constructor(context: Context) {
                                     )
                                 }
                             } finally {
-                                if (generation == voiceCallGeneration.get()) activeVoiceCall = null
+                                if (generation == voiceCallGeneration.get()) activeCall = null
                                 runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
                                 runCatching { voiceGate?.close() }
                             }
@@ -1413,7 +2045,7 @@ class MuseGadgetController private constructor(context: Context) {
                 onTranscript("assistant", endReason)
             } finally {
                 if (generation == voiceCallGeneration.get()) {
-                    activeVoiceCall = null
+                    activeCall = null
                     Log.i(TAG, "[VoiceCall] ended, reason=$endReason")
                     _uiState.value = _uiState.value.copy(
                         isVoiceCallActive = false,
@@ -1428,14 +2060,169 @@ class MuseGadgetController private constructor(context: Context) {
         return Result.success(Unit)
     }
 
-    /** 主动挂断当前进行中的官方原生语音通话。 */
+    /**
+     * 发起与云端 Muse 的官方 H.264 实时视频通话（SRTP 双向语音 + 下行 H.264 实时形象流）。
+     * 同样接入端侧声纹门控与独立会话连接，通话中可随时通过主通道 `sendImage` 拍照发图。
+     */
+    fun startVideoCall(
+        onSessionConnected: () -> Unit = {},
+        onConnected: (transport: String) -> Unit = {},
+        onVideoFrame: (width: Int, height: Int) -> Unit = { _, _ -> },
+        onStatusNote: (text: String) -> Unit = {},
+        onAudioLevel: (level: Float, speaking: Boolean) -> Unit = { _, _ -> },
+        onEnded: (reason: String) -> Unit = {},
+    ): Result<Unit> {
+        val pairing = store.loadPairing()
+            ?: return Result.failure(IllegalStateException("尚未完成 Muse 官方蓝牙配对，无法发起官方视频通话"))
+
+        stopVoiceCall("replaced")
+        val generation = voiceCallGeneration.incrementAndGet()
+        micMuted.set(false)
+        _uiState.value = _uiState.value.copy(isVoiceCallActive = true)
+
+        voiceCallJob = scope.launch {
+            var endReason = "ended"
+            var lastLevelEmitMs = 0L
+            var lastSpeakingState = false
+            try {
+                val targetVmId = _uiState.value.connectedVmId
+                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                Log.i(TAG, "[VideoCall] starting official realtime video call, vmId=$targetVmId")
+                onStatusNote("正在建立 Muse 官方实时视频通道...")
+
+                endReason = store.withCallSession(targetVmId) { link ->
+                    onSessionConnected()
+                    val videoSink = MuseVideoCallBridge.prepareDecoderForCall()
+                    AndroidMic24kCapture(
+                        audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    ).use { mic ->
+                        AndroidPcm24kTrack(
+                            queueFrames = 32,
+                            usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        ).use { speaker ->
+                            val diagSink = DiagnosticVoicePcmSink(speaker, "$TAG-Video")
+                            val gatedMic = VoiceprintGatedMicSource(mic) { micMuted.get() }
+                            val voiceGate = OnDeviceVoiceprintEngine.getInstance(appContext)
+                                .createCallVoiceGate { gated16k -> gatedMic.acceptGatedPcm(gated16k) }
+                            gatedMic.attachGate(voiceGate)
+
+                            val powerManager = appContext.getSystemService(PowerManager::class.java)
+                            @Suppress("DEPRECATION")
+                            val wakeLock = powerManager?.newWakeLock(
+                                PowerManager.PARTIAL_WAKE_LOCK,
+                                "Nexus:MuseVideoCall",
+                            )
+                            wakeLock?.acquire(10 * 60 * 1000L + 30_000L)
+
+                            val call = RealtimeVideoCall(
+                                session = link,
+                                deviceId = link.device.nodeId,
+                                videoSink = videoSink,
+                                threadId = null,
+                                halfDuplex = false,
+                                idleTimeoutSec = 120.0,
+                                overallTimeoutSec = 600.0,
+                                overallGraceSec = 30.0,
+                                onEvent = { ev ->
+                                    when (ev) {
+                                        is VideoCallEvent.Connected -> {
+                                            Log.i(TAG, "[VideoCall] Connected transport=${ev.transport}")
+                                            onConnected(ev.transport)
+                                        }
+                                        is VideoCallEvent.VideoFrame -> {
+                                            onVideoFrame(ev.width, ev.height)
+                                        }
+                                        is VideoCallEvent.AudioLevel -> {
+                                            val now = System.currentTimeMillis()
+                                            if (ev.speaking != lastSpeakingState || now - lastLevelEmitMs >= 85L) {
+                                                lastLevelEmitMs = now
+                                                lastSpeakingState = ev.speaking
+                                                val normalized = (ev.micRms / 4200f).coerceIn(0f, 1f)
+                                                onAudioLevel(normalized, ev.speaking)
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            if (generation != voiceCallGeneration.get()) {
+                                runCatching { call.requestHangup("replaced") }
+                                throw CancellationException("video call superseded")
+                            }
+                            activeCall = call
+                            MuseVideoCallBridge.bindKeyframeRequester {
+                                runCatching { call.requestKeyframe() }
+                            }
+                            try {
+                                call.run(gatedMic, diagSink).also { r ->
+                                    val summary = runCatching { call.summary() }.getOrNull()
+                                    Log.i(
+                                        TAG,
+                                        "[VideoCall] finished reason=$r frames=${summary?.frames ?: call.videoFrames} " +
+                                            "size=${summary?.size} fps=${summary?.fps} transport=${summary?.transport} " +
+                                            "droppedVideo=${summary?.videoDropped} droppedAudio=${call.playbackDropped}",
+                                    )
+                                }
+                            } finally {
+                                MuseVideoCallBridge.bindKeyframeRequester(null)
+                                if (generation == voiceCallGeneration.get()) activeCall = null
+                                runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+                                runCatching { voiceGate?.close() }
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                endReason = "user_hangup"
+                Log.i(TAG, "[VideoCall] cancelled by user")
+                throw ce
+            } catch (err: Throwable) {
+                endReason = "视频通话异常(${err.javaClass.simpleName})：${err.message ?: "未知错误"}"
+                Log.e(TAG, "[VideoCall] failed: $endReason", err)
+                onStatusNote(endReason)
+            } finally {
+                if (generation == voiceCallGeneration.get()) {
+                    activeCall = null
+                    Log.i(TAG, "[VideoCall] ended, reason=$endReason")
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCallActive = false,
+                        lastCallNote = "上次官方视频通话结束原因：$endReason",
+                    )
+                    onEnded(endReason)
+                } else {
+                    Log.i(TAG, "[VideoCall] stale video session ended, reason=$endReason")
+                }
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    /** 主动挂断当前进行中的官方原生语音或视频通话。 */
     fun stopVoiceCall(reason: String = "user_hangup") {
         voiceCallGeneration.incrementAndGet()
-        runCatching { activeVoiceCall?.requestHangup(reason) }
-        activeVoiceCall = null
+        runCatching { activeCall?.requestHangup(reason) }
+        activeCall = null
         voiceCallJob?.cancel()
         voiceCallJob = null
         _uiState.value = _uiState.value.copy(isVoiceCallActive = false)
+    }
+
+    /**
+     * 离线发送消息前的按需唤醒与就绪等待：
+     * 若主通道未在线，自动触发一次按需云端唤醒；确认进入苏醒态后等待云端开机并自动复连主通道，
+     * 醒来立刻放行发送；若已实锤网络故障、凭据失效或限流冷却，则立即抛出清晰原因，不白等。
+     */
+    private suspend fun prepareLinkForOfflineSend(): LinkSession? {
+        activeReusableLink()?.let { return it }
+        ensureLinkRunning()
+        val wakeState = vmWakeController.requestWake(WakeTrigger.OFFLINE_SEND)
+        if (wakeState.phase == WakePhase.WAKING && isInWaitingBackoff) {
+            triggerGentleWakeReconnect("offline_send_wake_accepted")
+        }
+        when (val waitResult = vmWakeController.awaitReadyIfWaking()) {
+            is MuseVmWakeController.WakeWaitOutcome.Online -> return activeReusableLink()
+            is MuseVmWakeController.WakeWaitOutcome.Failed -> throw IllegalStateException(waitResult.reason)
+            is MuseVmWakeController.WakeWaitOutcome.TimedOut -> return activeReusableLink()
+        }
     }
 
     /**
@@ -1454,12 +2241,14 @@ class MuseGadgetController private constructor(context: Context) {
 
         ensureChatSubscriptionRunning()
         runCatching {
-            val existing = activeChatLink
-            val receipt = if (existing != null && existing.isReadyAndOpen) {
+            val existing = prepareLinkForOfflineSend()
+            val receipt = if (existing != null) {
                 existing.sendChat(outgoingText)
             } else {
+                val freshPairing = store.loadPairing() ?: pairing
                 val targetVmId = _uiState.value.connectedVmId
-                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                    ?: lastKnownVmId
+                    ?: resolveVmId(freshPairing.accessToken, freshPairing.apiUrlV2, freshPairing.preferredVmId)
                 store.withCallSession(targetVmId) { link ->
                     link.sendChat(outgoingText)
                 }
@@ -1481,12 +2270,14 @@ class MuseGadgetController private constructor(context: Context) {
 
         ensureChatSubscriptionRunning()
         runCatching {
-            val existing = activeChatLink
-            val receipt = if (existing != null && existing.isReadyAndOpen) {
+            val existing = prepareLinkForOfflineSend()
+            val receipt = if (existing != null) {
                 existing.sendVoice(wavBytes = wavBytes, voice = true)
             } else {
+                val freshPairing = store.loadPairing() ?: pairing
                 val targetVmId = _uiState.value.connectedVmId
-                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                    ?: lastKnownVmId
+                    ?: resolveVmId(freshPairing.accessToken, freshPairing.apiUrlV2, freshPairing.preferredVmId)
                 store.withCallSession(targetVmId) { link ->
                     link.sendVoice(wavBytes = wavBytes, voice = true)
                 }
@@ -1519,12 +2310,14 @@ class MuseGadgetController private constructor(context: Context) {
         ensureLinkRunning()
         ensureChatSubscriptionRunning()
         runCatching {
-            val existing = activeChatLink
-            val receipt = if (existing != null && existing.isReadyAndOpen) {
+            val existing = prepareLinkForOfflineSend()
+            val receipt = if (existing != null) {
                 existing.sendImage(imageBytes, mimeType, null, caption, fileName, false)
             } else {
+                val freshPairing = store.loadPairing() ?: pairing
                 val targetVmId = _uiState.value.connectedVmId
-                    ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                    ?: lastKnownVmId
+                    ?: resolveVmId(freshPairing.accessToken, freshPairing.apiUrlV2, freshPairing.preferredVmId)
                 store.withCallSession(targetVmId) { link ->
                     link.sendImage(imageBytes, mimeType, null, caption, fileName, false)
                 }
@@ -1552,8 +2345,8 @@ class MuseGadgetController private constructor(context: Context) {
         runCatching {
             targetFile.parentFile?.mkdirs()
             val out = java.io.ByteArrayOutputStream()
-            val existing = activeChatLink
-            if (existing != null && existing.isReadyAndOpen) {
+            val existing = activeReusableLink()
+            if (existing != null) {
                 existing.streamTts(msgId) { chunk ->
                     if (chunk.isNotEmpty()) out.write(chunk)
                 }
@@ -1576,43 +2369,45 @@ class MuseGadgetController private constructor(context: Context) {
     }
 
     /**
-     * 将白名单通知或快递取件码通过 Muse 官方加密通道异步转发给云端 Muse。
+     * 将白名单通知或快递取件码通过 Muse 官方加密通道异步串行转发给云端 Muse。
      * 所有敏感验证码在进入本方法前已由 PrivacyRedactor 拦截。
      */
-    fun forwardNotificationToMuse(messageText: String, onResult: (Boolean) -> Unit = {}) {
+    fun forwardNotificationToMuse(
+        messageText: String,
+        onResult: (ok: Boolean, errorReason: String?) -> Unit = { _, _ -> },
+    ) {
         // 调用方是系统通知回调链：连配对读取、拉起连接与订阅都不能在其线程同步执行。
         scope.launch {
-            val pairing = store.loadPairing()
-            if (pairing == null) {
-                onResult(false)
-                return@launch
-            }
-            ensureLinkRunning()
-            ensureChatSubscriptionRunning()
-            runCatching {
-                val existing = activeChatLink
-                val receipt = if (existing != null && existing.isReadyAndOpen) {
-                    existing.sendChat(messageText)
-                } else {
-                    val targetVmId = _uiState.value.connectedVmId
-                        ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
-                    store.withCallSession(targetVmId) { link ->
-                        link.sendChat(messageText)
-                    }
+            notifForwardMutex.withLock {
+                val pairing = store.loadPairing()
+                if (pairing == null) {
+                    onResult(false, "尚未完成 Muse 官方配对")
+                    return@withLock
                 }
-                publishTurnState(turnTracker.onReceiptAccepted(receipt))
-                RingChatAndFeedStore.recordFeed(
-                    category = FeedCategory.NOTIF,
-                    title = "已提交通知给 Muse 通道",
-                    detail = messageText.take(100),
-                )
-                Log.i(TAG, "Notification submitted to Muse channel len=${messageText.length}")
-                true
-            }.onSuccess {
-                onResult(true)
-            }.onFailure { err ->
-                Log.w(TAG, "Failed to forward notification to Muse: ${err.message}")
-                onResult(false)
+                ensureLinkRunning()
+                ensureChatSubscriptionRunning()
+                runCatching {
+                    val existing = activeReusableLink()
+                    val receipt = if (existing != null) {
+                        existing.sendChat(messageText)
+                    } else {
+                        val targetVmId = _uiState.value.connectedVmId
+                            ?: resolveVmId(pairing.accessToken, pairing.apiUrlV2, pairing.preferredVmId)
+                        store.withCallSession(targetVmId) { link ->
+                            link.sendChat(messageText)
+                        }
+                    }
+                    publishTurnState(turnTracker.onReceiptAccepted(receipt))
+                    // 通知转发与拦截明细已统一归口至「设置 → 通知转发 → 转发记录」，不再往「动态」页重复刷屏。
+                    Log.i(TAG, "Notification submitted to Muse channel len=${messageText.length}")
+                    true
+                }.onSuccess {
+                    onResult(true, null)
+                }.onFailure { err ->
+                    val detail = err.message?.trim().orEmpty().ifBlank { err.javaClass.simpleName }.take(64)
+                    Log.w(TAG, "Failed to forward notification to Muse: $detail")
+                    onResult(false, "云端发送失败：$detail")
+                }
             }
         }
     }
@@ -1629,50 +2424,173 @@ class MuseGadgetController private constructor(context: Context) {
         }
 
     private fun handleServiceEvent(event: ServiceEvent) {
+        Log.i(TAG, "[ServiceEvent] $event")
+        var shouldTriggerPostRegisterSync = false
+        var shouldNotifyRegistered = false
+        var shouldTriggerAutoWake = false
+        var waitingDelayToAccelerate: Long? = null
         val current = _uiState.value
         _uiState.value = when (event) {
-            is ServiceEvent.Unpaired -> current.copy(
-                isPaired = false,
-                connectedVmId = null,
-                linkStatus = "未配对",
-            )
+            is ServiceEvent.Unpaired -> {
+                lastDisconnectReason = null
+                lastKnownVmId = null
+                vmWakeController.reset()
+                capabilitySyncJob?.cancel()
+                capabilitySyncJob = null
+                pendingCapabilitySync = false
+                activeLinkFingerprint = null
+                current.copy(
+                    isPaired = false,
+                    connectedVmId = null,
+                    linkStatus = "未配对",
+                    toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE,
+                )
+            }
             is ServiceEvent.SdkTokenChanged -> current.copy(
                 linkStatus = "SDK Token 已变更，请重新配对",
+                toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE,
             )
-            is ServiceEvent.TokenRefused -> current.copy(
-                linkStatus = "配对凭据已失效，请重新蓝牙配对",
-            )
-            is ServiceEvent.Connecting -> current.copy(
-                connectedVmId = event.vmId,
-                linkStatus = "正在连接云端 Muse 实例...",
-            )
+            is ServiceEvent.TokenRefused -> {
+                lastDisconnectReason = "配对凭据被云端拒绝（可能需要重新蓝牙配对）"
+                current.copy(
+                    connectedVmId = null,
+                    linkStatus = "配对凭据已失效，请重新蓝牙配对",
+                    toolSyncStatus = MuseToolSyncStatus.IDLE_OFFLINE,
+                )
+            }
+            is ServiceEvent.Connecting -> {
+                isInWaitingBackoff = false
+                if (event.vmId.isNotBlank()) {
+                    lastKnownVmId = event.vmId
+                }
+                // 握手阶段尚未注册成功，不提前写入 connectedVmId，避免顶栏与重连按钮闪跳误判在线。
+                val wakeStatus = resolveActiveWakeLinkStatus()
+                current.copy(
+                    connectedVmId = null,
+                    linkStatus = wakeStatus ?: "正在连接云端 Muse 实例...",
+                )
+            }
             is ServiceEvent.Registered -> {
+                isInWaitingBackoff = false
+                lastDisconnectReason = null
+                lastKnownVmId = event.vmId
+                shouldNotifyRegistered = true
                 DynamicIslandController.updateOnlineStatus(true)
-                ensureChatSubscriptionRunning()
+                ensureChatSubscriptionRunning(forceRestart = true)
+                gadgetService?.session?.let { activeLink ->
+                    val ownerKey = MuseAvatarRepository.buildOwnerKey(
+                        nodeId = store.loadPairing()?.nodeId.orEmpty(),
+                        vmId = event.vmId,
+                    )
+                    MuseAvatarRepository.syncFromSession(appContext, activeLink, ownerKey)
+                }
                 val safeName = event.museName?.ifBlank { "Muse" } ?: "Muse"
+                val latestFingerprint = currentCapabilityFingerprint()
+                val isSynced = activeLinkFingerprint == latestFingerprint && !pendingCapabilitySync
+                if (!isSynced) {
+                    shouldTriggerPostRegisterSync = true
+                }
                 current.copy(
                     connectedVmId = event.vmId,
                     museName = safeName,
                     linkStatus = "已直连云端 $safeName（官方加密通道在线）",
+                    toolSyncStatus = if (isSynced) MuseToolSyncStatus.SYNCED else current.toolSyncStatus,
+                    lastToolSyncTimeLabel = if (isSynced) formatSyncClock() else current.lastToolSyncTimeLabel,
+                    wakePhase = WakePhase.IDLE,
+                    wakeStatusMessage = "",
+                    wakeChipLabel = null,
+                    wakeCooldownSeconds = 0,
                 )
             }
             is ServiceEvent.Disconnected -> {
+                isInWaitingBackoff = false
+                vmWakeController.onServiceDisconnected()
                 DynamicIslandController.updateOnlineStatus(false)
+                val friendly = describeLinkOutcome(event.outcome)
+                lastDisconnectReason = friendly
+                if (event.outcome == jp.nuits.muse.protocol.LinkOutcome.UNREACHABLE) {
+                    shouldTriggerAutoWake = true
+                }
+                val nextSyncStatus = if (pendingCapabilitySync || capabilitySyncJob?.isActive == true) {
+                    current.toolSyncStatus
+                } else {
+                    MuseToolSyncStatus.IDLE_OFFLINE
+                }
+                val wakeStatus = resolveActiveWakeLinkStatus()
                 current.copy(
-                    linkStatus = "官方通道已断开（${event.outcome}），自动重连中...",
+                    connectedVmId = null,
+                    linkStatus = wakeStatus ?: "官方通道已断开（$friendly），自动重连中...",
+                    toolSyncStatus = nextSyncStatus,
                 )
             }
             is ServiceEvent.CommandsOmitted -> current.copy(
                 linkStatus = "在线（部分指令未注册：${event.names.joinToString()}）",
             )
-            is ServiceEvent.Waiting -> current.copy(
-                linkStatus = "官方通道等待重连（${event.delayMs / 1000}s）...",
-            )
+            is ServiceEvent.Waiting -> {
+                isInWaitingBackoff = true
+                waitingDelayToAccelerate = event.delayMs
+                val reasonSuffix = lastDisconnectReason?.let { " · $it" }.orEmpty()
+                val nextSyncStatus = if (pendingCapabilitySync || capabilitySyncJob?.isActive == true) {
+                    current.toolSyncStatus
+                } else {
+                    MuseToolSyncStatus.IDLE_OFFLINE
+                }
+                val wakeStatus = resolveActiveWakeLinkStatus()
+                current.copy(
+                    connectedVmId = null,
+                    linkStatus = wakeStatus ?: "官方通道等待重连（${event.delayMs / 1000}s）$reasonSuffix",
+                    toolSyncStatus = nextSyncStatus,
+                )
+            }
+        }
+        // 在 _uiState 更新完成后再广播给唤醒控制器，彻底消除 StateFlow 写覆盖与离线发送唤醒竞态。
+        if (shouldNotifyRegistered) {
+            vmWakeController.onServiceRegistered()
+        }
+        if (shouldTriggerAutoWake) {
+            scope.launch {
+                vmWakeController.requestWake(WakeTrigger.AUTO_UNREACHABLE)
+            }
+        }
+        waitingDelayToAccelerate?.let { delayMs ->
+            vmWakeController.onServiceWaiting(delayMs)
+        }
+        if (shouldTriggerPostRegisterSync) {
+            handleCapabilityChange(immediate = false, forceResync = false)
         }
     }
 
-    /** 向云端 Muse 注册 Nexus 原生设备指令（Commands & device.skills）。 */
-    private fun buildDeviceCommands(): List<Command> {
+    private fun describeLinkOutcome(outcome: jp.nuits.muse.protocol.LinkOutcome): String = when (outcome) {
+        jp.nuits.muse.protocol.LinkOutcome.UNREACHABLE -> "云端不可达或代理节点异常"
+        jp.nuits.muse.protocol.LinkOutcome.AUTH_REJECTED -> "认证被拒，请检查凭据或重新配对"
+        jp.nuits.muse.protocol.LinkOutcome.FORBIDDEN -> "无访问权限，请检查账号或重新配对"
+        jp.nuits.muse.protocol.LinkOutcome.UNPAIRED -> "云端已解除此设备配对"
+        jp.nuits.muse.protocol.LinkOutcome.CLOSED -> "连接被远端关闭"
+        jp.nuits.muse.protocol.LinkOutcome.STOPPED -> "连接已停止"
+    }
+
+    /**
+     * 工具执行层二次硬拦截：
+     * 哪怕处于防抖同步窗口期、通话延迟同步期，或云端缓存旧指令强行调用，仍第一时间拦截并留痕。
+     */
+    private suspend fun executeGuardedTool(toolId: String, block: suspend () -> JSONObject): JSONObject {
+        if (toolId !in effectiveAuthorizedTools()) {
+            val displayName = MuseToolCatalog.tools.firstOrNull { it.id == toolId }?.name ?: toolId
+            Log.w(TAG, "[ToolGate] rejected disabled tool=$toolId")
+            RingChatAndFeedStore.recordFeed(
+                category = FeedCategory.SKILL,
+                title = "已拦截未授权工具：$displayName",
+                detail = "$toolId 当前处于关闭状态，已拒绝云端调用",
+                accentHex = 0xFFFBBF24L,
+            )
+            return MuseToolPermissionPolicy.buildDisabledPayload(toolId)
+        }
+        return block()
+    }
+
+    /** 向云端 Muse 注册当前已授权的 Nexus 原生设备指令（Commands & device.skills）。 */
+    private fun buildDeviceCommands(link: LinkSession): List<Command> {
+        val enabledToolIds = effectiveAuthorizedTools()
         fun sdkDescription(toolId: String): String {
             val base = MuseToolCatalog.tools.first { it.id == toolId }.sdkDescription
             if (toolId != "nexus.status") return base
@@ -1692,29 +2610,40 @@ class MuseGadgetController private constructor(context: Context) {
                 "greeting_text" to Parameter(JsonType.STRING, "Reason or greeting displayed on incoming screen"),
             ),
         ) { args ->
-            val fallbackName = _uiState.value.museName?.ifBlank { "Muse" } ?: "Muse"
-            val caller = args.optString("caller_name", fallbackName).ifBlank { fallbackName }
-            val mode = args.optString("mode", "normal").ifBlank { "normal" }
-            val greeting = args.optString("greeting_text", "")
-            incomingRingHandler?.invoke(caller, mode, greeting)
-            JSONObject().put("status", "ringing")
+            executeGuardedTool("nexus.ring") {
+                val fallbackName = _uiState.value.museName?.ifBlank { "Muse" } ?: "Muse"
+                val caller = args.optString("caller_name", fallbackName).ifBlank { fallbackName }
+                val mode = args.optString("mode", "normal").ifBlank { "normal" }
+                val greeting = args.optString("greeting_text", "")
+                incomingRingHandler?.invoke(caller, mode, greeting)
+                JSONObject().put("status", "ringing")
+            }
         }
 
         val sendVoiceCmd = Command(
             name = "nexus.send_voice",
             description = sdkDescription("nexus.send_voice"),
             optional = mapOf(
-                "text" to Parameter(JsonType.STRING, "Spoken transcript text for the voice bubble"),
-                "audio_base64" to Parameter(JsonType.STRING, "Optional inline Base64 MP3/WAV/M4A audio bytes"),
-                "message_id" to Parameter(JsonType.STRING, "Optional cloud message ID to fetch official voice audio"),
+                "text" to Parameter(JsonType.STRING, "Transcript for the audio already supplied in audio_base64"),
+                "audio_base64" to Parameter(JsonType.STRING, "Base64 MP3/WAV/M4A audio bytes explicitly supplied by the caller"),
             ),
         ) { args ->
-            val text = args.optString("text", "").trim()
-            val b64 = args.optString("audio_base64", "").trim()
-            val msgId = args.optString("message_id", "").trim()
-            when {
-                b64.isNotBlank() -> {
-                    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            executeGuardedTool("nexus.send_voice") {
+                val text = args.optString("text", "").trim()
+                val b64 = args.optString("audio_base64", "").trim()
+                val bytes = if (b64.isNotBlank()) {
+                    runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull()
+                } else {
+                    null
+                }
+                if (bytes == null || bytes.isEmpty()) {
+                    // 关键约束：没有现成音频时绝不预标记下一条文本，也不猜测云端消息 ID 去请求 streamTts。
+                    // 官方原生语音会自带音频附件；缺失音频应让 Muse 如实告知，而不是制造幽灵语音气泡。
+                    JSONObject()
+                        .put("status", "error")
+                        .put("error", "audio_required")
+                        .put("message", "No audio data was supplied. This tool does not convert text to speech, does not fetch audio by message_id, and must not be used to pre-mark a future reply. For a spoken reply, use Muse's native voice mode directly; Nexus renders official audio attachments automatically.")
+                } else {
                     val id = "mv_${System.currentTimeMillis()}"
                     val file = File(File(appContext.cacheDir, "tts"), "$id.mp3").apply {
                         parentFile?.mkdirs()
@@ -1733,27 +2662,6 @@ class MuseGadgetController private constructor(context: Context) {
                     )
                     JSONObject().put("status", "voice_bubble_delivered").put("duration_sec", dur)
                 }
-                msgId.isNotBlank() -> {
-                    val saved = RingChatAndFeedStore.upsertCloudAssistantMessage(
-                        cloudMessageId = msgId,
-                        text = text.ifBlank { "语音消息" },
-                        streaming = false,
-                        isVoiceMessage = true,
-                    )
-                    scope.launch {
-                        val file = File(File(appContext.cacheDir, "tts"), "${saved.id}.mp3")
-                        synthesizeReplySpeech(msgId, file).onSuccess { f ->
-                            val dur = ChatVoicePlayer.readAudioDurationSec(f)
-                            RingChatAndFeedStore.attachTtsAudio(saved.id, f.absolutePath, dur, asVoiceBubble = true)
-                        }
-                    }
-                    JSONObject().put("status", "voice_bubble_queued")
-                }
-                else -> {
-                    // 标记接下来的云端文本回复自动渲染为官方原声语音气泡
-                    pendingVoiceNoteFlagUntilMs = System.currentTimeMillis() + 30_000L
-                    JSONObject().put("status", "next_reply_marked_as_voice_bubble")
-                }
             }
         }
 
@@ -1761,7 +2669,9 @@ class MuseGadgetController private constructor(context: Context) {
             name = "nexus.status",
             description = sdkDescription("nexus.status"),
         ) {
-            butlerSkills.readDeviceStatus()
+            executeGuardedTool("nexus.status") {
+                butlerSkills.readDeviceStatus()
+            }
         }
 
         val alertCmd = Command(
@@ -1776,12 +2686,14 @@ class MuseGadgetController private constructor(context: Context) {
                 "duration_sec" to Parameter(JsonType.INTEGER, "Display duration in seconds (3..15)"),
             ),
         ) { args ->
-            butlerSkills.showDynamicAlert(
-                title = args.optString("title", "Muse 提醒"),
-                message = args.optString("message", ""),
-                accent = args.optString("accent", "sky"),
-                durationSec = args.optInt("duration_sec", 6),
-            )
+            executeGuardedTool("nexus.alert") {
+                butlerSkills.showDynamicAlert(
+                    title = args.optString("title", "Muse 提醒"),
+                    message = args.optString("message", ""),
+                    accent = args.optString("accent", "sky"),
+                    durationSec = args.optInt("duration_sec", 6),
+                )
+            }
         }
 
         val setAlarmCmd = Command(
@@ -1795,11 +2707,13 @@ class MuseGadgetController private constructor(context: Context) {
                 "message" to Parameter(JsonType.STRING, "Alarm label"),
             ),
         ) { args ->
-            butlerSkills.setSystemAlarm(
-                hour = args.optInt("hour", -1),
-                minute = args.optInt("minute", -1),
-                message = args.optString("message", "Muse 提醒闹钟"),
-            )
+            executeGuardedTool("nexus.set_alarm") {
+                butlerSkills.setSystemAlarm(
+                    hour = args.optInt("hour", -1),
+                    minute = args.optInt("minute", -1),
+                    message = args.optString("message", "Muse 提醒闹钟"),
+                )
+            }
         }
 
         val openAppCmd = Command(
@@ -1809,7 +2723,9 @@ class MuseGadgetController private constructor(context: Context) {
                 "app" to Parameter(JsonType.STRING, "App name (e.g. 微信, 网易云音乐) or Android package name"),
             ),
         ) { args ->
-            butlerSkills.openInstalledApp(args.optString("app", ""))
+            executeGuardedTool("nexus.open_app") {
+                butlerSkills.openInstalledApp(args.optString("app", ""))
+            }
         }
 
         val clipboardCmd = Command(
@@ -1822,10 +2738,12 @@ class MuseGadgetController private constructor(context: Context) {
                 "label" to Parameter(JsonType.STRING, "Clipboard label"),
             ),
         ) { args ->
-            butlerSkills.setClipboardText(
-                text = args.optString("text", ""),
-                label = args.optString("label", "Nexus"),
-            )
+            executeGuardedTool("nexus.set_clipboard") {
+                butlerSkills.setClipboardText(
+                    text = args.optString("text", ""),
+                    label = args.optString("label", "Nexus"),
+                )
+            }
         }
 
         val sendFileCmd = Command(
@@ -1842,24 +2760,196 @@ class MuseGadgetController private constructor(context: Context) {
                 "caption" to Parameter(JsonType.STRING, "Short note displayed on Dynamic Island"),
             ),
         ) { args ->
-            val transferId = "mft_${System.currentTimeMillis()}"
-            val req = IncomingFileRequest(
-                transferId = transferId,
-                fileName = args.optString("file_name", "").trim(),
-                mimeType = args.optString("mime_type", "application/octet-stream").ifBlank { "application/octet-stream" },
-                sizeBytes = args.optLong("size_bytes", 0L).coerceAtLeast(0L),
-                url = args.optString("url", "").trim().ifBlank { null },
-                contentBase64 = args.optString("content_base64", "").trim().ifBlank { null },
-                caption = args.optString("caption", "").trim().ifBlank { null },
-            )
-            val outcome = incomingFileHandler?.invoke(req) ?: "service_not_ready"
-            JSONObject()
-                .put("status", outcome)
-                .put("transfer_id", transferId)
-                .put("file_name", req.fileName)
+            executeGuardedTool("nexus.send_file") {
+                val seq = fileTransferSeq.incrementAndGet()
+                val transferId = "mft_${System.currentTimeMillis()}_$seq"
+                val req = IncomingFileRequest(
+                    transferId = transferId,
+                    fileName = args.optString("file_name", "").trim(),
+                    mimeType = args.optString("mime_type", "application/octet-stream").ifBlank { "application/octet-stream" },
+                    sizeBytes = args.optLong("size_bytes", 0L).coerceAtLeast(0L),
+                    url = args.optString("url", "").trim().ifBlank { null },
+                    contentBase64 = args.optString("content_base64", "").trim().ifBlank { null },
+                    caption = args.optString("caption", "").trim().ifBlank { null },
+                )
+                val outcome = incomingFileHandler?.invoke(req) ?: "service_not_ready"
+                JSONObject()
+                    .put("status", outcome)
+                    .put("transfer_id", transferId)
+                    .put("file_name", req.fileName)
+            }
         }
 
-        return listOf(ringCmd, sendVoiceCmd, statusCmd, alertCmd, setAlarmCmd, openAppCmd, clipboardCmd, sendFileCmd)
+        val soundPlayCmd = MuseSoundPlayerBridge.buildCommand(appContext, link)
+
+        val vibrateCmd = Command(
+            name = "nexus.vibrate",
+            description = sdkDescription("nexus.vibrate"),
+            optional = mapOf(
+                "pattern" to Parameter(JsonType.STRING, "Vibration pattern: tap, double, urgent, or find_phone"),
+                "message" to Parameter(JsonType.STRING, "Optional short note displayed on Dynamic Island"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.vibrate") {
+                butlerSkills.vibratePhone(
+                    pattern = args.optString("pattern", "double"),
+                    message = args.optString("message", ""),
+                )
+            }
+        }
+
+        val setTimerCmd = Command(
+            name = "nexus.set_timer",
+            description = sdkDescription("nexus.set_timer"),
+            required = mapOf(
+                "seconds" to Parameter(JsonType.INTEGER, "Countdown duration in seconds (1..86400)"),
+            ),
+            optional = mapOf(
+                "message" to Parameter(JsonType.STRING, "Timer label"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.set_timer") {
+                butlerSkills.setSystemTimer(
+                    seconds = args.optInt("seconds", -1),
+                    message = args.optString("message", "Muse 倒计时"),
+                )
+            }
+        }
+
+        val flashlightCmd = Command(
+            name = "nexus.flashlight",
+            description = sdkDescription("nexus.flashlight"),
+            required = mapOf(
+                "action" to Parameter(JsonType.STRING, "Flashlight action: on, off, toggle, or blink"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.flashlight") {
+                butlerSkills.controlFlashlight(args.optString("action", ""))
+            }
+        }
+
+        val mediaControlCmd = Command(
+            name = "nexus.media_control",
+            description = sdkDescription("nexus.media_control"),
+            required = mapOf(
+                "action" to Parameter(JsonType.STRING, "Media control action: play_pause, play, pause, next, or previous"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.media_control") {
+                butlerSkills.controlMediaPlayback(args.optString("action", ""))
+            }
+        }
+
+        val setVolumeCmd = Command(
+            name = "nexus.set_volume",
+            description = sdkDescription("nexus.set_volume"),
+            optional = mapOf(
+                "level_percent" to Parameter(JsonType.INTEGER, "Target media volume percent (0..100)"),
+                "delta_percent" to Parameter(JsonType.INTEGER, "Relative volume change percent (-100..100)"),
+                "mute" to Parameter(JsonType.BOOLEAN, "True to mute media volume, false to restore audible level"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.set_volume") {
+                val level = if (args.has("level_percent") && !args.isNull("level_percent")) args.optInt("level_percent") else null
+                val delta = if (args.has("delta_percent") && !args.isNull("delta_percent")) args.optInt("delta_percent") else null
+                val mute = if (args.has("mute") && !args.isNull("mute")) args.optBoolean("mute") else null
+                butlerSkills.adjustMediaVolume(levelPercent = level, deltaPercent = delta, mute = mute)
+            }
+        }
+
+        val createEventCmd = Command(
+            name = "nexus.create_event",
+            description = sdkDescription("nexus.create_event"),
+            required = mapOf(
+                "title" to Parameter(JsonType.STRING, "Calendar event title"),
+                "start_time" to Parameter(JsonType.STRING, "Start time in YYYY-MM-DD HH:mm or ISO-8601 format"),
+            ),
+            optional = mapOf(
+                "duration_minutes" to Parameter(JsonType.INTEGER, "Duration in minutes (5..1440, default 60)"),
+                "location" to Parameter(JsonType.STRING, "Optional event location"),
+                "description" to Parameter(JsonType.STRING, "Optional event notes"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.create_event") {
+                val dur = if (args.has("duration_minutes") && !args.isNull("duration_minutes")) {
+                    args.optInt("duration_minutes")
+                } else {
+                    null
+                }
+                butlerSkills.createCalendarEventDraft(
+                    title = args.optString("title", ""),
+                    startTime = args.optString("start_time", ""),
+                    durationMinutes = dur,
+                    location = args.optString("location", ""),
+                    description = args.optString("description", ""),
+                )
+            }
+        }
+
+        val openUrlCmd = Command(
+            name = "nexus.open_url",
+            description = sdkDescription("nexus.open_url"),
+            required = mapOf(
+                "url" to Parameter(JsonType.STRING, "Validated public https:// URL"),
+            ),
+            optional = mapOf(
+                "title" to Parameter(JsonType.STRING, "Optional short label shown on Dynamic Island"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.open_url") {
+                butlerSkills.openSafeHttpsUrl(
+                    url = args.optString("url", ""),
+                    title = args.optString("title", ""),
+                )
+            }
+        }
+
+        val navigateCmd = Command(
+            name = "nexus.navigate",
+            description = sdkDescription("nexus.navigate"),
+            optional = mapOf(
+                "destination" to Parameter(JsonType.STRING, "Destination name or address"),
+                "latitude" to Parameter(JsonType.NUMBER, "Target latitude (-90..90)"),
+                "longitude" to Parameter(JsonType.NUMBER, "Target longitude (-180..180)"),
+            ),
+        ) { args ->
+            executeGuardedTool("nexus.navigate") {
+                val lat = if (args.has("latitude") && !args.isNull("latitude")) args.optDouble("latitude", Double.NaN).takeIf { it.isFinite() } else null
+                val lng = if (args.has("longitude") && !args.isNull("longitude")) args.optDouble("longitude", Double.NaN).takeIf { it.isFinite() } else null
+                butlerSkills.openMapNavigation(
+                    destination = args.optString("destination", ""),
+                    latitude = lat,
+                    longitude = lng,
+                )
+            }
+        }
+
+        val allCommands = listOf(
+            ringCmd,
+            sendVoiceCmd,
+            statusCmd,
+            alertCmd,
+            setAlarmCmd,
+            openAppCmd,
+            clipboardCmd,
+            sendFileCmd,
+            soundPlayCmd,
+            vibrateCmd,
+            setTimerCmd,
+            flashlightCmd,
+            mediaControlCmd,
+            setVolumeCmd,
+            createEventCmd,
+            openUrlCmd,
+            navigateCmd,
+        ) + dev.ringagent.app.control.PhoneControlCommandBuilder.buildCommands(
+            appContext = appContext,
+            sdkDescription = ::sdkDescription,
+            executeGuardedTool = ::executeGuardedTool,
+        )
+        val filtered = allCommands.filter { it.name in enabledToolIds }
+        Log.i(TAG, "[ToolSync] registering ${filtered.size}/${allCommands.size} commands: ${filtered.joinToString { it.name }}")
+        return filtered
     }
 
     private fun buildInitialState(): MuseSdkUiState {
@@ -1882,6 +2972,7 @@ class MuseGadgetController private constructor(context: Context) {
         private const val MAX_INBOUND_IMAGE_BYTES = 32L * 1024L * 1024L
         private const val MAX_INBOUND_AUDIO_BYTES = 64L * 1024L * 1024L
         private const val MAX_RECEIPT_ID_LENGTH = 512
+        private val fileTransferSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
         @Volatile
         private var instance: MuseGadgetController? = null

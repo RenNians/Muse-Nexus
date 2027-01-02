@@ -19,12 +19,13 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Android 11+ 包可见性：仅声明需要查询可启动应用，用于通知转发列表和按应用名打开应用。 -->
+    <!-- Android 11+ 包可见性：仅声明需要查询可启动应用，以及检测可选 Shizuku 客户端。 -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -54,6 +55,13 @@
             android:showWhenLocked="true"
             android:theme="@style/Theme.Nexus"
             android:turnScreenOn="true" />
+
+        <!-- 官方实时视频通话全屏界面（H.264 硬件渲染 + 通话内拍图发给 Muse） -->
+        <activity
+            android:name=".MuseVideoCallActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Nexus" />
 
         <!-- 透明数字助理与快捷键唤醒入口：直接拉起顶部灵动岛通话，无底部流光浮层 -->
         <activity
@@ -90,6 +98,17 @@
             android:exported="false"
             android:foregroundServiceType="dataSync|microphone" />
 
+        <!-- 为本地已保存文件提供安全只读 content:// URI 授权，支持系统快捷打开 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- 通知与短信白名单转发监听服务（本地脱敏拦截验证码，仅放行白名单与取件码等） -->
         <service
             android:name=".RingNotificationListenerService"
@@ -100,5 +119,61 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- 可选：最小权限灵动岛无障碍覆盖层服务（不读屏，仅在状态栏上方绘制并响应前摄挖孔区交互） -->
+        <service
+            android:name=".island.DynamicIslandAccessibilityService"
+            android:exported="true"
+            android:label="@string/dynamic_island_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/dynamic_island_accessibility_config" />
+        </service>
+
+        <!-- 可选：独立的 6B 实验性受控手机操控无障碍服务（与零读屏灵动岛服务物理隔离，默认未开启） -->
+        <service
+            android:name=".control.PhoneControlAccessibilityService"
+            android:exported="true"
+            android:label="@string/phone_control_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/phone_control_accessibility_config" />
+        </service>
+
+        <!-- 桌面伴侣小组件（4×2 宽卡）：展示同步特写形象、在线状态与一键对话/语音/视频通话入口 -->
+        <receiver
+            android:name=".widget.NexusAppWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_nexus_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.ringagent.widget.ACTION_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nexus_app_widget_info" />
+        </receiver>
+
+        <!-- 桌面迷你小组件（2×2 方卡）：大圆特写头像 + 对话/视频快捷双键 -->
+        <receiver
+            android:name=".widget.NexusCompactWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_nexus_compact_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.ringagent.widget.ACTION_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nexus_compact_widget_info" />
+        </receiver>
     </application>
 </manifest>

@@ -2,6 +2,55 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.7.2-beta] - 2027-01-02
+
+面向广大 Android 用户的重大功能与体验预发布：全面升级官方 Muse Gadget SDK `v0.5.1`，补齐多状态 3D 动态形象、实时视频通话、桌面双尺寸小组件、工具隐私授权中心、模块化零读屏灵动岛、独立入站文件气泡、实验性受控手机操控（无障碍 / Shizuku ADB / Root 三引擎）及云端休眠按需唤醒与 401 死锁根治。沿用同一升级签名，支持从 `v0.7.0-beta` / `v0.7.1-beta` 直接覆盖安装且保留本地数据。
+
+### 新增 / Added
+
+- **可观测云端休眠按需唤醒（根治 401 锁死 10 分钟死锁）**：
+  - 仅调用官方 SDK `v0.5.1` 公开接口 `MuseApi.wakeVm(...)` 与并发安全的 `GadgetStateStore.refresh(pairing)`；当「云端休眠 + 本地 accessToken 过期」并发触发 401 时，自动刷新凭据并补发唤醒，彻底打破官方 `WakeGate` 静默锁死 10–12.5 分钟的死循环；
+  - 支持断连 `UNREACHABLE` 自动诊断唤醒、离线发消息顺手唤醒并等待云端就绪自动送出、连接设置页「唤醒并重连」一键触发；严格遵守 30 秒节流与服务端 `Retry-After` 冷却倒计时，在 15–40 秒冷启动窗口内温和压缩超长退避（不粗暴打断正常握手）；
+  - 清晰区分「云端苏醒中」「排队冷却倒计时」「配对凭据失效」「实例不可用（403/404）」与「无法连通官方服务器（本地网络或代理异常）」，同步联动聊天顶栏微胶囊、动态形象苏醒动画与灵动岛 3 秒轻提示。
+- **实验性受控手机操控（默认关闭，三引擎热切换）**：
+  - 支持 **无障碍（独立隔离服务，零影响灵动岛零读屏权限） / Shizuku（免 Root ADB） / Root（严格命令白名单，无通用 Shell）** 三引擎随时热切换；
+  - 完整安全围栏：首次开启风险弹窗确认、默认空白应用白名单、不可绕过的支付/银行/验证码/锁屏/安全设置硬黑名单、低/中/高三级操作确认策略（支持 10 分钟会话免确认）、低 Token `ref` UI 树与可选 SoM 截图（≤ 64 KiB）、灵动岛实时状态条与红色一键急停（Kill Switch）、0.6 秒点击/滑动可视化轨迹反馈与 100 条本地操作审计日志。
+- **官方 SDK v0.5.1 全套伴侣体验**：
+  - **多状态 3D 动态形象（v2）**：同步官方全套状态短片（待机/苏醒/工作/创作/协作/里程碑）并跟随云端状态实时切换；聊天居中悬浮动态顶栏支持点击进入全屏 3D 舞台预览与所见即所得尺寸/顶距/缩放微调；
+  - **实时视频通话与通话内拍图发图**：接入 `RealtimeVideoCall` 硬件 H.264 渲染，支持通话内拍照或从相册选图确认发送；
+  - **官方短音效与桌面双尺寸小组件**：接入 `sound.play`（含 220ms 唤醒回声防护），新增 4×2 宽卡与 2×2 方卡自适应桌面伴侣小组件与一键固定。
+- **23 项原生工具统一隐私授权中心**：协议层动态过滤、设备指令提示词同步隐藏与执行层二次硬拦截三层一致；常规 17 项工具默认 5 开 12 关、实验性 6 项手机操控默认关闭；新增震动、倒计时、手电筒、媒体控制、音量、日历草稿、公网 HTTPS 外链、通用 `geo:` 导航；手机状态扩展至 13 项逐项授权。
+- **聊天阅读、入站文件总账本与模块化灵动岛**：
+  - 纯 Kotlin 块级/行内 Markdown AST 渲染引擎（滚表、`<details>` 折叠块、任务列表、安全外链）、全屏边到边看图缩放与一键保存到 `相册/Pictures/Nexus`、失败消息原地「重新发送 / 编辑后发送」；
+  - 打通 `nexus.send_file` 与官方加密文件附件，每文件独立持久气泡（进度、取消/重试/重新下载、保存路径标注、系统快捷打开）；
+  - 灵动岛模块化重构与跨机型挖孔几何适配，支持零读屏 `TYPE_ACCESSIBILITY_OVERLAY` 挖孔融合（高于状态栏且不遮挡通知栏下拉）与普通悬浮窗自动降级。
+- **通知转发中心重构与动态解耦**：独立三标签设置页（规则与分类 / 应用管理 / 转发记录），支持群组汇总解析、Android 15/16 隐藏敏感通知拦截、7 类分拣与 50 条内存环形记录，常规转发不再刷屏动态页。
+
+### 修复 / Fixed
+
+- **根治离线中文唤醒词开屏必闪退**：新增 `WakeWordKeywordCompiler` 纯 Kotlin 安全词表编译器与临时文件原子落盘，拦截含空格或越界音素的自定义中文唤醒词，避免 `sherpa-onnx` 原生解析直接 `exit(-1)` 强杀进程。
+- **修复聊天消息排序错乱与重复气泡**：统一按权威时间合并排序并去重 `assistant-msg-` 与重连历史差异，修复通话内发图重复气泡问题；气泡右下角常驻精确 `HH:mm` 与投递态。
+- **修复握手阶段误判在线闪跳**：`ServiceEvent.Connecting` 不再提前写入 `connectedVmId`，消除离线重连期间顶栏绿灯与重连按钮闪跳。
+- **生成状态中文化与官方原声语音修复**：通用英文活动文案映射为自然中文，带官方音频附件的回复直走原声不再误调旧 `streamTts`，清理重复通用占位标题。
+
+### 验证 / Verification
+
+- 全量 JVM 单元测试（33 个测试类 / 234 项用例）通过，仓库开源门禁（`scripts/check_repository.py`）、`:app:lintDebug` 与 `:app:assembleRelease` 全部通过。
+- B1、阶段一至阶段六 A、离线唤醒词热修及阶段 6B 基础界面/灵动岛急停均已在真实 Android 16 设备通过保留数据覆盖安装实测；本版本新合入的「云端休眠按需唤醒与 401 死锁修复」以及「受控手机操控端到端长流程真机交互」已通过纯逻辑单测与编译/Lint 校验，真机联网长流程待下载安装后进一步实测反馈。
+
+### 已知限制 / Known limitations
+
+- 受控手机操控属于实验性能力（默认关闭），不同厂商 ROM 对无障碍手势、输入法注入或 Shizuku 后台保活的策略存在差异，遇到兼容问题请附机型、系统版本与审计日志反馈。
+- 本版本为 ARM 预发布（Android 9 / API 28+）；云端 VM 冷启动实际耗时取决于官方云端资源调度（通常约 15–40 秒）。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.7.2-beta (public pre-release)
+
+Major feature and reliability pre-release upgrading to official Muse Gadget SDK `v0.5.1`. Highlights: observable on-demand cloud VM wake controller (resolves the hibernation + expired-token 401 deadlock via official `MuseApi.wakeVm` and `GadgetStateStore.refresh`, respects `Retry-After`, and surfaces clear status across chat header, avatar animation, connection settings, and Dynamic Island); opt-in experimental controlled phone control with hot-switchable Accessibility / Shizuku ADB / Root engines, empty-by-default whitelist, unbypassable payment/lockscreen blacklist, 3-tier confirmations, red Kill Switch, and audit log; multi-state 3D dynamic avatars, H.264 real-time video calls with in-call photo sending, 4×2 & 2×2 home-screen widgets, 23-tool privacy authorization center, Markdown AST renderer, persistent per-file inbound bubbles, modular zero-screen-read cutout Dynamic Island, 3-tab notification forwarding center, chat timeline ordering/dedup fixes, and a safe keyword compiler fixing the sherpa-onnx startup crash. Reuses the existing upgrade signing chain for in-place updates without clearing data.
+
 ## [0.7.1-beta] - 2027-01-01
 
 在 v0.7.0-beta 之后补强真实回复状态、官方语音控制与发布文档；沿用同一升级签名，可直接覆盖安装，不需要清除数据。

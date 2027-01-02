@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">Nexus</string>
+    <string name="dynamic_island_a11y_label">Nexus 灵动岛覆盖层</string>
+    <string name="dynamic_island_a11y_description">仅用于在屏幕顶部前摄挖孔区域上方绘制可交互的 Nexus 灵动岛胶囊，不读取任何屏幕文字、聊天记录或密码内容。</string>
+    <string name="phone_control_a11y_label">Nexus 实验性手机操控</string>
+    <string name="phone_control_a11y_description">仅在用户主动开启实验性受控手机操控并手动放行白名单应用时，用于读取脱敏界面结构并执行点击、滑动、输入与受控截屏；锁屏、金融支付、系统安全设置与密码框始终硬拦截。</string>
+    <string name="widget_nexus_label">Nexus 伴侣卡片 (4×2)</string>
+    <string name="widget_nexus_description">在手机桌面显示同步的 Muse 上半身特写形象与在线状态，一键发起对话、语音通话或实时视频通话。</string>
+    <string name="widget_nexus_compact_label">Nexus 迷你卡片 (2×2)</string>
+    <string name="widget_nexus_compact_description">精致 2×2 方形桌面卡片，居中显示 Muse 特写头像与状态，一键进入对话或实时视频通话。</string>
 </resources>

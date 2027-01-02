@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,6 +40,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -51,21 +54,32 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -112,6 +126,8 @@ import androidx.compose.ui.unit.sp
 import dev.ringagent.app.ChatRole
 import dev.ringagent.app.ChatAttachmentPolicy
 import dev.ringagent.app.ChatInboundAudio
+import dev.ringagent.app.ChatInboundFile
+import dev.ringagent.app.ChatDeliveryPolicy
 import dev.ringagent.app.ChatDeliveryStatus
 import dev.ringagent.app.ChatDraft
 import dev.ringagent.app.ChatDraftPolicy
@@ -121,8 +137,13 @@ import dev.ringagent.app.ChatTimeline
 import dev.ringagent.app.ChatUnread
 import dev.ringagent.app.ChatUiMessage
 import dev.ringagent.app.ChatVoicePlayer
+import dev.ringagent.app.DeviceStatusPermissions
+import dev.ringagent.app.InboundFilePolicy
+import dev.ringagent.app.InboundFileStatus
 import dev.ringagent.app.InboundVoicePlaybackState
+import dev.ringagent.app.MuseChatPresentation
 import dev.ringagent.app.MuseTurnState
+import dev.ringagent.app.MuseVoicePolicy
 import dev.ringagent.app.PendingChatImage
 import dev.ringagent.app.PendingChatImageState
 import dev.ringagent.app.RingChatAndFeedStore
@@ -157,7 +178,10 @@ fun ChatScreen(
     ui: RingAppUiState,
     actions: RingAppActions,
     bottomBarInset: Dp,
+    avatarPreviewOpen: Boolean = false,
+    onOpenAvatarPreview: () -> Unit = {},
     onJumpToConnectionSettings: () -> Unit,
+    onOpenImagePreview: (ChatImagePreviewRequest) -> Unit,
 ) {
     val theme = LocalRingTheme.current
     val scope = rememberCoroutineScope()
@@ -178,6 +202,7 @@ fun ChatScreen(
     val replyTarget = remember(ui.chatMessages, replyToId.value) {
         ChatDraftPolicy.resolveReply(ui.chatMessages, replyToId.value)
     }
+    var editingFailedMessage by remember { mutableStateOf<ChatUiMessage?>(null) }
 
     // 输入停顿后落盘，切标签或进程被回收后可恢复；离开页面时立即补写最后一次改动。
     LaunchedEffect(Unit) {
@@ -287,59 +312,13 @@ fun ChatScreen(
         }
     }
 
+    val statusTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val headerVisualHeight = (ui.appearance.chatAvatarSizeDp.coerceIn(54f, 96f) +
+        ui.appearance.chatAvatarTopOffsetDp.coerceIn(0f, 28f) + 46f).dp
+    val topOverlayClearance = statusTopPadding + headerVisualHeight + (if (!ui.museUi.isPaired) 64.dp else 0.dp)
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // 1. 贴顶 Apple 风格导航栏
-        ChatTopNavigationBar(
-            name = displayName,
-            museOnline = museOnline,
-            isPaired = ui.museUi.isPaired,
-            callActive = ui.museCallActive,
-            turnState = ui.cloudTurnState,
-            pendingCount = ui.pendingChatCount,
-            onCallClick = actions.onStartMuseDirectCall,
-            onHeaderClick = onJumpToConnectionSettings,
-        )
-
-        if (!ui.museUi.isPaired) {
-            LiquidGlassCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .bouncyClick(onClick = onJumpToConnectionSettings),
-                cornerRadius = 12.dp,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "尚未连接云端 Muse 设备",
-                            color = theme.textPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "前往「设置 → 连接与配对」完成一次官方蓝牙配对",
-                            color = theme.textSecondary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = null,
-                        tint = theme.accentPrimary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-        }
-
-        // 2. reverseLayout=true 消息流（首帧即钉死在最新一条消息底部，零分批跳动）
+        // 1. 沉浸式消息区 + 悬浮居中动态形象顶栏（聊天流柔和从顶栏下方穿行）
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -349,7 +328,12 @@ fun ChatScreen(
                 state = listState,
                 reverseLayout = true,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = topOverlayClearance,
+                    bottom = 14.dp,
+                ),
                 verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom),
             ) {
                 items(
@@ -360,33 +344,48 @@ fun ChatScreen(
                             msg.role == ChatRole.SYSTEM -> "system"
                             msg.role == ChatRole.USER &&
                                 (!msg.localImagePath.isNullOrBlank() || msg.inboundImages.isNotEmpty()) -> "user_image"
-                            msg.isVoiceMessage -> "assistant_voice"
+                            msg.isVoiceMessage && msg.inboundAudios.isEmpty() -> "assistant_voice"
+                            msg.inboundFile != null -> "assistant_file"
                             msg.inboundImages.isNotEmpty() || msg.widgets.isNotEmpty() || msg.inboundAudios.isNotEmpty() -> "assistant_rich"
                             msg.role == ChatRole.USER -> "user_text"
                             else -> "assistant_text"
                         }
                     },
                 ) { msg ->
+                    val mark = timeline.marksById[msg.id]
                     ChatBubbleRow(
                         message = msg,
                         assistantName = displayName,
-                        timeDividerLabel = timeline.marksById[msg.id]?.takeIf { it.showDivider }?.label,
+                        timeDividerLabel = mark?.takeIf { it.showDivider }?.label,
+                        messageTimeLabel = mark?.timeLabel ?: ChatTimeline.formatMessageTime(msg.timestampMs),
                         isLoadingTts = ui.loadingTtsMessageId == msg.id,
                         inboundPlayback = ui.inboundPlayback,
                         onPlayVoice = { actions.onPlayMessageTts(msg) },
                         onSeekVoice = { positionMs -> actions.onSeekMessageTts(msg.id, positionMs) },
                         onSetVoiceSpeed = { speed -> actions.onSetMessageTtsSpeed(msg.id, speed) },
                         onRetry = { actions.onRetryChatMessage(msg) },
+                        onEditAndResend = { editingFailedMessage = msg },
+                        onPreviewImage = { path, mime ->
+                            onOpenImagePreview(ChatImagePreviewRequest(localPath = path, mimeType = mime))
+                        },
                         onSubmitWidget = actions.onSubmitWidgetSelection,
                         onRetryInboundImage = actions.onRetryInboundImage,
                         onToggleInboundAudio = { audio -> actions.onToggleInboundAudio(msg, audio) },
                         onSeekInboundAudio = actions.onSeekInboundAudio,
                         onSetInboundAudioSpeed = actions.onSetInboundAudioSpeed,
                         onRetryInboundAudio = actions.onRetryInboundAudio,
+                        onDownloadInboundFile = actions.onDownloadInboundFile,
+                        onCancelInboundFile = actions.onCancelInboundFile,
+                        onOpenInboundFile = actions.onOpenInboundFile,
                         onReply = { replyToId.value = msg.id },
                         onCopy = {
-                            if (msg.text.isNotBlank()) {
-                                clipboard.setText(AnnotatedString(msg.text))
+                            val copyBody = if (msg.role == ChatRole.USER) {
+                                DeviceStatusPermissions.splitStatusPrefix(msg.text).body
+                            } else {
+                                msg.text
+                            }
+                            if (copyBody.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(copyBody))
                             }
                         },
                         onClickQuote = { qid -> jumpToMessageById(qid) },
@@ -452,6 +451,68 @@ fun ChatScreen(
                     }
                 }
             }
+
+            // 顶部居中悬浮动态 Muse 形象 + 右上双键玻璃胶囊（叠在消息流上方）
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+            ) {
+                ChatFloatingHeader(
+                    name = displayName,
+                    museOnline = museOnline,
+                    isPaired = ui.museUi.isPaired,
+                    callActive = ui.museCallActive,
+                    turnState = ui.cloudTurnState,
+                    pendingCount = ui.pendingChatCount,
+                    wakePhase = ui.museUi.wakePhase,
+                    wakeChipLabel = ui.museUi.wakeChipLabel,
+                    playbackEnabled = !avatarPreviewOpen,
+                    onCallClick = actions.onStartMuseDirectCall,
+                    onVideoCallClick = actions.onStartMuseVideoCall,
+                    onAvatarClick = onOpenAvatarPreview,
+                    onStatusClick = onJumpToConnectionSettings,
+                )
+
+                if (!ui.museUi.isPaired) {
+                    LiquidGlassCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .bouncyClick(onClick = onJumpToConnectionSettings),
+                        cornerRadius = 12.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "尚未连接云端 Muse 设备",
+                                    color = theme.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "前往「设置 → 连接与配对」完成一次官方蓝牙配对",
+                                    color = theme.textSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = null,
+                                tint = theme.accentPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // 录音或语音提示条
@@ -476,6 +537,8 @@ fun ChatScreen(
                     sender = if (target.role == ChatRole.USER) "我" else displayName,
                     preview = if (target.isVoiceMessage || target.voiceDurationSec != null) {
                         "[语音消息 ${target.voiceDurationSec ?: 1}\"] ${target.text}".trim()
+                    } else if (target.role == ChatRole.USER) {
+                        DeviceStatusPermissions.splitStatusPrefix(target.text).body
                     } else {
                         target.text
                     },
@@ -504,6 +567,17 @@ fun ChatScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = bottomBarInset),
+        )
+    }
+
+    editingFailedMessage?.let { target ->
+        EditFailedMessageDialog(
+            message = target,
+            onDismiss = { editingFailedMessage = null },
+            onConfirmResend = { edited ->
+                editingFailedMessage = null
+                actions.onEditAndResendChatMessage(target, edited)
+            },
         )
     }
 }
@@ -564,148 +638,30 @@ private fun ReplyPreviewStrip(
     }
 }
 
-@Composable
-private fun ChatTopNavigationBar(
-    name: String,
-    museOnline: Boolean,
-    isPaired: Boolean,
-    callActive: Boolean,
-    turnState: MuseTurnState,
-    pendingCount: Int,
-    onCallClick: () -> Unit,
-    onHeaderClick: () -> Unit,
-) {
-    val theme = LocalRingTheme.current
-    val statusText = when {
-        callActive -> "语音通话中"
-        turnState.active -> turnState.label ?: "正在处理..."
-        pendingCount > 0 -> "消息发送中..."
-        museOnline -> "在线 · 官方加密通道"
-        isPaired -> "已配对 · 连接中"
-        else -> "未配对"
-    }
-    val dotColor = when {
-        callActive || (museOnline && !turnState.active) -> theme.accentEmerald
-        turnState.active || isPaired || pendingCount > 0 -> theme.accentAmber
-        else -> theme.textMuted
-    }
-    val barBgAlpha = if (theme.appearance.hasWallpaper) {
-        (theme.appearance.glassOpacity + 0.06f).coerceIn(0.45f, 0.92f)
-    } else {
-        0.96f
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(theme.navBarBg.copy(alpha = barBgAlpha))
-            .statusBarsPadding(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onHeaderClick),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = name.take(1).ifBlank { "M" },
-                        color = theme.accentPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Column {
-                    Text(
-                        text = name,
-                        color = theme.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(dotColor),
-                        )
-                        Text(
-                            text = statusText,
-                            color = theme.textSecondary,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(
-                        if (callActive) theme.accentEmerald.copy(alpha = 0.16f)
-                        else theme.accentPrimary.copy(alpha = if (theme.isDark) 0.16f else 0.10f)
-                    )
-                    .bouncyClick(onClick = onCallClick),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (callActive) Icons.Rounded.GraphicEq else Icons.Rounded.Call,
-                    contentDescription = "发起语音通话",
-                    tint = if (callActive) theme.accentEmerald else theme.accentPrimary,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.5.dp)
-                .background(theme.divider),
-        )
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubbleRow(
     message: ChatUiMessage,
     assistantName: String,
     timeDividerLabel: String?,
+    messageTimeLabel: String,
     isLoadingTts: Boolean,
     inboundPlayback: InboundVoicePlaybackState,
     onPlayVoice: () -> Unit,
     onSeekVoice: (Long) -> Unit,
     onSetVoiceSpeed: (Float) -> Unit,
     onRetry: () -> Unit,
+    onEditAndResend: () -> Unit,
+    onPreviewImage: (path: String, mimeType: String?) -> Unit,
     onSubmitWidget: (cloudMessageId: String, widgetId: String, label: String) -> Unit,
     onRetryInboundImage: (cloudMessageId: String, imageId: String) -> Unit,
     onToggleInboundAudio: (ChatInboundAudio) -> Unit,
     onSeekInboundAudio: (audioId: String, positionMs: Long) -> Unit,
     onSetInboundAudioSpeed: (audioId: String, speed: Float) -> Unit,
     onRetryInboundAudio: (cloudMessageId: String, audioId: String) -> Unit,
+    onDownloadInboundFile: (transferId: String) -> Unit,
+    onCancelInboundFile: (transferId: String) -> Unit,
+    onOpenInboundFile: (transferId: String, forceChooser: Boolean) -> Unit,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onClickQuote: (String) -> Unit,
@@ -715,76 +671,83 @@ private fun ChatBubbleRow(
     val view = LocalView.current
     val density = LocalDensity.current
 
-    if (!timeDividerLabel.isNullOrBlank()) {
-        ChatTimeDivider(label = timeDividerLabel)
-    }
+    // 必须用 Column 显式包裹日期分隔与气泡本体；若直接在 LazyColumn item 内并列发出两个根组件，
+    // 它们会在同一槽位叠加渲染导致遮挡和定位错乱。
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (!timeDividerLabel.isNullOrBlank()) {
+            ChatTimeDivider(label = timeDividerLabel)
+        }
 
-    if (message.role == ChatRole.SYSTEM) {
+        if (message.role == ChatRole.SYSTEM) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = message.text,
+                    color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            theme.glassSurface.copy(
+                                alpha = if (theme.appearance.hasWallpaper) 0.78f else 0.90f
+                            )
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+            return@Column
+        }
+
+        var menuExpanded by remember(message.id) { mutableStateOf(false) }
+        val swipeOffsetPx = remember(message.id) { Animatable(0f) }
+        val maxSwipePx = with(density) { 64.dp.toPx() }
+        val triggerSwipePx = with(density) { 42.dp.toPx() }
+        var hapticFired by remember(message.id) { mutableStateOf(false) }
+        val usesOfficialAudio = MuseVoicePolicy.usesOfficialAudio(message)
+        val officialAudioCaption = remember(message.text, message.inboundAudios) {
+            MuseChatPresentation.visibleAssistantCaption(message.text, message.inboundAudios)
+        }
+
+        val swipeModifier = Modifier.pointerInput(message.id) {
+            detectHorizontalDragGestures(
+                onDragEnd = {
+                    val triggered = swipeOffsetPx.value <= -triggerSwipePx
+                    hapticFired = false
+                    if (triggered) {
+                        onReply()
+                    }
+                    scope.launch {
+                        swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
+                    }
+                },
+                onDragCancel = {
+                    hapticFired = false
+                    scope.launch {
+                        swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
+                    }
+                },
+                onHorizontalDrag = { _, dragAmount ->
+                    val next = (swipeOffsetPx.value + dragAmount * 0.65f).coerceIn(-maxSwipePx, 0f)
+                    if (!hapticFired && next <= -triggerSwipePx) {
+                        hapticFired = true
+                        runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                    }
+                    scope.launch { swipeOffsetPx.snapTo(next) }
+                },
+            )
+        }
+
+        val swipeFraction = (-swipeOffsetPx.value / triggerSwipePx).coerceIn(0f, 1f)
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            contentAlignment = Alignment.Center,
+                .then(swipeModifier),
         ) {
-            Text(
-                text = message.text,
-                color = if (theme.appearance.hasWallpaper) theme.textSecondary else theme.textMuted,
-                fontSize = 11.5.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(
-                        theme.glassSurface.copy(
-                            alpha = if (theme.appearance.hasWallpaper) 0.78f else 0.90f
-                        )
-                    )
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-            )
-        }
-        return
-    }
-
-    var menuExpanded by remember(message.id) { mutableStateOf(false) }
-    val swipeOffsetPx = remember(message.id) { Animatable(0f) }
-    val maxSwipePx = with(density) { 64.dp.toPx() }
-    val triggerSwipePx = with(density) { 42.dp.toPx() }
-    var hapticFired by remember(message.id) { mutableStateOf(false) }
-
-    val swipeModifier = Modifier.pointerInput(message.id) {
-        detectHorizontalDragGestures(
-            onDragEnd = {
-                val triggered = swipeOffsetPx.value <= -triggerSwipePx
-                hapticFired = false
-                if (triggered) {
-                    onReply()
-                }
-                scope.launch {
-                    swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
-                }
-            },
-            onDragCancel = {
-                hapticFired = false
-                scope.launch {
-                    swipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 700f))
-                }
-            },
-            onHorizontalDrag = { _, dragAmount ->
-                val next = (swipeOffsetPx.value + dragAmount * 0.65f).coerceIn(-maxSwipePx, 0f)
-                if (!hapticFired && next <= -triggerSwipePx) {
-                    hapticFired = true
-                    runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-                }
-                scope.launch { swipeOffsetPx.snapTo(next) }
-            },
-        )
-    }
-
-    val swipeFraction = (-swipeOffsetPx.value / triggerSwipePx).coerceIn(0f, 1f)
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(swipeModifier),
-    ) {
         // 左滑时右侧淡入回复图标
         if (swipeFraction > 0.08f) {
             Box(
@@ -813,6 +776,10 @@ private fun ChatBubbleRow(
         ) {
             when (message.role) {
                 ChatRole.USER -> {
+                    val parsedUserText = remember(message.text) {
+                        DeviceStatusPermissions.splitStatusPrefix(message.text)
+                    }
+                    var statusDetailExpanded by remember(message.id) { mutableStateOf(false) }
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.End,
@@ -849,14 +816,14 @@ private fun ChatBubbleRow(
                                         AsyncChatImage(
                                             path = message.localImagePath,
                                             tint = theme.bubbleUserText,
+                                            onClick = { onPreviewImage(message.localImagePath, message.localMimeType) },
                                         )
                                         val caption = ChatAttachmentPolicy.imageCaptionFor(message.text)
                                         if (caption.isNotEmpty()) {
-                                            Text(
+                                            LinkifiedChatText(
                                                 text = caption,
-                                                color = theme.bubbleUserText,
-                                                fontSize = 14.5.sp,
-                                                lineHeight = 20.sp,
+                                                textColor = theme.bubbleUserText,
+                                                linkColor = Color.White,
                                             )
                                         }
                                     }
@@ -882,26 +849,90 @@ private fun ChatBubbleRow(
                                             images = message.inboundImages,
                                             tint = theme.bubbleUserText,
                                             fromUser = true,
+                                            onPreview = { path, mime -> onPreviewImage(path, mime) },
                                             onRetry = { imageId ->
                                                 val cloudId = message.cloudMessageId
                                                 if (!cloudId.isNullOrBlank()) onRetryInboundImage(cloudId, imageId)
                                             },
                                         )
-                                        if (message.text.isNotBlank()) {
-                                            Text(
-                                                text = message.text,
-                                                color = theme.bubbleUserText,
-                                                fontSize = 14.5.sp,
-                                                lineHeight = 20.sp,
+                                        if (parsedUserText.body.isNotBlank()) {
+                                            LinkifiedChatText(
+                                                text = parsedUserText.body,
+                                                textColor = theme.bubbleUserText,
+                                                linkColor = Color.White,
                                             )
                                         }
                                     }
-                                    else -> Text(
-                                        text = message.text,
-                                        color = theme.bubbleUserText,
-                                        fontSize = 14.5.sp,
-                                        lineHeight = 20.sp,
+                                    else -> LinkifiedChatText(
+                                        text = parsedUserText.body,
+                                        textColor = theme.bubbleUserText,
+                                        linkColor = Color.White,
                                     )
+                                }
+                                if (parsedUserText.statusSummary != null && statusDetailExpanded) {
+                                    Text(
+                                        text = parsedUserText.statusSummary,
+                                        color = theme.bubbleUserText.copy(alpha = 0.78f),
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color.Black.copy(alpha = 0.14f))
+                                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    )
+                                }
+                                // 气泡右下角常驻精确时间与极简投递状态，附带状态标签收在同排低存在感展示，不再堆叠在正文上方。
+                                if (messageTimeLabel.isNotBlank() || parsedUserText.statusSummary != null) {
+                                    Row(
+                                        modifier = Modifier.align(Alignment.End),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (parsedUserText.statusSummary != null) {
+                                            Text(
+                                                text = if (statusDetailExpanded) "收起状态" else "已附带状态",
+                                                color = theme.bubbleUserText.copy(alpha = 0.72f),
+                                                fontSize = 10.sp,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { statusDetailExpanded = !statusDetailExpanded }
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                        if (messageTimeLabel.isNotBlank()) {
+                                            Text(
+                                                text = messageTimeLabel,
+                                                color = theme.bubbleUserText.copy(alpha = 0.74f),
+                                                fontSize = 10.5.sp,
+                                            )
+                                        }
+                                        when {
+                                            message.deliveryStatus == ChatDeliveryStatus.SENDING -> {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(9.dp),
+                                                    strokeWidth = 1.2.dp,
+                                                    color = theme.bubbleUserText.copy(alpha = 0.80f),
+                                                )
+                                            }
+                                            message.deliveryStatus == ChatDeliveryStatus.FAILED -> {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ErrorOutline,
+                                                    contentDescription = "发送失败",
+                                                    tint = Color(0xFFFFD6D6),
+                                                    modifier = Modifier.size(12.dp),
+                                                )
+                                            }
+                                            message.deliveryStatus == ChatDeliveryStatus.SENT ||
+                                                !message.cloudMessageId.isNullOrBlank() -> {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "已发送",
+                                                    tint = theme.bubbleUserText.copy(alpha = 0.80f),
+                                                    modifier = Modifier.size(12.dp),
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -910,6 +941,8 @@ private fun ChatBubbleRow(
                                     expanded = true,
                                     onDismiss = { menuExpanded = false },
                                     canPlayTts = false,
+                                    canRetry = ChatDeliveryPolicy.canRetry(message),
+                                    canEditAndResend = ChatDeliveryPolicy.canEditAndResend(message),
                                     onReply = {
                                         menuExpanded = false
                                         onReply()
@@ -919,49 +952,23 @@ private fun ChatBubbleRow(
                                         onCopy()
                                     },
                                     onPlayTts = { menuExpanded = false },
+                                    onRetry = {
+                                        menuExpanded = false
+                                        onRetry()
+                                    },
+                                    onEditAndResend = {
+                                        menuExpanded = false
+                                        onEditAndResend()
+                                    },
                                 )
                             }
                         }
-                        Spacer(Modifier.height(3.dp))
-                        val failed = message.deliveryStatus == ChatDeliveryStatus.FAILED
-                        if (failed || message.deliveryStatus == ChatDeliveryStatus.SENDING) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                if (failed) {
-                                    Text(
-                                        text = "未发送",
-                                        color = theme.accentRed,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = "重新发送",
-                                        color = theme.accentPrimary,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable(onClick = onRetry)
-                                            .padding(horizontal = 5.dp, vertical = 2.dp),
-                                    )
-                                } else {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(10.dp),
-                                        strokeWidth = 1.4.dp,
-                                        color = theme.textSecondary,
-                                    )
-                                    Text("发送中", color = theme.textSecondary, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                        if (failed) {
-                            Text(
-                                text = message.deliveryError ?: "发送失败，请检查网络后重试",
-                                color = theme.accentRed,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(top = 1.dp),
+                        if (ChatDeliveryPolicy.canRetry(message)) {
+                            Spacer(Modifier.height(4.dp))
+                            FailedMessageActionBar(
+                                message = message,
+                                onRetry = onRetry,
+                                onEditAndResend = onEditAndResend,
                             )
                         }
                     }
@@ -972,23 +979,7 @@ private fun ChatBubbleRow(
                         horizontalArrangement = Arrangement.Start,
                         verticalAlignment = Alignment.Top,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.12f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = assistantName.take(1).ifBlank { "M" },
-                                color = theme.accentPrimary,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.widthIn(max = 282.dp)) {
+                        Column(modifier = Modifier.widthIn(max = 298.dp)) {
                             Box {
                                 val bubbleShape = RoundedCornerShape(
                                     topStart = 16.dp,
@@ -1008,7 +999,7 @@ private fun ChatBubbleRow(
                                         .border(0.6.dp, theme.divider, bubbleShape)
                                         .combinedClickable(
                                             onClick = {
-                                                if (message.isVoiceMessage && !isLoadingTts) {
+                                                if (MuseVoicePolicy.shouldUseLegacyTtsBubble(message) && !isLoadingTts) {
                                                     onPlayVoice()
                                                 }
                                             },
@@ -1030,6 +1021,7 @@ private fun ChatBubbleRow(
                                         InboundImageStack(
                                             images = message.inboundImages,
                                             tint = theme.textSecondary,
+                                            onPreview = { path, mime -> onPreviewImage(path, mime) },
                                             onRetry = { imageId ->
                                                 message.cloudMessageId?.takeIf { it.isNotBlank() }?.let {
                                                     onRetryInboundImage(it, imageId)
@@ -1050,8 +1042,24 @@ private fun ChatBubbleRow(
                                         )
                                     }
 
-                                    if (message.isVoiceMessage) {
-                                        // 官方回复原声只播放 streamTts 返回的音频；随回复返回的文字作为文字稿展示。
+                                    val inboundFile = message.inboundFile
+                                    if (inboundFile != null) {
+                                        InboundFileBubbleCard(
+                                            file = inboundFile,
+                                            onDownload = { onDownloadInboundFile(inboundFile.transferId) },
+                                            onCancel = { onCancelInboundFile(inboundFile.transferId) },
+                                            onOpen = { forceChooser -> onOpenInboundFile(inboundFile.transferId, forceChooser) },
+                                        )
+                                    } else if (usesOfficialAudio) {
+                                        // 官方附件已是完整原声，只渲染这一条播放链路；相同标题不在气泡底部重复。
+                                        if (officialAudioCaption.isNotBlank()) {
+                                            MarkdownText(
+                                                markdown = officialAudioCaption,
+                                                textColor = theme.textPrimary,
+                                            )
+                                        }
+                                    } else if (message.isVoiceMessage) {
+                                        // 旧版语音气泡仅在缺少官方附件时作为手动回退，不再自动触发拉取。
                                         TtsVoiceBubble(
                                             isLoading = isLoadingTts,
                                             playback = inboundPlayback.takeIf { it.activeId == message.id },
@@ -1098,13 +1106,33 @@ private fun ChatBubbleRow(
                                             }
                                         }
                                     }
+                                    if (messageTimeLabel.isNotBlank()) {
+                                        Row(
+                                            modifier = Modifier.align(Alignment.End),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            if (message.streaming && message.text.isNotBlank()) {
+                                                Text(
+                                                    text = "生成中",
+                                                    color = theme.textMuted,
+                                                    fontSize = 10.sp,
+                                                )
+                                            }
+                                            Text(
+                                                text = messageTimeLabel,
+                                                color = theme.textMuted,
+                                                fontSize = 10.5.sp,
+                                            )
+                                        }
+                                    }
                                 }
 
                                 if (menuExpanded) {
                                     BubbleContextMenu(
                                         expanded = true,
                                         onDismiss = { menuExpanded = false },
-                                        canPlayTts = !message.streaming && (!message.cloudMessageId.isNullOrBlank() || !message.ttsAudioPath.isNullOrBlank()),
+                                        canPlayTts = MuseVoicePolicy.canOfferLegacyTtsMenu(message),
                                         onReply = {
                                             menuExpanded = false
                                             onReply()
@@ -1128,10 +1156,11 @@ private fun ChatBubbleRow(
             }
         }
     }
+    }
 }
 
 /**
- * 官方回复原声控件：音频始终来自 Muse `streamTts`，不在本机另行合成。
+ * 旧版官方原声回退控件：仅在回复没有原生音频附件时，才允许手动经 `streamTts` 拉取。
  * 播放、暂停、拖动进度和倍速共用 [ChatVoicePlayer] 的单实例播放器；正文是随回复返回的
  * 原始文字稿，并非对音频做本机语音识别，因此不把它标成识别结果。
  */
@@ -1586,9 +1615,10 @@ private fun InboundAudioPlayerCard(
                 }
             }
         }
-        if (!audio.label.isNullOrBlank()) {
+        val visibleLabel = MuseChatPresentation.visibleAudioLabel(audio)
+        if (visibleLabel != null) {
             Text(
-                text = audio.label,
+                text = visibleLabel,
                 color = theme.textSecondary,
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
@@ -1637,11 +1667,18 @@ private fun InboundImageStack(
     images: List<ChatInboundImage>,
     tint: Color,
     fromUser: Boolean = false,
+    onPreview: (path: String, mimeType: String?) -> Unit,
     onRetry: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         images.forEach { image ->
-            InboundImageItem(image = image, tint = tint, fromUser = fromUser, onRetry = { onRetry(image.id) })
+            InboundImageItem(
+                image = image,
+                tint = tint,
+                fromUser = fromUser,
+                onPreview = onPreview,
+                onRetry = { onRetry(image.id) },
+            )
         }
     }
 }
@@ -1651,6 +1688,7 @@ private fun InboundImageItem(
     image: ChatInboundImage,
     tint: Color,
     fromUser: Boolean,
+    onPreview: (path: String, mimeType: String?) -> Unit,
     onRetry: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
@@ -1668,6 +1706,7 @@ private fun InboundImageItem(
             path = localPath,
             tint = tint,
             contentDescription = if (fromUser) "我发送的图片" else "Muse 发送的图片",
+            onClick = { onPreview(localPath, image.mimeType) },
         )
         !image.error.isNullOrBlank() -> Column(
             modifier = Modifier
@@ -1776,9 +1815,13 @@ private fun BubbleContextMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
     canPlayTts: Boolean,
+    canRetry: Boolean = false,
+    canEditAndResend: Boolean = false,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onPlayTts: () -> Unit,
+    onRetry: () -> Unit = {},
+    onEditAndResend: () -> Unit = {},
 ) {
     val theme = LocalRingTheme.current
     DropdownMenu(
@@ -1786,6 +1829,24 @@ private fun BubbleContextMenu(
         onDismissRequest = onDismiss,
         modifier = Modifier.background(theme.canvasElevated),
     ) {
+        if (canRetry) {
+            DropdownMenuItem(
+                text = { Text("重新发送", color = theme.accentPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium) },
+                leadingIcon = {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
+                },
+                onClick = onRetry,
+            )
+        }
+        if (canEditAndResend) {
+            DropdownMenuItem(
+                text = { Text("编辑后发送", color = theme.textPrimary, fontSize = 13.5.sp) },
+                leadingIcon = {
+                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = theme.accentPrimary, modifier = Modifier.size(18.dp))
+                },
+                onClick = onEditAndResend,
+            )
+        }
         DropdownMenuItem(
             text = { Text("回复这条消息", color = theme.textPrimary, fontSize = 13.5.sp) },
             leadingIcon = {
@@ -1812,14 +1873,362 @@ private fun BubbleContextMenu(
     }
 }
 
-/** 聊天流里的日期/时间分隔：仅在跨日或与上一条间隔达到 5 分钟时出现。 */
+/**
+ * 入站文件持久聊天气泡卡片。
+ *
+ * 完整呈现文件名、类型、大小三要素与生命周期状态；左侧圆圈与底部按钮提供清晰的
+ * 下载 / 取消 / 重试 / 重新下载 / 系统快捷打开操作，并明确标示真实保存位置。
+ */
+@Composable
+private fun InboundFileBubbleCard(
+    file: ChatInboundFile,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: (forceChooser: Boolean) -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val typeLabel = remember(file.fileName, file.mimeType) {
+        InboundFilePolicy.displayTypeLabel(file.fileName, file.mimeType)
+    }
+    val sizeLabel = remember(file.sizeBytes, file.status) {
+        InboundFilePolicy.formatSizeLabel(
+            sizeBytes = file.sizeBytes,
+            checking = file.status == InboundFileStatus.CHECKING_SIZE,
+        )
+    }
+    val isArchive = remember(file.fileName, file.mimeType) {
+        InboundFilePolicy.isArchiveFile(file.fileName, file.mimeType)
+    }
+    val progress = file.progressFraction
+
+    val (eyebrowText, eyebrowColor) = when (file.status) {
+        InboundFileStatus.CHECKING_SIZE,
+        InboundFileStatus.AWAITING_CONFIRMATION,
+        -> "文件已收到 · 等待确认" to theme.accentPrimary
+        InboundFileStatus.DOWNLOADING -> {
+            val pct = progress?.let { "${(it * 100).toInt().coerceIn(0, 100)}%" }
+            (if (pct != null) "正在下载 · $pct" else "正在下载") to theme.accentPrimary
+        }
+        InboundFileStatus.COMPLETED -> {
+            val loc = file.savedLocationLabel?.ifBlank { null } ?: "下载/Nexus"
+            "已保存 · $loc" to theme.accentEmerald
+        }
+        InboundFileStatus.FAILED -> "下载失败" to theme.accentRed
+        InboundFileStatus.CANCELLED -> "已取消" to theme.textSecondary
+        InboundFileStatus.CLEANED -> "文件已清理" to theme.textMuted
+    }
+
+    val subDetail = when (file.status) {
+        InboundFileStatus.DOWNLOADING -> {
+            val dl = InboundFilePolicy.formatSizeLabel(file.bytesDownloaded.takeIf { it > 0L })
+            if (file.bytesDownloaded > 0L && file.sizeBytes != null && file.sizeBytes > 0L) {
+                "$dl / $sizeLabel"
+            } else if (file.bytesDownloaded > 0L) {
+                "已下载 $dl"
+            } else {
+                file.statusDetail ?: "正在连接..."
+            }
+        }
+        InboundFileStatus.COMPLETED -> null
+        else -> file.statusDetail
+    }
+
+    val fileIcon = remember(file.fileName, file.mimeType) {
+        when (InboundFilePolicy.extensionOf(file.fileName)) {
+            "pdf" -> Icons.Rounded.PictureAsPdf
+            "md", "markdown", "doc", "docx", "txt" -> Icons.AutoMirrored.Rounded.Article
+            "xls", "xlsx", "csv" -> Icons.Rounded.TableChart
+            "zip", "rar", "7z", "tar", "gz", "tgz" -> Icons.Rounded.FolderZip
+            "png", "jpg", "jpeg", "webp", "gif", "heic" -> Icons.Rounded.Image
+            else -> Icons.Rounded.Description
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = eyebrowText,
+            color = eyebrowColor,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    if (theme.isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.035f),
+                )
+                .clickable(
+                    enabled = file.status == InboundFileStatus.COMPLETED ||
+                        (file.status != InboundFileStatus.DOWNLOADING && file.hasDownloadSource),
+                ) {
+                    when (file.status) {
+                        InboundFileStatus.COMPLETED -> onOpen(isArchive)
+                        InboundFileStatus.DOWNLOADING -> onCancel()
+                        else -> if (file.hasDownloadSource) onDownload()
+                    }
+                }
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 左侧 44dp 圆形状态/快捷操作按钮
+            val circleBg = when (file.status) {
+                InboundFileStatus.COMPLETED -> theme.accentEmerald.copy(alpha = 0.16f)
+                InboundFileStatus.FAILED -> theme.accentRed.copy(alpha = 0.15f)
+                InboundFileStatus.CLEANED -> theme.textMuted.copy(alpha = 0.14f)
+                else -> theme.accentPrimary.copy(alpha = 0.15f)
+            }
+            val iconTint = when (file.status) {
+                InboundFileStatus.COMPLETED -> theme.accentEmerald
+                InboundFileStatus.FAILED -> theme.accentRed
+                InboundFileStatus.CLEANED -> theme.textMuted
+                else -> theme.accentPrimary
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(circleBg)
+                    .clickable(
+                        enabled = file.status == InboundFileStatus.DOWNLOADING ||
+                            file.status == InboundFileStatus.COMPLETED ||
+                            file.hasDownloadSource,
+                    ) {
+                        when (file.status) {
+                            InboundFileStatus.DOWNLOADING -> onCancel()
+                            InboundFileStatus.COMPLETED -> onOpen(isArchive)
+                            else -> if (file.hasDownloadSource) onDownload()
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                when (file.status) {
+                    InboundFileStatus.DOWNLOADING -> {
+                        if (progress != null) {
+                            CircularProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.size(36.dp),
+                                strokeWidth = 2.6.dp,
+                                color = theme.accentPrimary,
+                                trackColor = theme.accentPrimary.copy(alpha = 0.18f),
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(36.dp),
+                                strokeWidth = 2.6.dp,
+                                color = theme.accentPrimary,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "取消下载",
+                            tint = theme.accentPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    InboundFileStatus.CHECKING_SIZE,
+                    InboundFileStatus.AWAITING_CONFIRMATION,
+                    -> Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "下载文件",
+                        tint = iconTint,
+                        modifier = Modifier.size(21.dp),
+                    )
+                    InboundFileStatus.FAILED,
+                    InboundFileStatus.CANCELLED,
+                    -> Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "重新下载",
+                        tint = iconTint,
+                        modifier = Modifier.size(21.dp),
+                    )
+                    InboundFileStatus.COMPLETED -> Icon(
+                        imageVector = fileIcon,
+                        contentDescription = "打开文件",
+                        tint = iconTint,
+                        modifier = Modifier.size(21.dp),
+                    )
+                    InboundFileStatus.CLEANED -> Icon(
+                        imageVector = fileIcon,
+                        contentDescription = "文件已清理",
+                        tint = iconTint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = file.fileName,
+                    color = theme.textPrimary,
+                    fontSize = 13.8.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "$typeLabel · $sizeLabel",
+                    color = theme.textSecondary,
+                    fontSize = 11.8.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subDetail.isNullOrBlank()) {
+                    Text(
+                        text = subDetail,
+                        color = if (file.status == InboundFileStatus.FAILED) theme.accentRed else theme.textMuted,
+                        fontSize = 11.2.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // 底部明确操作按钮行
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when (file.status) {
+                InboundFileStatus.CHECKING_SIZE,
+                InboundFileStatus.AWAITING_CONFIRMATION,
+                -> {
+                    if (file.hasDownloadSource) {
+                        FileBubbleActionPill(
+                            label = "下载",
+                            primary = true,
+                            onClick = onDownload,
+                        )
+                    }
+                    FileBubbleActionPill(
+                        label = "取消",
+                        primary = false,
+                        onClick = onCancel,
+                    )
+                }
+                InboundFileStatus.DOWNLOADING -> {
+                    FileBubbleActionPill(
+                        label = "取消下载",
+                        primary = false,
+                        onClick = onCancel,
+                    )
+                }
+                InboundFileStatus.FAILED -> {
+                    if (file.hasDownloadSource) {
+                        FileBubbleActionPill(
+                            label = "重试",
+                            primary = true,
+                            onClick = onDownload,
+                        )
+                    }
+                }
+                InboundFileStatus.CANCELLED -> {
+                    if (file.hasDownloadSource) {
+                        FileBubbleActionPill(
+                            label = "重新下载",
+                            primary = true,
+                            onClick = onDownload,
+                        )
+                    }
+                }
+                InboundFileStatus.COMPLETED -> {
+                    FileBubbleActionPill(
+                        label = if (isArchive) "选择应用打开" else "打开",
+                        primary = true,
+                        leadingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        onClick = { onOpen(isArchive) },
+                    )
+                    if (!isArchive) {
+                        FileBubbleActionPill(
+                            label = "打开方式",
+                            primary = false,
+                            onClick = { onOpen(true) },
+                        )
+                    }
+                }
+                InboundFileStatus.CLEANED -> {
+                    if (file.hasDownloadSource) {
+                        FileBubbleActionPill(
+                            label = "重新下载",
+                            primary = false,
+                            onClick = onDownload,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!file.caption.isNullOrBlank()) {
+            Text(
+                text = file.caption,
+                color = theme.textPrimary,
+                fontSize = 13.5.sp,
+                lineHeight = 19.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FileBubbleActionPill(
+    label: String,
+    primary: Boolean,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    val bg = if (primary) {
+        theme.accentPrimary.copy(alpha = if (theme.isDark) 0.24f else 0.14f)
+    } else {
+        if (theme.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+    }
+    val fg = if (primary) theme.accentPrimary else theme.textSecondary
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+/** 聊天流里的跨天日期分隔：仅在首条消息或自然日变化时出现，单条消息精确时间展示在气泡右下角。 */
 @Composable
 private fun ChatTimeDivider(label: String) {
     val theme = LocalRingTheme.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp, bottom = 1.dp),
+            .padding(top = 6.dp, bottom = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -1850,6 +2259,7 @@ private fun AsyncChatImage(
     path: String,
     tint: Color,
     contentDescription: String = "我发送的图片",
+    onClick: (() -> Unit)? = null,
 ) {
     var bitmap by remember(path) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(path) { mutableStateOf(false) }
@@ -1867,7 +2277,8 @@ private fun AsyncChatImage(
             modifier = Modifier
                 .widthIn(max = 236.dp)
                 .heightIn(max = 300.dp)
-                .clip(RoundedCornerShape(10.dp)),
+                .clip(RoundedCornerShape(10.dp))
+                .let { mod -> if (onClick != null) mod.clickable(onClick = onClick) else mod },
         )
         failed -> Text("图片在本机已不可用", color = tint, fontSize = 14.sp)
         else -> Box(

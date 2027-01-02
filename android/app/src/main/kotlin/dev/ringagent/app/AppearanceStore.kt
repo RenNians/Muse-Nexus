@@ -43,6 +43,12 @@ object AppearanceStore {
     private const val KEY_BORDER_GLOW = "border_glow"
     private const val KEY_ISLAND_PERSISTENT = "island_persistent_idle"
     private const val KEY_ISLAND_TOP_OFFSET = "island_top_offset_dp"
+    private const val KEY_ISLAND_COMPACT_SCALE = "island_compact_scale"
+    private const val KEY_ISLAND_PREFER_CUTOUT = "island_prefer_cutout_overlay"
+    private const val KEY_ISLAND_MSG_PREVIEW_DETAILS = "island_msg_preview_details"
+    private const val KEY_CHAT_AVATAR_SIZE_DP = "chat_avatar_size_dp"
+    private const val KEY_CHAT_AVATAR_TOP_OFFSET_DP = "chat_avatar_top_offset_dp"
+    private const val KEY_CHAT_AVATAR_CONTENT_ZOOM = "chat_avatar_content_zoom"
     private const val KEY_ONBOARDING_DONE = "onboarding_completed"
 
     private val _state = MutableStateFlow(RingAppearanceConfig())
@@ -81,6 +87,12 @@ object AppearanceStore {
             borderGlow = prefs.getFloat(KEY_BORDER_GLOW, 0.16f).coerceIn(0.06f, 0.35f),
             islandPersistentIdle = prefs.getBoolean(KEY_ISLAND_PERSISTENT, false),
             islandTopOffsetDp = prefs.getFloat(KEY_ISLAND_TOP_OFFSET, 0f).coerceIn(-24f, 56f),
+            islandCompactScale = prefs.getFloat(KEY_ISLAND_COMPACT_SCALE, 1.0f).coerceIn(0.75f, 1.25f),
+            islandPreferCutoutOverlay = prefs.getBoolean(KEY_ISLAND_PREFER_CUTOUT, true),
+            islandMessagePreviewDetails = prefs.getBoolean(KEY_ISLAND_MSG_PREVIEW_DETAILS, false),
+            chatAvatarSizeDp = prefs.getFloat(KEY_CHAT_AVATAR_SIZE_DP, 72f).coerceIn(54f, 96f),
+            chatAvatarTopOffsetDp = prefs.getFloat(KEY_CHAT_AVATAR_TOP_OFFSET_DP, 6f).coerceIn(0f, 28f),
+            chatAvatarContentZoom = prefs.getFloat(KEY_CHAT_AVATAR_CONTENT_ZOOM, 1.0f).coerceIn(0.60f, 1.80f),
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_DONE, false),
         )
         _state.value = loaded
@@ -90,10 +102,19 @@ object AppearanceStore {
     }
 
     fun update(context: Context, transform: (RingAppearanceConfig) -> RingAppearanceConfig) {
-        val next = transform(_state.value)
+        val prev = _state.value
+        val rawNext = transform(prev)
+        val next = rawNext.copy(
+            chatAvatarSizeDp = rawNext.chatAvatarSizeDp.coerceIn(54f, 96f),
+            chatAvatarTopOffsetDp = rawNext.chatAvatarTopOffsetDp.coerceIn(0f, 28f),
+            chatAvatarContentZoom = rawNext.chatAvatarContentZoom.coerceIn(0.60f, 1.80f),
+        )
         _state.value = next
         persist(context.applicationContext, next)
         DynamicIslandController.setPersistentIdleEnabled(next.islandPersistentIdle)
+        if (prev.chatAvatarContentZoom != next.chatAvatarContentZoom || prev.themeMode != next.themeMode) {
+            dev.ringagent.app.widget.NexusAppWidgetProvider.requestRefresh(context.applicationContext)
+        }
     }
 
     fun markOnboardingCompleted(context: Context, completed: Boolean = true) {
@@ -208,6 +229,12 @@ object AppearanceStore {
             .putFloat(KEY_BORDER_GLOW, config.borderGlow)
             .putBoolean(KEY_ISLAND_PERSISTENT, config.islandPersistentIdle)
             .putFloat(KEY_ISLAND_TOP_OFFSET, config.islandTopOffsetDp)
+            .putFloat(KEY_ISLAND_COMPACT_SCALE, config.islandCompactScale.coerceIn(0.75f, 1.25f))
+            .putBoolean(KEY_ISLAND_PREFER_CUTOUT, config.islandPreferCutoutOverlay)
+            .putBoolean(KEY_ISLAND_MSG_PREVIEW_DETAILS, config.islandMessagePreviewDetails)
+            .putFloat(KEY_CHAT_AVATAR_SIZE_DP, config.chatAvatarSizeDp.coerceIn(54f, 96f))
+            .putFloat(KEY_CHAT_AVATAR_TOP_OFFSET_DP, config.chatAvatarTopOffsetDp.coerceIn(0f, 28f))
+            .putFloat(KEY_CHAT_AVATAR_CONTENT_ZOOM, config.chatAvatarContentZoom.coerceIn(0.60f, 1.80f))
             .putBoolean(KEY_ONBOARDING_DONE, config.onboardingCompleted)
             .apply()
     }

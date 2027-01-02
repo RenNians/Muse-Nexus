@@ -5,10 +5,11 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** 时间线标记：在消息流中按需插入居中的日期时间分隔，避免每条气泡下都挂一行时间。 */
+/** 时间线标记：跨天时在消息上方插入居中日期分隔，同时缓存每条消息气泡右下角的精确时间（HH:mm）。 */
 data class ChatTimelineMark(
     val showDivider: Boolean,
     val label: String? = null,
+    val timeLabel: String = "",
 )
 
 /**
@@ -30,18 +31,21 @@ class ChatTimelineSnapshot internal constructor(
 }
 
 /**
- * 聊天时间线的纯逻辑。规则参考主流即时通讯软件：
- * 1. 日期变化必须分隔；
- * 2. 同一天内间隔达到 5 分钟才分隔；
- * 3. 分隔时间只在需要时显示一次，消息本身不再重复显示时间。
+ * 聊天时间线的纯逻辑：
+ * 1. 仅在首条消息或跨自然日时插入一条居中的日期分隔（今天 / 昨天 / 星期X / M月d日 / yyyy年M月d日）；
+ * 2. 每条消息自带精确到分钟的时间文案（HH:mm），展示在气泡右下角，不再按 5 分钟重复插断聊天流。
  */
 object ChatTimeline {
-    const val GROUP_GAP_MS = 5 * 60 * 1000L
-
     private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
     private val monthDayFormatter = DateTimeFormatter.ofPattern("M月d日", Locale.getDefault())
     private val yearMonthDayFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.getDefault())
     private val weekdays = arrayOf("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+    /** 格式化单条消息气泡右下角显示的 24 小时制时间（HH:mm）。 */
+    fun formatMessageTime(
+        timestampMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String = clockFormatter.format(Instant.ofEpochMilli(timestampMs).atZone(zone))
 
     /**
      * 按时间正序返回与消息一一对应的标记。界面使用反序列表时按消息 id 回查即可。
@@ -53,26 +57,23 @@ object ChatTimeline {
         zone: ZoneId = ZoneId.systemDefault(),
     ): List<ChatTimelineMark> {
         val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-        var previousTimestamp: Long? = null
-        var previousDate = today
+        var previousDate: java.time.LocalDate? = null
         return messages.mapIndexed { index, message ->
-            val date = Instant.ofEpochMilli(message.timestampMs).atZone(zone).toLocalDate()
-            val first = index == 0
-            val newDay = first || date != previousDate
-            val gap = previousTimestamp?.let { kotlin.math.abs(message.timestampMs - it) } ?: Long.MAX_VALUE
-            val show = first || newDay || gap >= GROUP_GAP_MS
-            val mark = if (show) {
-                ChatTimelineMark(showDivider = true, label = formatLabel(message.timestampMs, today, zone, date))
-            } else {
-                ChatTimelineMark(showDivider = false)
-            }
-            previousTimestamp = message.timestampMs
+            val zoned = Instant.ofEpochMilli(message.timestampMs).atZone(zone)
+            val date = zoned.toLocalDate()
+            val show = index == 0 || date != previousDate
+            val timeText = clockFormatter.format(zoned)
+            val mark = ChatTimelineMark(
+                showDivider = show,
+                label = if (show) formatDateDivider(today, date) else null,
+                timeLabel = timeText,
+            )
             previousDate = date
             mark
         }
     }
 
-   /** 将正序标记转换为按消息 id 查询的映射，供反序 LazyColumn 使用。 */
+    /** 将正序标记转换为按消息 id 查询的映射，供反序 LazyColumn 使用。 */
     fun marksById(messages: List<ChatUiMessage>, marks: List<ChatTimelineMark>): Map<String, ChatTimelineMark> {
         if (messages.size != marks.size) return emptyMap()
         return buildMap {
@@ -121,25 +122,21 @@ object ChatTimeline {
             }
             val merged = ArrayList<ChatTimelineMark>(messages.size)
             if (firstDiff > 0) merged.addAll(previous.marks.subList(0, firstDiff))
-            var previousTimestamp = if (firstDiff > 0) messages[firstDiff - 1].timestampMs else null
-            var previousDate = if (firstDiff > 0) {
+            var previousDate: java.time.LocalDate? = if (firstDiff > 0) {
                 Instant.ofEpochMilli(messages[firstDiff - 1].timestampMs).atZone(zone).toLocalDate()
             } else {
-                today
+                null
             }
             for (i in firstDiff until messages.size) {
                 val message = messages[i]
-                val date = Instant.ofEpochMilli(message.timestampMs).atZone(zone).toLocalDate()
-                val first = i == 0
-                val newDay = first || date != previousDate
-                val gap = previousTimestamp?.let { kotlin.math.abs(message.timestampMs - it) } ?: Long.MAX_VALUE
-                val show = first || newDay || gap >= GROUP_GAP_MS
-                merged += if (show) {
-                    ChatTimelineMark(showDivider = true, label = formatLabel(message.timestampMs, today, zone, date))
-                } else {
-                    ChatTimelineMark(showDivider = false)
-                }
-                previousTimestamp = message.timestampMs
+                val zoned = Instant.ofEpochMilli(message.timestampMs).atZone(zone)
+                val date = zoned.toLocalDate()
+                val show = i == 0 || date != previousDate
+                merged += ChatTimelineMark(
+                    showDivider = show,
+                    label = if (show) formatDateDivider(today, date) else null,
+                    timeLabel = clockFormatter.format(zoned),
+                )
                 previousDate = date
             }
             return ChatTimelineSnapshot(source = messages, marks = merged, labelDay = today, zone = zone)
@@ -152,20 +149,17 @@ object ChatTimeline {
         )
     }
 
-    private fun formatLabel(
-        timestampMs: Long,
+    private fun formatDateDivider(
         today: java.time.LocalDate,
-        zone: ZoneId,
         date: java.time.LocalDate,
     ): String {
-        val time = clockFormatter.format(Instant.ofEpochMilli(timestampMs).atZone(zone))
         val dayDelta = java.time.temporal.ChronoUnit.DAYS.between(date, today)
         return when {
-            dayDelta == 0L -> time
-            dayDelta == 1L -> "昨天 $time"
-            dayDelta in 2L..6L -> "${weekdays[date.dayOfWeek.value - 1]} $time"
-            date.year == today.year -> "${monthDayFormatter.format(date)} $time"
-            else -> "${yearMonthDayFormatter.format(date)} $time"
+            dayDelta == 0L -> "今天"
+            dayDelta == 1L -> "昨天"
+            dayDelta in 2L..6L -> weekdays[date.dayOfWeek.value - 1]
+            date.year == today.year -> monthDayFormatter.format(date)
+            else -> yearMonthDayFormatter.format(date)
         }
     }
 }

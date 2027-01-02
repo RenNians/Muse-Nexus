@@ -64,4 +64,38 @@ class MusePromptTest {
         assertTrue(prompt.contains("不等于发到别的聊天软件"))
         assertFalse(prompt.contains("其他可用工具与边界以灵响的真实工具清单为准"))
     }
+
+    @Test
+    fun promptFiltersOutDisabledToolsAndAdaptsWakeupAdvice() {
+        val prompt = MuseExperienceStore.buildPrompt(
+            p = MuseLifeProfile(desiredWake = "07:00", missedWake = "没接就再打一次"),
+            authorizedStatusFields = setOf("battery_percent"),
+            enabledToolIds = MuseToolPermissionPolicy.defaultEnabledToolIds,
+        )
+        assertTrue(prompt.contains("nexus.alert"))
+        assertTrue(prompt.contains("nexus.ring"))
+        assertTrue(prompt.contains("nexus.send_voice"))
+        assertTrue(prompt.contains("nexus.send_file"))
+        assertFalse(prompt.contains("nexus.status"))
+        assertFalse(prompt.contains("nexus.set_alarm"))
+        assertFalse(prompt.contains("nexus.open_app"))
+        assertFalse(prompt.contains("nexus.set_clipboard"))
+        assertTrue(prompt.contains("未列出的 nexus.* 工具当前处于关闭状态"))
+        assertTrue(prompt.contains("nexus.ring 的 alarm_wakeup 模式"))
+        assertFalse(prompt.contains("系统闹钟与 nexus.ring"))
+    }
+
+    @Test
+    fun promptHandlesAllToolsDisabledGracefully() {
+        val prompt = MuseExperienceStore.buildPrompt(
+            p = MuseLifeProfile(desiredWake = "07:00", extra = "平时安静一些"),
+            authorizedStatusFields = emptySet(),
+            enabledToolIds = emptySet(),
+        )
+        assertTrue(prompt.contains("关闭了全部 nexus.* 手机端工具"))
+        assertTrue(prompt.contains("工具隐私授权"))
+        MuseToolCatalog.tools.forEach { tool ->
+            assertFalse("全关时提示词不应出现 ${tool.id}", prompt.contains(tool.id))
+        }
+    }
 }

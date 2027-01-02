@@ -54,6 +54,7 @@ import dev.ringagent.app.DeviceStatusPermissions
 import dev.ringagent.app.MuseExperienceStore
 import dev.ringagent.app.MuseLifeProfile
 import dev.ringagent.app.MuseToolCatalog
+import dev.ringagent.app.MuseToolPermissionsStore
 import dev.ringagent.app.MuseToolSpec
 import dev.ringagent.call.LiquidGlassCard
 import dev.ringagent.call.LocalRingTheme
@@ -110,29 +111,57 @@ private fun GuidePage(
     }
 }
 
-/** 应用内完整工具手册：内容与真实注册清单同源，不靠聊天记录猜能力。 */
+/** 应用内完整工具手册：内容与真实注册清单同源，实时标注每项工具的隐私授权状态。 */
 @Composable
-fun MuseToolGuideScreen(onBack: () -> Unit) {
+fun MuseToolGuideScreen(
+    onBack: () -> Unit,
+    onOpenToolPermissions: (() -> Unit)? = null,
+) {
     val theme = LocalRingTheme.current
     val allowed by DeviceStatusPermissions.allowed.collectAsState()
+    val enabledTools by MuseToolPermissionsStore.enabledTools.collectAsState()
     GuidePage(
         title = "Muse 工具手册",
-        subtitle = "Muse 通过 Nexus 注册的 ${MuseToolCatalog.tools.size} 项手机能力帮你做事。下面写清每项能力怎么用、需要什么、做不到什么；这些说明与云端 Muse 实际收到的工具描述来自同一份清单。",
+        subtitle = "Nexus 提供 ${MuseToolCatalog.tools.size} 项手机端原生工具，支持在「工具隐私授权」中逐项开关。未开启的工具不会注册给云端 Muse，并在本机执行入口二次硬拦截。",
         onBack = onBack,
     ) {
         LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text("工具不等于自动执行", color = theme.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Text("这 8 项是 Nexus 交给 Muse 的手机工具，什么时候用由 Muse 自己判断。Nexus 没有“自动重拨”状态机；App 自己的通知监听、文件传递、灵动岛显示、离线唤醒是另外的能力，不属于 Muse 可调用的工具。", color = theme.textSecondary, fontSize = 13.sp, lineHeight = 20.sp)
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "当前已授权 ${enabledTools.size} / ${MuseToolCatalog.tools.size} 项工具",
+                    color = theme.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "这 ${MuseToolCatalog.tools.size} 项是 Nexus 可提供给 Muse 的手机工具，仅开启的项目才会同步到云端，什么时候调用由 Muse 自己判断。Nexus 没有“自动重拨”状态机；通知监听、文件传递、灵动岛显示、官方形象同步、实时视频通话与桌面小组件属于 App 本身能力。",
+                    color = theme.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp,
+                )
+                if (onOpenToolPermissions != null) {
+                    OutlinedButton(
+                        onClick = onOpenToolPermissions,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = RingOutlinedButtonBorder(),
+                        colors = OutlinedButtonDefaultsColor(),
+                    ) {
+                        Text("管理 ${MuseToolCatalog.tools.size} 项工具隐私授权", fontSize = 13.sp)
+                    }
+                }
             }
         }
         MuseToolCatalog.groups.forEach { group ->
             Text(group, color = theme.accentPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
             MuseToolCatalog.tools.filter { it.group == group }.forEach { tool ->
+                val isAuthorized = tool.id in enabledTools
                 MuseToolCard(
-                    tool,
+                    tool = tool,
+                    enabled = isAuthorized,
                     liveNote = if (tool.id == "nexus.status") {
-                        "当前已授权字段：${if (allowed.isEmpty()) "无（调用只会得到“未获得任何设备状态授权”）" else allowed.joinToString("、") { it.label }}。可在设置 → Muse 管家 → 手机状态授权里修改。"
+                        val statusSwitchText = if (isAuthorized) "工具总开关已开" else "工具总开关已关"
+                        "$statusSwitchText；当前已授权字段：${if (allowed.isEmpty()) "无（调用只会得到“未获得任何设备状态授权”）" else allowed.joinToString("、") { it.label }}。可在设置 → Muse 管家 → 工具隐私授权 / 手机状态授权里修改。"
                     } else tool.limits,
                 )
             }
@@ -140,18 +169,39 @@ fun MuseToolGuideScreen(onBack: () -> Unit) {
         LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("这些能力从哪里来？", color = theme.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Text("Muse 本身的对话、记忆与云端能力由官方提供；nexus.* 是 Nexus 额外提供给 Muse 的手机工具。普通短信、大文本、InboxStyle 与 MessagingStyle 通知会取最新一条正文与发件人；验证码/银行支付短信在本地拦截，不会转发。App 不会替 Muse 自动重拨或自动操作其他应用。", color = theme.textSecondary, fontSize = 13.sp, lineHeight = 20.sp)
+                Text("Muse 本身的对话、记忆与云端能力由官方提供；nexus.* 是 Nexus 额外提供给 Muse 的手机工具。普通短信、大文本、InboxStyle 与 MessagingStyle 通知会取最新一条正文与发件人；验证码/银行支付短信在本地拦截，不会转发。App 不会替 Muse 自动重拨或自动操作其他应用。", color = theme.textSecondary, fontSize = 13.sp, lineHeight = 20.sp)
             }
         }
     }
 }
 
 @Composable
-private fun MuseToolCard(tool: MuseToolSpec, liveNote: String = tool.limits) {
+private fun MuseToolCard(
+    tool: MuseToolSpec,
+    enabled: Boolean = true,
+    liveNote: String = tool.limits,
+) {
     val theme = LocalRingTheme.current
     LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Text(tool.name, color = theme.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(tool.name, color = theme.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                val statusColor = if (enabled) theme.accentEmerald else theme.textMuted
+                Text(
+                    text = if (enabled) "已授权" else "已关闭",
+                    color = statusColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(statusColor.copy(alpha = if (theme.isDark) 0.16f else 0.11f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
             Text(tool.id, color = theme.accentPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             Text(tool.summary, color = theme.textPrimary, fontSize = 13.5.sp, lineHeight = 20.sp)
             Text("什么时候用：${tool.whenToUse}", color = theme.textSecondary, fontSize = 12.5.sp, lineHeight = 19.sp)
@@ -194,6 +244,7 @@ fun MuseProfilePromptScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val state by MuseExperienceStore.state.collectAsState()
     val allowed by DeviceStatusPermissions.allowed.collectAsState()
+    val enabledTools by MuseToolPermissionsStore.enabledTools.collectAsState()
     var editing by remember { mutableStateOf(false) }
     var askReplace by remember { mutableStateOf(false) }
     // 输入只改内存草稿，停顿 500ms 或离开页面时再落盘，避免每敲一个字都序列化整份档案。
@@ -202,7 +253,7 @@ fun MuseProfilePromptScreen(onBack: () -> Unit) {
     val latestDraft by rememberUpdatedState(draft)
     val latestPromptDraft by rememberUpdatedState(promptDraft)
     val latestEditing by rememberUpdatedState(editing)
-    val generated = MuseExperienceStore.buildPrompt(draft, allowed.map { it.key }.toSet())
+    val generated = MuseExperienceStore.buildPrompt(draft, allowed.map { it.key }.toSet(), enabledTools)
     val prompt = if (editing) promptDraft else (state.customPrompt ?: generated)
     fun update(block: (MuseLifeProfile) -> MuseLifeProfile) {
         draft = block(draft)
@@ -345,11 +396,24 @@ fun MuseDeviceStatusScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val allowed by DeviceStatusPermissions.allowed.collectAsState()
     val autoAttach by DeviceStatusPermissions.autoAttach.collectAsState()
+    val enabledTools by MuseToolPermissionsStore.enabledTools.collectAsState()
+    val statusToolEnabled = "nexus.status" in enabledTools
     GuidePage(
         title = "手机状态授权",
         subtitle = "Nexus 可以读取下面这些手机状态，但是否让 Muse 看到由你逐项决定。所有开关默认关闭；关掉的字段会从工具返回和自动附带里彻底消失，不会用 0 或 false 冒充。",
         onBack = onBack,
     ) {
+        if (!statusToolEnabled) {
+            LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+                Text(
+                    text = "提示：主动查询工具 nexus.status 目前处于关闭状态，Muse 无法主动拉取这些字段（可在「工具隐私授权」中按需开启）。下方「发文字消息时附带手机状态」仍可独立控制。",
+                    color = theme.accentAmber,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    modifier = Modifier.padding(14.dp),
+                )
+            }
+        }
         DeviceStatusField.entries.groupBy { it.group }.forEach { (group, fields) ->
             Text(group, color = theme.accentPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
             LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
@@ -380,7 +444,7 @@ fun MuseDeviceStatusScreen(onBack: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text("发文字消息时附带手机状态", color = theme.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text("独立开关，默认关闭。仅影响你主动发送的普通文字消息；只附带已授权的电量/充电、屏幕或锁屏、网络粗分类。型号、系统版本、统计数绝不自动附带，语音消息和系统消息也不附带。", color = theme.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
+                        Text("独立开关，默认关闭。仅影响你主动发送的普通文字消息；只附带已授权的电量/充电、屏幕或锁屏、网络粗分类及响铃/音频/媒体场景状态。型号、系统版本、统计数绝不自动附带，语音消息和系统消息也不附带。", color = theme.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
                     }
                     Switch(
                         checked = autoAttach,
@@ -391,7 +455,7 @@ fun MuseDeviceStatusScreen(onBack: () -> Unit) {
                 if (autoAttach && allowed.isEmpty()) {
                     Text("现在没有授权任何状态字段，所以不会附带任何内容。", color = theme.accentAmber, fontSize = 12.sp, lineHeight = 18.sp)
                 }
-                Text("主动问 Muse“看看手机状态”只返回你在上面授权的字段；自动附带和主动查询互不替代。", color = theme.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
+                Text("主动问 Muse“看看手机状态”只返回你在上面授权的字段；自动附带和主动查询互不替代。Nexus 聊天页会自动折叠这条状态前缀，但在 Muse 官方端仍会显示完整发出文本；如已开启 nexus.status 工具，日常可关闭此自动附带开关。", color = theme.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }
         OutlinedButton(
@@ -411,7 +475,7 @@ fun MuseDeviceStatusScreen(onBack: () -> Unit) {
 fun MuseOnboardingIntro(onOpenGuide: () -> Unit, onOpenProfile: () -> Unit) {
     val theme = LocalRingTheme.current
     Text("最后，认识你的 Muse 助手", color = theme.textPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Nexus 把手机上的 ${MuseToolCatalog.tools.size} 项真实能力交给了云端 Muse。它不只是能聊天：", color = theme.textSecondary, fontSize = 14.sp, lineHeight = 21.sp)
+    Text("Nexus 提供 ${MuseToolCatalog.tools.size} 项手机端工具，支持在「设置 → Muse 管家 → 工具隐私授权」中按需逐项开关（默认开启核心提醒、语音、文件与来电，关闭设备读取与系统控制）：", color = theme.textSecondary, fontSize = 14.sp, lineHeight = 21.sp)
     LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             MuseToolCatalog.groups.forEach { group ->

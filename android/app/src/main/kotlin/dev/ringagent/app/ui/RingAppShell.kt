@@ -65,17 +65,25 @@ fun RingAppShell(
 ) {
     var activeTab by rememberSaveable { mutableStateOf(RingMainTab.CHAT) }
     var activeSettingsRoute by rememberSaveable { mutableStateOf<SettingsRoute?>(null) }
+    var activeImagePreview by remember { mutableStateOf<ChatImagePreviewRequest?>(null) }
+    var showAvatarPreview by remember { mutableStateOf(false) }
     var showOnboarding by rememberSaveable(ui.appearance.onboardingCompleted) {
         mutableStateOf(!ui.appearance.onboardingCompleted)
     }
     val imeVisible = WindowInsets.isImeVisible
 
-    BackHandler(enabled = !showOnboarding && activeSettingsRoute != null) {
+    BackHandler(
+        enabled = !showOnboarding &&
+            activeSettingsRoute != null &&
+            activeImagePreview == null &&
+            !showAvatarPreview,
+    ) {
         activeSettingsRoute = null
     }
 
     ProvideRingTheme(appearance = ui.appearance) {
         LiquidGlassBackground {
+            Box(modifier = Modifier.fillMaxSize()) {
             AnimatedContent(
                 targetState = showOnboarding to activeSettingsRoute,
                 transitionSpec = {
@@ -113,6 +121,8 @@ fun RingAppShell(
                             route = settingsRoute,
                             ui = ui,
                             actions = actions,
+                            avatarPreviewOpen = showAvatarPreview,
+                            onOpenAvatarPreview = { showAvatarPreview = true },
                             onBack = { activeSettingsRoute = null },
                             onReplayOnboarding = {
                                 activeSettingsRoute = null
@@ -141,15 +151,22 @@ fun RingAppShell(
                                         ui = ui,
                                         actions = actions,
                                         bottomBarInset = 0.dp,
+                                        avatarPreviewOpen = showAvatarPreview,
+                                        onOpenAvatarPreview = { showAvatarPreview = true },
                                         onJumpToConnectionSettings = {
                                             activeTab = RingMainTab.SETTINGS
                                             activeSettingsRoute = SettingsRoute.CONNECTION
                                         },
+                                        onOpenImagePreview = { activeImagePreview = it },
                                     )
                                     RingMainTab.FEED -> FeedScreen(
                                         ui = ui,
                                         actions = actions,
                                         bottomBarInset = 0.dp,
+                                        onOpenNotificationForwarding = {
+                                            activeTab = RingMainTab.SETTINGS
+                                            activeSettingsRoute = SettingsRoute.NOTIFICATION_FORWARDING
+                                        },
                                     )
                                     RingMainTab.SETTINGS -> SettingsHomeScreen(
                                         ui = ui,
@@ -172,6 +189,28 @@ fun RingAppShell(
                         }
                     }
                 }
+            }
+
+            activeImagePreview?.let { request ->
+                ChatImageViewerOverlay(
+                    request = request,
+                    onDismiss = { activeImagePreview = null },
+                )
+            }
+
+            if (showAvatarPreview) {
+                MuseAvatarPreviewOverlay(
+                    displayName = ui.museUi.museName?.ifBlank { "Muse" } ?: "Muse",
+                    turnState = ui.cloudTurnState,
+                    appearance = ui.appearance,
+                    onUpdateAppearance = actions.onUpdateAppearance,
+                    onOpenConnectionSettings = {
+                        activeTab = RingMainTab.SETTINGS
+                        activeSettingsRoute = SettingsRoute.CONNECTION
+                    },
+                    onDismiss = { showAvatarPreview = false },
+                )
+            }
             }
         }
     }

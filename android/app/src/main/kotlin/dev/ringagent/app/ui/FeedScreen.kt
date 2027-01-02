@@ -86,6 +86,7 @@ fun FeedScreen(
     ui: RingAppUiState,
     actions: RingAppActions,
     bottomBarInset: Dp,
+    onOpenNotificationForwarding: () -> Unit = {},
 ) {
     val theme = LocalRingTheme.current
     val context = LocalContext.current
@@ -211,9 +212,23 @@ fun FeedScreen(
                 ) {
                     CompactMetricCell("累计记录", "${ui.feedItems.size}", theme.textPrimary, Modifier.weight(1f))
                     Box(Modifier.width(0.5.dp).height(26.dp).background(theme.divider))
-                    CompactMetricCell("已转发通知", "${ui.notifStats.first}", theme.accentPrimary, Modifier.weight(1f))
+                    CompactMetricCell(
+                        label = "已转发通知 ›",
+                        value = "${ui.notifStats.first}",
+                        color = theme.accentPrimary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(onClick = onOpenNotificationForwarding),
+                    )
                     Box(Modifier.width(0.5.dp).height(26.dp).background(theme.divider))
-                    CompactMetricCell("本地拦截验证码", "${ui.notifStats.second}", theme.accentEmerald, Modifier.weight(1f))
+                    CompactMetricCell(
+                        label = "拦截验证码 ›",
+                        value = "${ui.notifStats.second}",
+                        color = theme.accentEmerald,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(onClick = onOpenNotificationForwarding),
+                    )
                 }
             }
 
@@ -232,13 +247,18 @@ fun FeedScreen(
                     selected = selectedFilter == null,
                     onClick = { selectedFilter = null },
                 )
-                FeedCategory.entries.forEach { cat ->
-                    FilterChipPill(
-                        label = cat.label,
-                        selected = selectedFilter == cat.name,
-                        onClick = { selectedFilter = cat.name },
-                    )
+                val hasLegacyNotifItems = remember(ui.feedItems) {
+                    ui.feedItems.any { it.category == FeedCategory.NOTIF }
                 }
+                FeedCategory.entries
+                    .filter { it != FeedCategory.NOTIF || hasLegacyNotifItems }
+                    .forEach { cat ->
+                        FilterChipPill(
+                            label = cat.label,
+                            selected = selectedFilter == cat.name,
+                            onClick = { selectedFilter = cat.name },
+                        )
+                    }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -267,7 +287,7 @@ fun FeedScreen(
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = "通话、文件传输、白名单通知与系统技能执行记录将自动归档在此。",
+                                text = "通话、文件传输与 Muse 工具执行记录将自动归档在此；通知转发与拦截明细已统一归口至「设置 → 通知转发 → 转发记录」。",
                                 color = theme.textSecondary,
                                 fontSize = 12.5.sp,
                             )

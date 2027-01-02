@@ -218,6 +218,8 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
                 val read = recorder.read(frameShorts, 0, frameShorts.size)
                 if (read > 0) {
+                    // 官方音效播放期间及 220ms 残响尾迹期内抑制唤醒检测，避免自播音频误触发。
+                    detector.setSuppressed(MuseSoundPlayerBridge.isPlayingOrInEchoTail())
                     val detected = detector.feed16k(frameShorts, read)
                     if (detected) {
                         Log.i(TAG, "Offline wake-word triggered: Hey Muse")
@@ -326,6 +328,10 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
                 val read = recorder.read(frameShorts, 0, frameShorts.size)
                 if (read > 0) {
+                    if (MuseSoundPlayerBridge.isPlayingOrInEchoTail()) {
+                        spotter.reset(stream)
+                        continue
+                    }
                     for (i in 0 until read) {
                         frameFloats[i] = frameShorts[i] / 32768.0f
                     }
@@ -384,45 +390,41 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
             return null
         }
 
-        val charToTokens = HashMap<Char, String>(22_000)
-        hanziMapFile.forEachLine(Charsets.UTF_8) { line ->
-            val tab = line.indexOf('\t')
-            if (tab == 1 && line.length > 2) {
-                charToTokens[line[0]] = line.substring(2).trim()
-            }
+        val validTokens = runCatching {
+            WakeWordKeywordCompiler.parseValidTokens(tokensFile.readText(Charsets.UTF_8))
+        }.getOrDefault(emptySet())
+        val hanziToTokens = runCatching {
+            WakeWordKeywordCompiler.parseHanziTokenMap(hanziMapFile.readText(Charsets.UTF_8))
+        }.getOrDefault(emptyMap())
+        if (validTokens.isEmpty() || hanziToTokens.isEmpty()) {
+            Log.w(TAG, "Custom KWS tokens table or Hanzi phoneme map is empty or corrupted")
+            return null
         }
 
-        val phrases = rawPhrases
-            .split('\n', ',', '，', ';', '；', '/', '|')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(8)
-
-        val keywordLines = mutableListOf<String>()
-        val acceptedLabels = mutableListOf<String>()
-        for (phrase in phrases) {
-            val tokenParts = mutableListOf<String>()
-            for (ch in phrase) {
-                val mapped = charToTokens[ch]
-                if (mapped != null) {
-                    tokenParts.add(mapped)
-                }
-            }
-            // 至少包含 2 个汉字音节以避免误唤醒
-            if (tokenParts.size >= 2) {
-                keywordLines.add("${tokenParts.joinToString(" ")} @$phrase")
-                acceptedLabels.add(phrase)
-            }
+        val compiled = WakeWordKeywordCompiler.compile(
+            rawPhrases = rawPhrases,
+            hanziToTokens = hanziToTokens,
+            validTokens = validTokens,
+        )
+        if (compiled.skippedPhrases.isNotEmpty()) {
+            Log.w(TAG, "Skipped invalid custom KWS phrases: ${compiled.skippedPhrases.joinToString(", ")}")
         }
-
-        if (keywordLines.isEmpty()) {
+        if (compiled.isEmpty) {
             Log.w(TAG, "No valid >=2-char Chinese wake phrases from input: $rawPhrases")
             return null
         }
 
         val keywordsFile = File(kwsModelDir, "keywords_custom.txt")
-        keywordsFile.writeText(keywordLines.joinToString("\n") + "\n", Charsets.UTF_8)
+        val tmpKeywords = File(kwsModelDir, "keywords_custom.txt.tmp")
+        val wrote = runCatching {
+            tmpKeywords.writeText(compiled.toKeywordsFileContent(), Charsets.UTF_8)
+            if (keywordsFile.exists()) keywordsFile.delete()
+            tmpKeywords.renameTo(keywordsFile)
+        }.getOrDefault(false)
+        if (!wrote || !keywordsFile.isFile || keywordsFile.length() <= 0L) {
+            Log.w(TAG, "Failed to write verified custom KWS keywords file")
+            return null
+        }
 
         return PreparedKwsFiles(
             encoderPath = encoderFile.absolutePath,
@@ -430,7 +432,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
             joinerPath = joinerFile.absolutePath,
             tokensPath = tokensFile.absolutePath,
             keywordsFilePath = keywordsFile.absolutePath,
-            displayLabels = acceptedLabels.joinToString(" / "),
+            displayLabels = compiled.acceptedLabels.joinToString(" / "),
         )
     }
 
@@ -438,12 +440,18 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         if (target.exists() && target.length() > 0L) return true
         return runCatching {
             target.parentFile?.mkdirs()
+            val temp = File(target.parentFile, "${target.name}.tmp")
             appContext.assets.open(assetPath).use { input ->
-                FileOutputStream(target).use { output ->
+                FileOutputStream(temp).use { output ->
                     input.copyTo(output)
                 }
             }
-            target.exists() && target.length() > 0L
+            if (temp.length() <= 0L) {
+                temp.delete()
+                return@runCatching false
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) && target.exists() && target.length() > 0L
         }.getOrDefault(false)
     }
 

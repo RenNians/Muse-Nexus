@@ -5,35 +5,44 @@ import android.content.Intent
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 
-/** 设备上可启动的应用（用于通知转发选择，不维护写死的应用清单）。 */
-data class InstalledAppEntry(val packageName: String, val label: String)
+/** 设备上可管理转发的应用（合并系统启动器应用、已开启应用与近期实际发过通知的应用）。 */
+data class InstalledAppEntry(
+    val packageName: String,
+    val label: String,
+    val lastObservedMs: Long = 0L,
+)
 
 /**
  * 通知转发的本机配置：按应用授权，并可按通知通道、通知内容类型进一步筛选。
  *
  * 应用授权是主开关，不依赖通道列表；Android 26+ 的通知监听服务可查询部分系统通道信息，
- * 同时监听服务会记住实际收到的通道号，供系统不返回通道列表时补全。通道规则只保存“用户主动关闭的通道”，
- * 新通道默认放行，避免升级或应用新增通道后悄悄漏消息。隐私过滤永远先于类型/通道之外的转发判断。
+ * 同时监听服务会记住实际收到的通道号与应用包名，供系统不返回通道列表或非启动器应用补全。
+ * 通道规则只保存“用户主动关闭的通道”，新通道默认放行，避免升级或应用新增通道后悄悄漏消息。
+ * 隐私过滤永远先于类型/通道之外的转发判断。
  */
 object NotificationForwardingStore {
     private const val PREFS = "ringagent_notif_forward_v2"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_ENABLED_APPS = "enabled_apps"
     private const val KEY_ENABLED_TYPES = "enabled_types"
+    private const val KEY_OBSERVED_APPS = "observed_apps_ts"
     private const val KEY_SENT = "sent_total"
     private const val KEY_BLOCKED = "blocked_total"
     private const val KEY_FAILED = "failed_total"
     private const val KEY_SCHEMA = "schema_version"
-    private const val SCHEMA_APP_LEVEL = 5
+    private const val SCHEMA_APP_LEVEL = 6
     private const val KEY_DISABLED_CHANNELS_PREFIX = "disabled_channels::"
     private const val KEY_OBSERVED_CHANNELS_PREFIX = "observed_channels::"
     private const val MAX_OBSERVED_CHANNELS_PER_APP = 64
+    private const val MAX_OBSERVED_APPS = 120
+    private const val OBSERVED_APP_PERSIST_INTERVAL_MS = 5 * 60_000L
 
     private var appContext: Context? = null
     private var enabledApps: MutableSet<String> = mutableSetOf()
-    private var enabledTypes: MutableSet<NotificationContentType> = NotificationContentType.entries.toMutableSet()
+    private var enabledTypes: MutableSet<NotificationContentType> = NotificationContentType.DEFAULT_ENABLED.toMutableSet()
     private var disabledChannels: MutableMap<String, MutableSet<String>> = mutableMapOf()
     private var observedChannels: MutableMap<String, MutableSet<String>> = mutableMapOf()
+    private var observedApps: MutableMap<String, Long> = mutableMapOf()
     private var loaded = false
 
     /** 授权配置变化时递增；只有应用列表与开关需要跟随它重组。 */
@@ -57,22 +66,33 @@ object NotificationForwardingStore {
         appContext = app
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         enabledApps = mutableSetOf()
-        // 未保存过类型配置（含从旧版升级）时默认全选，避免升级后悄悄漏掉通知。
-        enabledTypes = prefs.getStringSet(KEY_ENABLED_TYPES, null)
-            ?.mapNotNull { NotificationContentType.fromKey(it) }
-            ?.toMutableSet()
-            ?: NotificationContentType.entries.toMutableSet()
+        val oldSchema = prefs.getInt(KEY_SCHEMA, 0)
+        val savedTypes = prefs.getStringSet(KEY_ENABLED_TYPES, null)
+        enabledTypes = NotificationContentType.migrateSavedKeys(
+            savedKeys = savedTypes,
+            oldSchemaVersion = oldSchema,
+            targetSchemaVersion = SCHEMA_APP_LEVEL,
+        ).toMutableSet()
         runCatching {
             val en = JSONObject(prefs.getString(KEY_ENABLED_APPS, "{}") ?: "{}")
             en.keys().forEach { pkg -> if (en.optBoolean(pkg, false)) enabledApps += pkg }
-            if (prefs.getInt(KEY_SCHEMA, 0) < SCHEMA_APP_LEVEL) {
-                // 旧版“通道规则”只是决定旧版能否开启应用的中间态；升级后应用级授权直接沿用已开启列表。
-                // 旧版被通道规则卡住的条目原本就不在 enabledApps 内，需要用户在新界面主动开启。
+            if (oldSchema < SCHEMA_APP_LEVEL) {
+                // 升级到 7 分类 schema 时持久化迁移结果（拆解旧 service 并顺手关闭推广营销），
+                // 同时清理早期遗留字段。
                 prefs.edit()
                     .putInt(KEY_SCHEMA, SCHEMA_APP_LEVEL)
+                    .putStringSet(KEY_ENABLED_TYPES, enabledTypes.map { it.key }.toSet())
                     .remove("channel_rules")
                     .remove("configured_apps")
                     .apply()
+            }
+        }
+        observedApps = mutableMapOf()
+        runCatching {
+            val obs = JSONObject(prefs.getString(KEY_OBSERVED_APPS, "{}") ?: "{}")
+            obs.keys().forEach { pkg ->
+                val ts = obs.optLong(pkg, 0L)
+                if (pkg.isNotBlank() && ts > 0L) observedApps[pkg] = ts
             }
         }
         disabledChannels = mutableMapOf()
@@ -138,6 +158,15 @@ object NotificationForwardingStore {
         notifyConfigChanged()
     }
 
+    /** 恢复推荐的 5 开 2 关分类组合（默认关闭社区动态与推广营销）。 */
+    @Synchronized
+    fun resetRecommendedTypes(context: Context) {
+        val ctx = load(context)
+        enabledTypes = NotificationContentType.DEFAULT_ENABLED.toMutableSet()
+        persist(ctx)
+        notifyConfigChanged()
+    }
+
     /**
      * 本地隐私过滤通过后，再判断内容类型是否获准转发。
      * 隐私拦截发生在类型过滤之前，因此关闭某个类型不会导致被拦截的验证码被放行。
@@ -198,20 +227,64 @@ object NotificationForwardingStore {
     }
 
     /**
-     * 只记录不透明的通道号用于后续补全选择列表，不保存任何通知标题、正文或发送者。
-     * 监听器在应用授权判断之前调用它，因此尚未开启转发的应用也能在面板里看到实际出现过的通道。
+     * 记录实际发过通知的应用包名与不透明通道号，用于补全非启动器应用和系统未列出的通道。
+     * 绝不保存任何通知标题、正文或发送者；同一应用时间戳写入按 5 分钟节流以减少磁盘写入。
      */
     @Synchronized
-    fun recordObservedChannel(context: Context, pkg: String, channelId: String?) {
+    fun recordObservedActivity(
+        context: Context,
+        pkg: String,
+        channelId: String?,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
         val ctx = load(context)
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty() || cleanPkg == ctx.packageName) return
+        val editor = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        var dirty = false
+        var newAppDiscovered = false
+
+        val prevTs = observedApps[cleanPkg]
+        if (prevTs == null || timestampMs - prevTs >= OBSERVED_APP_PERSIST_INTERVAL_MS) {
+            newAppDiscovered = prevTs == null
+            observedApps[cleanPkg] = timestampMs
+            if (observedApps.size > MAX_OBSERVED_APPS) {
+                val trimKeys = observedApps.entries
+                    .sortedBy { it.value }
+                    .take(observedApps.size - MAX_OBSERVED_APPS)
+                    .map { it.key }
+                trimKeys.forEach { observedApps.remove(it) }
+            }
+            val json = JSONObject()
+            observedApps.forEach { (k, v) -> json.put(k, v) }
+            editor.putString(KEY_OBSERVED_APPS, json.toString())
+            dirty = true
+        }
+
         val id = channelId?.trim().orEmpty()
-        if (pkg.isBlank() || id.isEmpty() || pkg == ctx.packageName) return
-        val observed = observedChannels.getOrPut(pkg) { mutableSetOf() }
-        if (id in observed || observed.size >= MAX_OBSERVED_CHANNELS_PER_APP) return
-        observed += id
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putStringSet(KEY_OBSERVED_CHANNELS_PREFIX + pkg, observed.toSet())
-            .apply()
+        if (id.isNotEmpty()) {
+            val observed = observedChannels.getOrPut(cleanPkg) { mutableSetOf() }
+            if (id !in observed && observed.size < MAX_OBSERVED_CHANNELS_PER_APP) {
+                observed += id
+                editor.putStringSet(KEY_OBSERVED_CHANNELS_PREFIX + cleanPkg, observed.toSet())
+                dirty = true
+            }
+        }
+
+        if (dirty) editor.apply()
+        if (newAppDiscovered) notifyConfigChanged()
+    }
+
+    /** 兼容旧调用入口：同步记录应用活跃与通道号。 */
+    @Synchronized
+    fun recordObservedChannel(context: Context, pkg: String, channelId: String?) {
+        recordObservedActivity(context, pkg, channelId)
+    }
+
+    @Synchronized
+    fun getObservedAppTimes(context: Context): Map<String, Long> {
+        load(context)
+        return observedApps.toMap()
     }
 
     @Synchronized
@@ -255,7 +328,7 @@ object NotificationForwardingStore {
         return prefs.getInt(KEY_FAILED, 0)
     }
 
-    /** 系统已安装且可启动的应用；已开启但暂时没有启动图标的应用也会补充进列表。 */
+    /** 系统已安装可启动应用 + 已开启应用 + 近期实际发过通知的非启动器/系统应用。 */
     fun listInstalledApps(context: Context): List<InstalledAppEntry> {
         val pm = context.packageManager
         val map = linkedMapOf<String, String>()
@@ -270,13 +343,20 @@ object NotificationForwardingStore {
                 map[pkg] = label
             }
         }
-        getEnabledApps(context).forEach { pkg ->
+        val observedMap = getObservedAppTimes(context)
+        val extraPackages = linkedSetOf<String>().apply {
+            addAll(getEnabledApps(context))
+            addAll(observedMap.keys)
+        }
+        extraPackages.forEach { pkg ->
             if (pkg != context.packageName && pkg !in map) {
                 val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrNull() ?: pkg
                 map[pkg] = label
             }
         }
-        return map.entries.sortedWith(compareBy({ it.value.lowercase() }, { it.key })).map { InstalledAppEntry(it.key, it.value) }
+        return map.entries
+            .sortedWith(compareBy({ it.value.lowercase() }, { it.key }))
+            .map { InstalledAppEntry(it.key, it.value, observedMap[it.key] ?: 0L) }
     }
 
     /** 应用标签查询；包不存在时返回包名，不让 UI 崩溃。 */

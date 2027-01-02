@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -50,8 +51,12 @@ import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -63,7 +68,9 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,11 +82,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ringagent.app.DeviceStatusField
+import dev.ringagent.app.DeviceStatusPermissions
+import dev.ringagent.app.MuseAvatarRepository
+import dev.ringagent.app.MuseToolCatalog
+import dev.ringagent.app.MuseToolPermissionsStore
 import dev.ringagent.app.NotificationForwardingStore
 import dev.ringagent.app.NexusForegroundService
 import dev.ringagent.app.BuildConfig
@@ -111,9 +124,27 @@ fun SettingsHomeScreen(
     onReplayOnboarding: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
+    val context = LocalContext.current
+    val enabledTools by MuseToolPermissionsStore.enabledTools.collectAsState()
+    val allowedStatusFields by DeviceStatusPermissions.allowed.collectAsState()
+    val phoneControlConfig by dev.ringagent.app.control.PhoneControlStore.config.collectAsState()
+    val notifConfigRevision by NotificationForwardingStore.configRevision.collectAsState()
+    val enabledNotifAppCount = remember(notifConfigRevision) {
+        NotificationForwardingStore.getEnabledApps(context).size
+    }
     var musePage by remember { mutableStateOf("") }
     if (musePage == "tools") {
-        MuseToolGuideScreen(onBack = { musePage = "" })
+        MuseToolGuideScreen(
+            onBack = { musePage = "" },
+            onOpenToolPermissions = {
+                musePage = ""
+                onOpenRoute(SettingsRoute.TOOL_PERMISSIONS)
+            },
+        )
+        return
+    }
+    if (musePage == "status") {
+        MuseDeviceStatusScreen(onBack = { musePage = "" })
         return
     }
     if (musePage == "profile") {
@@ -125,6 +156,8 @@ fun SettingsHomeScreen(
         return
     }
     val museOnline = ui.museUi.connectedVmId != null
+    val avatarState by MuseAvatarRepository.state.collectAsState()
+    var showWidgetPickerDialog by remember { mutableStateOf(false) }
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
         (theme.appearance.glassOpacity + 0.06f).coerceIn(0.45f, 0.92f)
     } else {
@@ -177,32 +210,38 @@ fun SettingsHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(theme.accentPrimary),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = (ui.museUi.museName ?: "M").take(1).uppercase(),
-                            color = Color.White,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    MuseAvatarBadge(
+                        displayName = ui.museUi.museName ?: "M",
+                        size = 48.dp,
+                        shape = CircleShape,
+                        cropToPortrait = true,
+                        contentZoom = ui.appearance.chatAvatarContentZoom,
+                        animate = true,
+                        fallbackBgColor = theme.accentPrimary,
+                        fallbackTextColor = Color.White,
+                        fallbackFontSize = 19.sp,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Nexus",
+                            text = ui.museUi.museName?.ifBlank { "Nexus" } ?: "Nexus",
                             color = theme.textPrimary,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(Modifier.height(2.dp))
+                        val clipCount = avatarState.availableClipKinds.size
                         Text(
                             text = buildString {
-                                append("v${BuildConfig.VERSION_NAME} · ")
-                                append(if (museOnline) "官方通道在线" else if (ui.museUi.isPaired) "已配对" else "未配对")
+                                append("Nexus v${BuildConfig.VERSION_NAME} · ")
+                                append(
+                                    when {
+                                        museOnline -> "官方通道在线"
+                                        !ui.museUi.wakeChipLabel.isNullOrBlank() -> ui.museUi.wakeChipLabel
+                                        ui.museUi.isPaired -> "已配对"
+                                        else -> "未配对"
+                                    }
+                                )
+                                if (clipCount > 0) append(" · 已同步 $clipCount 组动态形象")
                             },
                             color = theme.textSecondary,
                             fontSize = 12.sp,
@@ -230,6 +269,14 @@ fun SettingsHomeScreen(
                             title = "灵动岛与交互体验",
                             trailing = if (ui.hasOverlayPermission) "已就绪" else "需权限",
                             onClick = { onOpenRoute(SettingsRoute.DYNAMIC_ISLAND) },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.Apps,
+                            iconBg = Color(0xFF2563EB),
+                            title = "添加桌面小组件",
+                            trailing = "4×2 / 2×2",
+                            onClick = { showWidgetPickerDialog = true },
                         )
                     }
                 }
@@ -259,9 +306,25 @@ fun SettingsHomeScreen(
                         SettingsMenuRow(
                             icon = Icons.Rounded.CloudDownload,
                             iconBg = Color(0xFF32ADE6),
-        title = "文件传输与通知转发",
-                            trailing = "<= ${ui.fileSettings.autoDownloadMaxMb} MB",
-                            onClick = { onOpenRoute(SettingsRoute.FILES_AND_NOTIFS) },
+                            title = "文件传输",
+                            trailing = if (ui.fileSettings.autoDownloadMaxMb == 0) {
+                                "手动确认"
+                            } else {
+                                "<= ${ui.fileSettings.autoDownloadMaxMb} MB"
+                            },
+                            onClick = { onOpenRoute(SettingsRoute.FILES) },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.NotificationsActive,
+                            iconBg = Color(0xFFAF52DE),
+                            title = "通知转发",
+                            trailing = if (ui.notifForwardEnabled) {
+                                "已开 · ${enabledNotifAppCount} 应用"
+                            } else {
+                                "已关闭"
+                            },
+                            onClick = { onOpenRoute(SettingsRoute.NOTIFICATION_FORWARDING) },
                         )
                         SettingsDivider()
                         SettingsMenuRow(
@@ -275,16 +338,48 @@ fun SettingsHomeScreen(
                 }
             }
 
-            // 分组 3：Muse 管家（工具手册与个性化设定都只存本机，可随时回来查看或修改）
+            // 分组 3：Muse 管家（工具隐私授权、状态细分授权、手册与个性化提示词均只存本机）
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SettingsGroupTitle("Muse 管家")
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SettingsMenuRow(
+                            icon = Icons.Rounded.Security,
+                            iconBg = Color(0xFF30D158),
+                            title = "工具隐私授权",
+                            trailing = "已开启 ${enabledTools.size} / ${MuseToolCatalog.tools.size}",
+                            onClick = { onOpenRoute(SettingsRoute.TOOL_PERMISSIONS) },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.PanTool,
+                            iconBg = Color(0xFFFF453A),
+                            title = "实验性手机操控",
+                            trailing = if (phoneControlConfig.masterEnabled) {
+                                "已开 · ${phoneControlConfig.allowedPackages.size} 应用"
+                            } else {
+                                "默认关闭"
+                            },
+                            onClick = { onOpenRoute(SettingsRoute.PHONE_CONTROL) },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
+                            icon = Icons.Rounded.Tune,
+                            iconBg = Color(0xFFFF9F0A),
+                            title = "手机状态授权",
+                            trailing = if (allowedStatusFields.isEmpty()) {
+                                "默认全关"
+                            } else {
+                                "已选 ${allowedStatusFields.size} / ${DeviceStatusField.entries.size}"
+                            },
+                            onClick = { musePage = "status" },
+                        )
+                        SettingsDivider()
+                        SettingsMenuRow(
                             icon = Icons.Rounded.Description,
                             iconBg = Color(0xFF5E5CE6),
                             title = "Muse 工具手册",
-                            trailing = "${dev.ringagent.app.MuseToolCatalog.tools.size} 项能力",
+                            trailing = "${MuseToolCatalog.tools.size} 项能力",
                             onClick = { musePage = "tools" },
                         )
                         SettingsDivider()
@@ -332,6 +427,62 @@ fun SettingsHomeScreen(
             }
         }
     }
+
+    if (showWidgetPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showWidgetPickerDialog = false },
+            title = { Text("选择桌面小组件尺寸") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "两款小组件均自动跟随系统深浅色切换液态毛玻璃风格，并展示同步的 Muse 上半身特写头像。",
+                        fontSize = 12.5.sp,
+                        color = theme.textSecondary,
+                        lineHeight = 18.sp,
+                    )
+                    Button(
+                        onClick = {
+                            showWidgetPickerDialog = false
+                            val pinned = dev.ringagent.app.widget.NexusAppWidgetProvider
+                                .requestPinToHomeScreen(context)
+                            val tip = if (pinned) {
+                                "已请求系统桌面添加「Nexus 伴侣卡片 (4×2)」"
+                            } else {
+                                "请在手机桌面长按空白处 → 添加小组件 → 选择「Nexus 伴侣卡片 (4×2)」"
+                            }
+                            android.widget.Toast.makeText(context, tip, android.widget.Toast.LENGTH_LONG).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("伴侣宽卡 (4×2) · 对话 / 语音 / 视频")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showWidgetPickerDialog = false
+                            val pinned = dev.ringagent.app.widget.NexusCompactWidgetProvider
+                                .requestPinToHomeScreen(context)
+                            val tip = if (pinned) {
+                                "已请求系统桌面添加「Nexus 迷你卡片 (2×2)」"
+                            } else {
+                                "请在手机桌面长按空白处 → 添加小组件 → 选择「Nexus 迷你卡片 (2×2)」"
+                            }
+                            android.widget.Toast.makeText(context, tip, android.widget.Toast.LENGTH_LONG).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("迷你方卡 (2×2) · 特写头像 + 对话 / 视频")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWidgetPickerDialog = false }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
 }
 
 /**
@@ -342,10 +493,43 @@ fun SettingsSubPage(
     route: SettingsRoute,
     ui: RingAppUiState,
     actions: RingAppActions,
+    avatarPreviewOpen: Boolean = false,
+    onOpenAvatarPreview: () -> Unit = {},
     onBack: () -> Unit,
     onReplayOnboarding: () -> Unit,
 ) {
     val theme = LocalRingTheme.current
+    var showDeviceStatusSubPage by remember(route) { mutableStateOf(false) }
+    var showPhoneControlSubPage by remember(route) { mutableStateOf(false) }
+    var showToolPermissionsFromControl by remember(route) { mutableStateOf(false) }
+    if (route == SettingsRoute.TOOL_PERMISSIONS && showDeviceStatusSubPage) {
+        MuseDeviceStatusScreen(onBack = { showDeviceStatusSubPage = false })
+        return
+    }
+    if (route == SettingsRoute.TOOL_PERMISSIONS && showPhoneControlSubPage) {
+        SettingsSubPage(
+            route = SettingsRoute.PHONE_CONTROL,
+            ui = ui,
+            actions = actions,
+            avatarPreviewOpen = avatarPreviewOpen,
+            onOpenAvatarPreview = onOpenAvatarPreview,
+            onBack = { showPhoneControlSubPage = false },
+            onReplayOnboarding = onReplayOnboarding,
+        )
+        return
+    }
+    if (route == SettingsRoute.PHONE_CONTROL && showToolPermissionsFromControl) {
+        SettingsSubPage(
+            route = SettingsRoute.TOOL_PERMISSIONS,
+            ui = ui,
+            actions = actions,
+            avatarPreviewOpen = avatarPreviewOpen,
+            onOpenAvatarPreview = onOpenAvatarPreview,
+            onBack = { showToolPermissionsFromControl = false },
+            onReplayOnboarding = onReplayOnboarding,
+        )
+        return
+    }
     val barBgAlpha = if (theme.appearance.hasWallpaper) {
         (theme.appearance.glassOpacity + 0.06f).coerceIn(0.45f, 0.92f)
     } else {
@@ -403,22 +587,56 @@ fun SettingsSubPage(
             )
         }
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            when (route) {
-                SettingsRoute.APPEARANCE -> AppearanceSubContent(ui, actions)
-                SettingsRoute.DYNAMIC_ISLAND -> DynamicIslandSubContent(ui, actions)
-                SettingsRoute.CONNECTION -> ConnectionSubContent(ui, actions)
-                SettingsRoute.VOICE_AND_WAKE -> VoiceAndWakeSubContent(ui, actions)
-                SettingsRoute.FILES_AND_NOTIFS -> FilesAndNotifsSubContent(ui, actions)
-                SettingsRoute.ROOT_GUARD -> RootGuardSubContent(ui, actions, onReplayOnboarding)
+        if (route == SettingsRoute.TOOL_PERMISSIONS) {
+            MuseToolSyncStickyBar(
+                ui = ui,
+                onForceSyncNow = actions.onForceSyncToolPermissions,
+            )
+        }
+
+        if (route == SettingsRoute.NOTIFICATION_FORWARDING) {
+            NotificationForwardingScreen(
+                ui = ui,
+                actions = actions,
+                modifier = Modifier.weight(1f),
+            )
+        } else if (route == SettingsRoute.PHONE_CONTROL) {
+            PhoneControlSettingsScreen(
+                onOpenToolPermissions = { showToolPermissionsFromControl = true },
+                onFlushPendingSync = actions.onFlushToolPermissionSync,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                when (route) {
+                    SettingsRoute.APPEARANCE -> AppearanceSubContent(
+                        ui = ui,
+                        actions = actions,
+                        avatarPreviewOpen = avatarPreviewOpen,
+                        onOpenAvatarPreview = onOpenAvatarPreview,
+                    )
+                    SettingsRoute.DYNAMIC_ISLAND -> DynamicIslandSubContent(ui, actions)
+                    SettingsRoute.CONNECTION -> ConnectionSubContent(ui, actions)
+                    SettingsRoute.VOICE_AND_WAKE -> VoiceAndWakeSubContent(ui, actions)
+                    SettingsRoute.FILES -> FilesSubContent(ui, actions)
+                    SettingsRoute.NOTIFICATION_FORWARDING -> Unit
+                    SettingsRoute.PHONE_CONTROL -> Unit
+                    SettingsRoute.TOOL_PERMISSIONS -> MuseToolPermissionsSubContent(
+                        ui = ui,
+                        onOpenDeviceStatusPermissions = { showDeviceStatusSubPage = true },
+                        onOpenPhoneControlSettings = { showPhoneControlSubPage = true },
+                        onFlushPendingSync = actions.onFlushToolPermissionSync,
+                    )
+                    SettingsRoute.ROOT_GUARD -> RootGuardSubContent(ui, actions, onReplayOnboarding)
+                }
+                Spacer(Modifier.height(20.dp))
             }
-            Spacer(Modifier.height(20.dp))
         }
     }
 }
@@ -428,6 +646,8 @@ fun SettingsSubPage(
 private fun AppearanceSubContent(
     ui: RingAppUiState,
     actions: RingAppActions,
+    avatarPreviewOpen: Boolean = false,
+    onOpenAvatarPreview: () -> Unit = {},
 ) {
     val theme = LocalRingTheme.current
     val cfg = ui.appearance
@@ -629,173 +849,91 @@ private fun AppearanceSubContent(
             )
         }
     }
+
+    // 聊天顶栏 Muse 形象显示与缩放调节（1:1 所见即所得实时预览台）
+    val museDisplayName = ui.museUi.museName?.ifBlank { "Muse" } ?: "Muse"
+    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("顶部 Muse 形象微调", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenAvatarPreview,
+                        shape = RoundedCornerShape(9.dp),
+                        border = RingOutlinedButtonBorder(),
+                        colors = OutlinedButtonDefaultsColor(),
+                    ) {
+                        Text("大屏预览", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actions.onUpdateAppearance {
+                                it.copy(
+                                    chatAvatarSizeDp = 72f,
+                                    chatAvatarTopOffsetDp = 6f,
+                                    chatAvatarContentZoom = 1.0f,
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(9.dp),
+                        border = RingOutlinedButtonBorder(),
+                        colors = OutlinedButtonDefaultsColor(),
+                    ) {
+                        Text("恢复默认", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            ChatHeaderLivePreviewStage(
+                displayName = museDisplayName,
+                appearance = cfg,
+                animate = !avatarPreviewOpen,
+                darkBackdrop = theme.isDark,
+                onAvatarClick = onOpenAvatarPreview,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            LabeledSlider(
+                label = "头像圆圈大小",
+                valueText = "${cfg.chatAvatarSizeDp.toInt()} dp",
+                value = cfg.chatAvatarSizeDp,
+                valueRange = 54f..96f,
+                onValueChange = { v -> actions.onUpdateAppearance { it.copy(chatAvatarSizeDp = v) } },
+            )
+            LabeledSlider(
+                label = "顶部高度位置",
+                valueText = "+${cfg.chatAvatarTopOffsetDp.toInt()} dp",
+                value = cfg.chatAvatarTopOffsetDp,
+                valueRange = 0f..28f,
+                onValueChange = { v -> actions.onUpdateAppearance { it.copy(chatAvatarTopOffsetDp = v) } },
+            )
+            LabeledSlider(
+                label = "头像内 3D 形象缩放（同步应用于桌面小组件）",
+                valueText = String.format("%.2fx", cfg.chatAvatarContentZoom),
+                value = cfg.chatAvatarContentZoom,
+                valueRange = 0.60f..1.80f,
+                onValueChange = { v -> actions.onUpdateAppearance { it.copy(chatAvatarContentZoom = v) } },
+            )
+        }
+    }
 }
 
-/** 二级页 2：灵动岛配置与互动体验台。 */
+/** 二级页 2：灵动岛配置与互动体验台（已抽离至独立模块 [DynamicIslandSettingsContent]）。 */
 @Composable
 private fun DynamicIslandSubContent(
     ui: RingAppUiState,
     actions: RingAppActions,
 ) {
-    val theme = LocalRingTheme.current
-    val cfg = ui.appearance
-
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("使用说明", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                text = "• 默认在空闲时隐藏，不遮挡屏幕。\n" +
-                    "• 应用内发起通话默认进入全屏界面；最小化或关闭全屏后自动转入灵动岛。\n" +
-                    "• 灵动岛默认定位在系统状态栏正下方，点击胶囊任意位置即可展开查看详情。",
-                color = theme.textSecondary,
-                fontSize = 12.5.sp,
-                lineHeight = 19.sp,
-            )
-        }
-    }
-
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("所需系统权限", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = when {
-                        ui.hasOverlayPermission && ui.hasFullScreenPermission -> "悬浮窗与全屏来电已授权"
-                        ui.hasOverlayPermission -> "悬浮窗已授权 · 全屏来电待开启"
-                        ui.hasFullScreenPermission -> "全屏来电已授权 · 悬浮窗待开启"
-                        else -> "待开启"
-                    },
-                    color = if (ui.hasOverlayPermission && ui.hasFullScreenPermission) {
-                        theme.accentEmerald
-                    } else {
-                        theme.accentAmber
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = actions.onOpenOverlayPermission,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (ui.hasOverlayPermission) theme.accentEmerald.copy(alpha = 0.16f) else theme.accentPrimary,
-                        contentColor = if (ui.hasOverlayPermission) theme.accentEmerald else Color.White,
-                    ),
-                ) {
-                    Text(if (ui.hasOverlayPermission) "悬浮窗已就绪" else "开启悬浮窗", fontSize = 12.5.sp)
-                }
-                Button(
-                    onClick = actions.onOpenFullScreenPermission,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (ui.hasFullScreenPermission) {
-                            theme.accentEmerald.copy(alpha = 0.16f)
-                        } else {
-                            theme.accentPrimary
-                        },
-                        contentColor = if (ui.hasFullScreenPermission) theme.accentEmerald else Color.White,
-                    ),
-                ) {
-                    Text(
-                        if (ui.hasFullScreenPermission) "全屏来电已就绪" else "开启全屏来电",
-                        fontSize = 12.5.sp,
-                    )
-                }
-            }
-        }
-    }
-
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text("互动体验台", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                text = "点击下方按钮弹出测试胶囊，然后直接轻触顶部胶囊体验平滑展开与收起：",
-                color = theme.textSecondary,
-                fontSize = 12.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DemoIslandButton(
-                    icon = Icons.Rounded.NotificationsActive,
-                    label = "新消息",
-                    accent = theme.accentPrimary,
-                    onClick = actions.onDemoIslandMessage,
-                    modifier = Modifier.weight(1f),
-                )
-                DemoIslandButton(
-                    icon = Icons.Rounded.Call,
-                    label = "后台通话",
-                    accent = theme.accentEmerald,
-                    onClick = actions.onDemoIslandCall,
-                    modifier = Modifier.weight(1f),
-                )
-                DemoIslandButton(
-                    icon = Icons.Rounded.Description,
-                    label = "文件确认",
-                    accent = theme.accentAmber,
-                    onClick = actions.onDemoIslandFile,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("空闲常驻快捷胶囊", color = theme.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("关闭状态下平时完全隐藏；开启后顶部常驻极简小药丸。", color = theme.textSecondary, fontSize = 12.sp)
-                }
-                Spacer(Modifier.width(10.dp))
-                Switch(
-                    checked = cfg.islandPersistentIdle,
-                    onCheckedChange = { enabled ->
-                        actions.onUpdateAppearance { it.copy(islandPersistentIdle = enabled) }
-                    },
-                    colors = RingSwitchColors(),
-                )
-            }
-
-            LabeledSlider(
-                label = "顶部位置微调（向上负值更贴挖孔，向下正值下移）",
-                valueText = "${cfg.islandTopOffsetDp.toInt()} dp",
-                value = cfg.islandTopOffsetDp,
-                valueRange = -24f..56f,
-                onValueChange = { v -> actions.onUpdateAppearance { it.copy(islandTopOffsetDp = v) } },
-            )
-        }
-    }
+    DynamicIslandSettingsContent(ui = ui, actions = actions)
 }
 
 /** 二级页 3：连接与配对。 */
@@ -815,9 +953,19 @@ private fun ConnectionSubContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Muse 官方通道配对", color = theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+            val statusColor = when {
+                museUi.connectedVmId != null -> theme.accentEmerald
+                museUi.wakePhase == dev.ringagent.app.WakePhase.NETWORK_ERROR ||
+                    museUi.wakePhase == dev.ringagent.app.WakePhase.AUTH_EXPIRED ||
+                    museUi.wakePhase == dev.ringagent.app.WakePhase.VM_UNAVAILABLE -> theme.accentRed
+                museUi.wakePhase == dev.ringagent.app.WakePhase.WAKING ||
+                    museUi.wakePhase == dev.ringagent.app.WakePhase.CHECKING ||
+                    museUi.wakePhase == dev.ringagent.app.WakePhase.COOLDOWN -> theme.accentAmber
+                else -> theme.accentPrimary
+            }
             Text(
                 text = "当前状态：${museUi.linkStatus}",
-                color = if (museUi.connectedVmId != null) theme.accentEmerald else theme.accentPrimary,
+                color = statusColor,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -874,13 +1022,34 @@ private fun ConnectionSubContent(
                 }
             }
             if (museUi.isPaired) {
-                OutlinedButton(
-                    onClick = actions.onUnpairMuse,
-                    shape = RoundedCornerShape(10.dp),
-                    border = RingOutlinedButtonBorder(),
-                    colors = OutlinedButtonDefaultsColor(),
-                ) {
-                    Text("解除设备配对", fontSize = 12.5.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (museUi.connectedVmId == null) {
+                        val wakeBusy = museUi.wakePhase == dev.ringagent.app.WakePhase.CHECKING
+                        val inCooldown = museUi.wakePhase == dev.ringagent.app.WakePhase.COOLDOWN && museUi.wakeCooldownSeconds > 0
+                        val wakeBtnLabel = when {
+                            wakeBusy -> "正在唤醒..."
+                            inCooldown -> "排队冷却（${museUi.wakeCooldownSeconds}s）"
+                            else -> "唤醒并重连"
+                        }
+                        Button(
+                            onClick = actions.onForceReconnectMuse,
+                            enabled = !wakeBusy && !inCooldown,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = RingPrimaryButtonColors(),
+                        ) {
+                            Text(wakeBtnLabel, fontSize = 12.5.sp, maxLines = 1)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = actions.onUnpairMuse,
+                        modifier = if (museUi.connectedVmId == null) Modifier.weight(1f) else Modifier,
+                        shape = RoundedCornerShape(10.dp),
+                        border = RingOutlinedButtonBorder(),
+                        colors = OutlinedButtonDefaultsColor(),
+                    ) {
+                        Text("解除设备配对", fontSize = 12.5.sp)
+                    }
                 }
             }
         }
@@ -1124,10 +1293,10 @@ private fun VoiceAndWakeSubContent(
     }
 }
 
-/** 二级页 5：文件与通知白名单。 */
+/** 二级页 5：文件自动下载策略。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FilesAndNotifsSubContent(
+private fun FilesSubContent(
     ui: RingAppUiState,
     actions: RingAppActions,
 ) {
@@ -1194,17 +1363,6 @@ private fun FilesAndNotifsSubContent(
                     colors = RingSwitchColors(),
                 )
             }
-        }
-    }
-
-    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            NotificationForwardingPanel(ui = ui, actions = actions)
         }
     }
 }
@@ -1592,13 +1750,13 @@ private fun RingPrimaryButtonColors() = ButtonDefaults.buttonColors(
 )
 
 @Composable
-private fun RingOutlinedButtonBorder(): BorderStroke = BorderStroke(
+internal fun RingOutlinedButtonBorder(): BorderStroke = BorderStroke(
     width = 0.8.dp,
     color = if (LocalRingTheme.current.isDark) Color(0xFF48484A) else Color(0xFFC6C6C8),
 )
 
 @Composable
-private fun OutlinedButtonDefaultsColor() = ButtonDefaults.outlinedButtonColors(
+internal fun OutlinedButtonDefaultsColor() = ButtonDefaults.outlinedButtonColors(
     contentColor = LocalRingTheme.current.textPrimary,
     disabledContentColor = LocalRingTheme.current.textMuted,
 )

@@ -46,6 +46,8 @@ data class ChatUiMessage(
     val inboundImages: List<ChatInboundImage> = emptyList(),
     /** 官方助手消息附带的生成音频；与旧版 TTS 气泡相互独立，可一条消息带多段。 */
     val inboundAudios: List<ChatInboundAudio> = emptyList(),
+    /** 通过 nexus.send_file 入站的单个持久文件卡片；聊天气泡是唯一总账本。 */
+    val inboundFile: ChatInboundFile? = null,
 )
 
 /** 本机外发消息的可靠状态常量。 */
@@ -117,8 +119,10 @@ object RingChatAndFeedStore {
         } else {
             _messages.value = loadedChat
         }
+        // 先自愈合并历史上因 `assistant-msg-` 前缀不一致落盘的重复助手气泡，再做中断恢复。
+        val deduped = ChatHistoryMerger.deduplicateByCanonicalCloudId(_messages.value)
         // 上次进程退出时仍在“发送中”的消息结果未知，不能伪装成已送达；重启后明确标为未发送，由用户决定是否重试。
-        val recovered = _messages.value.map { msg ->
+        val recovered = deduped.map { msg ->
             // 进程在选项提交途中退出时无法确认云端是否已收到；与官方固件一致，不自动重发。
             val widgets = msg.widgets.map { w ->
                 if (w.pendingSelection != null && w.selectedText == null) {
@@ -130,6 +134,10 @@ object RingChatAndFeedStore {
                 } else w
             }
             var updated = if (widgets != msg.widgets) msg.copy(widgets = widgets) else msg
+            val recoveredFile = updated.inboundFile?.let { InboundFilePolicy.recoverAfterProcessRestart(it) }
+            if (recoveredFile != updated.inboundFile) {
+                updated = updated.copy(inboundFile = recoveredFile)
+            }
             if (updated.deliveryStatus == ChatDeliveryStatus.SENDING) {
                 updated = updated.copy(
                     deliveryStatus = ChatDeliveryStatus.FAILED,
@@ -173,7 +181,7 @@ object RingChatAndFeedStore {
 
     @Synchronized
     fun appendMessage(message: ChatUiMessage) {
-        val next = (_messages.value + message).takeLast(MAX_CHAT_ITEMS)
+        val next = ChatHistoryMerger.appendLocal(_messages.value, message, MAX_CHAT_ITEMS)
         _messages.value = next
         saveMessages(next)
     }
@@ -196,7 +204,8 @@ object RingChatAndFeedStore {
                     streaming = streaming,
                     badge = badge ?: item.badge,
                     ttsAudioPath = ttsAudioPath ?: item.ttsAudioPath,
-                    cloudMessageId = cloudMessageId ?: item.cloudMessageId,
+                    cloudMessageId = cloudMessageId?.let { ChatHistoryMerger.canonicalCloudMessageId(it) ?: it }
+                        ?: item.cloudMessageId,
                     voiceDurationSec = voiceDurationSec ?: item.voiceDurationSec,
                     isVoiceMessage = isVoiceMessage ?: item.isVoiceMessage,
                 )
@@ -212,7 +221,7 @@ object RingChatAndFeedStore {
 
     /**
      * 按云端 `cloudMessageId` 流式插入或更新助手消息（由 `/chat/subscribe` 常驻订阅驱动，
-     * 自动去重并支持多条连发后的合并回复与云端主动消息推送）。
+     * 自动去重并按权威时间落位，支持多条连发后的合并回复与云端主动消息推送）。
      */
     @Synchronized
     fun upsertCloudAssistantMessage(
@@ -225,43 +234,28 @@ object RingChatAndFeedStore {
         widgets: List<ChatOptionWidget>? = null,
         inboundImages: List<ChatInboundImage>? = null,
         inboundAudios: List<ChatInboundAudio>? = null,
+        inboundFile: ChatInboundFile? = null,
         timestampMs: Long? = null,
+        isPresentationSupplement: Boolean = false,
+        isLive: Boolean = true,
     ): ChatUiMessage {
-        val current = _messages.value
-        val existingIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
-        val updatedMsg: ChatUiMessage
-        val next = if (existingIdx >= 0) {
-            val prev = current[existingIdx]
-            updatedMsg = prev.copy(
-                text = if (prev.streaming || text.isNotBlank()) text else prev.text,
-                streaming = streaming,
-                isVoiceMessage = isVoiceMessage || prev.isVoiceMessage,
-                voiceDurationSec = voiceDurationSec ?: prev.voiceDurationSec,
-                ttsAudioPath = ttsAudioPath ?: prev.ttsAudioPath,
-                widgets = if (widgets.isNullOrEmpty()) prev.widgets else mergeWidgets(prev.widgets, widgets),
-                inboundImages = if (inboundImages.isNullOrEmpty()) prev.inboundImages
-                    else mergeInboundImages(prev.inboundImages, inboundImages),
-                inboundAudios = if (inboundAudios.isNullOrEmpty()) prev.inboundAudios
-                    else mergeInboundAudios(prev.inboundAudios, inboundAudios),
-            )
-            current.toMutableList().apply { set(existingIdx, updatedMsg) }
-        } else {
-            updatedMsg = ChatUiMessage(
-                id = "cloud_$cloudMessageId",
-                role = ChatRole.ASSISTANT,
-                text = text,
-                timestampMs = timestampMs ?: System.currentTimeMillis(),
-                streaming = streaming,
-                cloudMessageId = cloudMessageId,
-                isVoiceMessage = isVoiceMessage,
-                voiceDurationSec = voiceDurationSec,
-                ttsAudioPath = ttsAudioPath,
-                widgets = widgets.orEmpty(),
-                inboundImages = inboundImages.orEmpty(),
-                inboundAudios = inboundAudios.orEmpty(),
-            )
-            (current + updatedMsg).takeLast(MAX_CHAT_ITEMS)
-        }
+        val (next, updatedMsg) = ChatHistoryMerger.upsertCloudAssistant(
+            current = _messages.value,
+            cloudMessageId = cloudMessageId,
+            text = text,
+            streaming = streaming,
+            isVoiceMessage = isVoiceMessage,
+            voiceDurationSec = voiceDurationSec,
+            ttsAudioPath = ttsAudioPath,
+            widgets = widgets,
+            inboundImages = inboundImages,
+            inboundAudios = inboundAudios,
+            inboundFile = inboundFile,
+            timestampMs = timestampMs,
+            isPresentationSupplement = isPresentationSupplement,
+            isLive = isLive,
+            maxItems = MAX_CHAT_ITEMS,
+        )
         _messages.value = next
         if (!streaming) {
             saveMessages(next)
@@ -269,104 +263,138 @@ object RingChatAndFeedStore {
         return updatedMsg
     }
 
+    private fun indexByCloudId(messages: List<ChatUiMessage>, cloudMessageId: String): Int {
+        val target = ChatHistoryMerger.canonicalCloudMessageId(cloudMessageId) ?: return -1
+        return messages.indexOfLast { ChatHistoryMerger.canonicalCloudMessageId(it.cloudMessageId) == target }
+    }
+
     @Synchronized
-    fun findMessageByCloudId(cloudMessageId: String): ChatUiMessage? =
-        _messages.value.lastOrNull { it.cloudMessageId == cloudMessageId }
+    fun findMessageByCloudId(cloudMessageId: String): ChatUiMessage? {
+        val current = _messages.value
+        val idx = indexByCloudId(current, cloudMessageId)
+        return if (idx >= 0) current[idx] else null
+    }
+
+    /** 按 transferId 从聊天气泡总账本中查询最新入站文件状态。 */
+    @Synchronized
+    fun findInboundFile(transferId: String): ChatInboundFile? =
+        _messages.value.lastOrNull { it.inboundFile?.transferId == transferId }?.inboundFile
 
     /**
-     * 合并官方历史里的用户消息：优先认领本机乐观发送且尚无云端 ID 的同文消息，
-     * 只有确实找不到本地对应项时才追加。已入库的官方消息也要补全附件并替换旧版留下的图片占位符，
-     * 这样从带占位符的版本直接升级时无需清空聊天记录也能自动恢复。
+     * 插入或原地更新单条入站文件聊天气泡（固定 id = file_<transferId>，永不重复建条或删气泡）。
+     * 高频下载进度可传 persist = false 节流落盘；状态转换与终态务必 persist = true。
+     */
+    @Synchronized
+    fun upsertInboundFileMessage(
+        file: ChatInboundFile,
+        createdAtMs: Long = file.updatedAtMs,
+        persist: Boolean = true,
+    ): ChatUiMessage {
+        val current = _messages.value
+        val msgId = "file_${file.transferId}"
+        val existingIdx = current.indexOfLast { it.id == msgId || it.inboundFile?.transferId == file.transferId }
+        val updatedMsg: ChatUiMessage
+        val next = if (existingIdx >= 0) {
+            val prev = current[existingIdx]
+            updatedMsg = prev.copy(
+                text = file.caption?.trim().orEmpty(),
+                inboundFile = file,
+            )
+            current.toMutableList().apply { set(existingIdx, updatedMsg) }
+        } else {
+            updatedMsg = ChatUiMessage(
+                id = msgId,
+                role = ChatRole.ASSISTANT,
+                text = file.caption?.trim().orEmpty(),
+                timestampMs = createdAtMs,
+                streaming = false,
+                inboundFile = file,
+            )
+            ChatHistoryMerger.appendLocal(current, updatedMsg, MAX_CHAT_ITEMS)
+        }
+        _messages.value = next
+        if (persist) {
+            saveMessages(next)
+        }
+        return updatedMsg
+    }
+
+    /** 在同步锁保护下原子更新某条入站文件气泡的状态机，返回更新后的文件快照。 */
+    @Synchronized
+    fun updateInboundFile(
+        transferId: String,
+        persist: Boolean = true,
+        transform: (ChatInboundFile) -> ChatInboundFile?,
+    ): ChatInboundFile? {
+        val current = _messages.value
+        val idx = current.indexOfLast { it.inboundFile?.transferId == transferId }
+        if (idx < 0) return null
+        val prevMsg = current[idx]
+        val prevFile = prevMsg.inboundFile ?: return null
+        val nextFile = transform(prevFile) ?: return null
+        val nextMsg = prevMsg.copy(inboundFile = nextFile)
+        val next = current.toMutableList().apply { set(idx, nextMsg) }
+        _messages.value = next
+        if (persist) {
+            saveMessages(next)
+        }
+        return nextFile
+    }
+
+    /**
+     * 合并官方历史或实时回显里的用户消息：优先认领本机乐观发送且尚无云端 ID 的同文/图片/语音消息，
+     * 未认领到时按时间戳插入正确位置，避免老消息错位追加到列表底部。
      */
     @Synchronized
     fun importCloudUserMessage(
         cloudMessageId: String,
         text: String,
-        timestampMs: Long,
+        timestampMs: Long?,
         inboundImages: List<ChatInboundImage> = emptyList(),
+        isLive: Boolean = true,
     ): Boolean {
-        val trimmed = text.trim()
-        if (cloudMessageId.isBlank() || (trimmed.isBlank() && inboundImages.isEmpty())) return false
-        val current = _messages.value
-        val existingIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
-        if (existingIdx >= 0) {
-            val old = current[existingIdx]
-            if (old.role != ChatRole.USER) return false
-            val repairedImages = if (!old.localImagePath.isNullOrBlank()) old.inboundImages
-                else mergeInboundImages(old.inboundImages, inboundImages)
-            // 本机乐观图片气泡自带预览；其余官方消息以清理后的正文为准，纯图消息正文为空。
-            val repairedText = if (trimmed.isNotBlank()) trimmed
-                else if (!old.localImagePath.isNullOrBlank()) old.text else ""
-            val repaired = old.copy(
-                text = repairedText,
-                inboundImages = repairedImages,
-                deliveryStatus = ChatDeliveryStatus.SENT,
-                deliveryError = null,
-            )
-            if (repaired == old) return false
-            val next = current.toMutableList().apply { set(existingIdx, repaired) }
-            _messages.value = next
-            saveMessages(next)
-            return true
-        }
-        val textCandidateIdx = if (trimmed.isBlank()) null else current.indices
-            .filter { idx ->
-                val msg = current[idx]
-                msg.role == ChatRole.USER && msg.cloudMessageId == null &&
-                    (msg.text.trim() == trimmed || ChatDeliveryPolicy.wireTextFor(msg).trim() == trimmed)
-            }
-            .minByOrNull { idx ->
-                kotlin.math.abs(current[idx].timestampMs - timestampMs)
-            }
-        // 本机发图时先显示本地副本、正文为“[图片]”，而官方事件可能是纯占位符或纯图。
-        // 此时按时间就近认领仍在途的本机图片，避免自己的图片在实时回显或历史同步时变成两条。
-        val localImageCandidateIdx = if (textCandidateIdx == null && inboundImages.isNotEmpty()) {
-            current.indices
-                .filter { idx ->
-                    val msg = current[idx]
-                    msg.role == ChatRole.USER && msg.cloudMessageId == null &&
-                        !msg.localImagePath.isNullOrBlank() &&
-                        kotlin.math.abs(msg.timestampMs - timestampMs) <= 10 * 60 * 1000L
-                }
-                .minByOrNull { idx -> kotlin.math.abs(current[idx].timestampMs - timestampMs) }
-        } else null
-        val candidateIdx = textCandidateIdx ?: localImageCandidateIdx
-        if (candidateIdx != null) {
-            val old = current[candidateIdx]
-            val keepLocalPreview = !old.localImagePath.isNullOrBlank()
-            val next = current.toMutableList().apply {
-                set(candidateIdx, old.copy(
-                    cloudMessageId = cloudMessageId,
-                    inboundImages = if (keepLocalPreview) old.inboundImages
-                        else mergeInboundImages(old.inboundImages, inboundImages),
-                    deliveryStatus = ChatDeliveryStatus.SENT,
-                    deliveryError = null,
-                ))
-            }
-            _messages.value = next
-            saveMessages(next)
-            return true
-        }
-        val imported = ChatUiMessage(
-            id = "cloud_user_$cloudMessageId",
-            role = ChatRole.USER,
-            text = trimmed,
-            timestampMs = timestampMs,
+        val (next, changed) = ChatHistoryMerger.importCloudUser(
+            current = _messages.value,
             cloudMessageId = cloudMessageId,
-            deliveryStatus = ChatDeliveryStatus.SENT,
+            text = text,
+            timestampMs = timestampMs,
             inboundImages = inboundImages,
+            isLive = isLive,
+            maxItems = MAX_CHAT_ITEMS,
         )
-        val next = (current + imported).takeLast(MAX_CHAT_ITEMS)
+        if (!changed) return false
         _messages.value = next
         saveMessages(next)
         return true
+    }
+
+    /**
+     * 将官方 `/chat/history` 拉回的整批权威历史原子合并进本机存储并单次落盘。
+     * 既按服务端权威顺位理顺消息顺序，又完整保留本地缓存媒体与未发送草稿。
+     */
+    @Synchronized
+    fun mergeCanonicalHistory(
+        entries: List<CanonicalHistoryEntry>,
+        widgetUpdates: List<MuseChatPresentation.WidgetStateUpdate> = emptyList(),
+    ): List<ChatUiMessage> {
+        val next = ChatHistoryMerger.mergeCanonicalHistory(
+            current = _messages.value,
+            rawEntries = entries,
+            widgetUpdates = widgetUpdates,
+            maxItems = MAX_CHAT_ITEMS,
+        )
+        if (next != _messages.value) {
+            _messages.value = next
+            saveMessages(next)
+        }
+        return next
     }
 
     /** 标记某个选项正在提交；同一时刻同一题只允许一个在途选择，避免连点重复回答。 */
     @Synchronized
     fun beginWidgetSelection(cloudMessageId: String, widgetId: String, label: String): Boolean {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return false
         val msg = current[msgIdx]
         val wIdx = msg.widgets.indexOfFirst { it.id == widgetId }
@@ -397,7 +425,7 @@ object RingChatAndFeedStore {
         retryable: Boolean = false,
     ) {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return
         val msg = current[msgIdx]
         val wIdx = msg.widgets.indexOfFirst { it.id == widgetId }
@@ -459,7 +487,7 @@ object RingChatAndFeedStore {
     @Synchronized
     fun attachInboundImage(cloudMessageId: String, imageId: String, localPath: String? = null, error: String? = null) {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return
         val msg = current[msgIdx]
         var changed = false
@@ -481,7 +509,7 @@ object RingChatAndFeedStore {
     @Synchronized
     fun clearInboundImageError(cloudMessageId: String, imageId: String) {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return
         val msg = current[msgIdx]
         var changed = false
@@ -501,7 +529,7 @@ object RingChatAndFeedStore {
     @Synchronized
     fun attachInboundAudio(cloudMessageId: String, audioId: String, localPath: String? = null, error: String? = null) {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return
         val msg = current[msgIdx]
         var changed = false
@@ -523,7 +551,7 @@ object RingChatAndFeedStore {
     @Synchronized
     fun clearInboundAudioError(cloudMessageId: String, audioId: String) {
         val current = _messages.value
-        val msgIdx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val msgIdx = indexByCloudId(current, cloudMessageId)
         if (msgIdx < 0) return
         val msg = current[msgIdx]
         var changed = false
@@ -539,50 +567,6 @@ object RingChatAndFeedStore {
         saveMessages(next)
     }
 
-    private fun mergeWidgets(previous: List<ChatOptionWidget>, incoming: List<ChatOptionWidget>): List<ChatOptionWidget> {
-        val oldById = previous.associateBy { it.id }
-        return incoming.map { fresh ->
-            val old = oldById[fresh.id] ?: return@map fresh
-            val selected = fresh.selectedText
-                ?: old.selectedText?.takeIf { old.stateVersion >= fresh.stateVersion }
-            val keepLocalPending = selected == null && old.pendingSelection != null && fresh.stateVersion <= old.stateVersion
-            val keepLocalError = selected == null && old.sendError != null && fresh.stateVersion <= old.stateVersion
-            fresh.copy(
-                selectedText = selected,
-                stateVersion = maxOf(fresh.stateVersion, old.stateVersion),
-                pendingSelection = if (keepLocalPending) old.pendingSelection else null,
-                sendError = if (keepLocalError) old.sendError else null,
-                retryable = if (keepLocalError) old.retryable else false,
-            )
-        }
-    }
-
-    private fun mergeInboundImages(previous: List<ChatInboundImage>, incoming: List<ChatInboundImage>): List<ChatInboundImage> {
-        val oldById = previous.associateBy { it.id }
-        return incoming.map { fresh ->
-            val old = oldById[fresh.id]
-            if (old?.localPath != null) fresh.copy(localPath = old.localPath, error = null) else fresh
-        }
-    }
-
-    private fun mergeInboundAudios(previous: List<ChatInboundAudio>, incoming: List<ChatInboundAudio>): List<ChatInboundAudio> {
-        val oldById = previous.associateBy { it.id }
-        return incoming.map { fresh ->
-            val old = oldById[fresh.id]
-            val cachedFile = old?.localPath?.let { File(it) }
-            if (old?.localPath != null && cachedFile?.isFile == true && cachedFile.length() > 0L) {
-                fresh.copy(
-                    localPath = old.localPath,
-                    error = null,
-                    durationMs = if (fresh.durationMs > 0L) fresh.durationMs else old.durationMs,
-                )
-            } else {
-                // 缓存被用户或系统清理后不再沿用旧路径，让界面重新下载而不是卡在失效文件上。
-                fresh.copy(localPath = null, error = null)
-            }
-        }
-    }
-
     /**
      * 云端完成帧没有携带正文时，仅结束已有流式气泡，不新建空气泡。
      * 返回 null 表示此前从未收到过这条消息的任何可见片段。
@@ -590,7 +574,7 @@ object RingChatAndFeedStore {
     @Synchronized
     fun finalizeCloudAssistantMessage(cloudMessageId: String): ChatUiMessage? {
         val current = _messages.value
-        val idx = current.indexOfLast { it.cloudMessageId == cloudMessageId }
+        val idx = indexByCloudId(current, cloudMessageId)
         if (idx < 0) return null
         val prev = current[idx]
         if (!prev.streaming) return prev
@@ -642,6 +626,22 @@ object RingChatAndFeedStore {
         _messages.value = next
         saveMessages(next)
         return true
+    }
+
+    /**
+     * 原地编辑发送失败的用户消息并切回 sending 状态。
+     * 仅允许 failed 状态转换，保留原消息 ID、引用关系与本机图片副本，杜绝重复气泡或并发双发。
+     */
+    @Synchronized
+    fun editAndPrepareResend(id: String, newText: String): ChatUiMessage? {
+        val current = _messages.value
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) return null
+        val updated = ChatDeliveryPolicy.prepareEditedResend(current[idx], newText) ?: return null
+        val next = current.toMutableList().apply { set(idx, updated) }
+        _messages.value = next
+        saveMessages(next)
+        return updated
     }
 
     @Synchronized
@@ -727,6 +727,9 @@ object RingChatAndFeedStore {
                         if (msg.inboundAudios.isNotEmpty()) {
                             put("inboundAudios", MuseChatPresentation.encodeInboundAudios(msg.inboundAudios))
                         }
+                        if (msg.inboundFile != null) {
+                            put("inboundFile", InboundFilePolicy.encode(msg.inboundFile))
+                        }
                     }
             )
         }
@@ -800,6 +803,7 @@ object RingChatAndFeedStore {
                             inboundAudios = MuseChatPresentation.decodeInboundAudios(
                                 obj.optJSONArray("inboundAudios")?.toString()
                             ),
+                            inboundFile = InboundFilePolicy.decode(obj.optJSONObject("inboundFile")),
                         )
                     )
                 }

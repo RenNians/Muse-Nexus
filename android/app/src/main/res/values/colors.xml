@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色系统主题下的液态磨砂玻璃桌面小组件配色 -->
+    <color name="widget_surface_start">#EBFFFFFF</color>
+    <color name="widget_surface_end">#DCF1F5F9</color>
+    <color name="widget_surface_stroke">#B8FFFFFF</color>
+    <color name="widget_title_color">#FF0F172A</color>
+    <color name="widget_subtitle_color">#FF475569</color>
+    <color name="widget_btn_surface_fill">#CCFFFFFF</color>
+    <color name="widget_btn_surface_stroke">#1E0F172A</color>
+    <color name="widget_btn_surface_text">#FF1E293B</color>
+    <color name="widget_btn_primary_start">#FF2563EB</color>
+    <color name="widget_btn_primary_end">#FF1D4ED8</color>
+    <color name="widget_btn_primary_stroke">#40FFFFFF</color>
+    <color name="widget_avatar_ring_fill">#FFF8FAFC</color>
+    <color name="widget_avatar_ring_stroke">#FFFFFFFF</color>
+    <color name="widget_dot_ring_color">#FFF8FAFC</color>
+    <color name="widget_status_pill_fill">#180F172A</color>
+</resources>
