@@ -960,6 +960,7 @@ private fun ConnectionSubContent(
                     museUi.wakePhase == dev.ringagent.app.WakePhase.VM_UNAVAILABLE -> theme.accentRed
                 museUi.wakePhase == dev.ringagent.app.WakePhase.WAKING ||
                     museUi.wakePhase == dev.ringagent.app.WakePhase.CHECKING ||
+                    museUi.wakePhase == dev.ringagent.app.WakePhase.SLEEPING_MANUAL_WAKE ||
                     museUi.wakePhase == dev.ringagent.app.WakePhase.COOLDOWN -> theme.accentAmber
                 else -> theme.accentPrimary
             }
@@ -969,6 +970,13 @@ private fun ConnectionSubContent(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
             )
+            if (museUi.connectedVmId == null && museUi.wakeDiagnosticTrace.isNotBlank()) {
+                Text(
+                    text = "最近诊断：${museUi.wakeDiagnosticTrace}",
+                    color = theme.textMuted,
+                    fontSize = 11.sp,
+                )
+            }
             if (museUi.hasSdkToken) {
                 Text("已保存 Token：${museUi.sdkTokenHint}  ·  BLE：${museUi.bleName}", color = theme.textMuted, fontSize = 11.5.sp)
             }
@@ -1022,13 +1030,27 @@ private fun ConnectionSubContent(
                 }
             }
             if (museUi.isPaired) {
+                if (museUi.connectedVmId == null && museUi.wakePhase == dev.ringagent.app.WakePhase.SLEEPING_MANUAL_WAKE) {
+                    Button(
+                        onClick = actions.onOpenOfficialMuseApp,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = theme.accentAmber,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("去官方 Muse App 唤醒（醒后自动连上）", fontSize = 12.5.sp, maxLines = 1)
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (museUi.connectedVmId == null) {
                         val wakeBusy = museUi.wakePhase == dev.ringagent.app.WakePhase.CHECKING
                         val inCooldown = museUi.wakePhase == dev.ringagent.app.WakePhase.COOLDOWN && museUi.wakeCooldownSeconds > 0
                         val wakeBtnLabel = when {
-                            wakeBusy -> "正在唤醒..."
+                            wakeBusy -> "正在检测..."
                             inCooldown -> "排队冷却（${museUi.wakeCooldownSeconds}s）"
+                            museUi.wakePhase == dev.ringagent.app.WakePhase.SLEEPING_MANUAL_WAKE -> "重新检测"
                             else -> "唤醒并重连"
                         }
                         Button(

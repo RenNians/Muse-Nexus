@@ -810,6 +810,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onStopMuseBlePairing = { museController.stopBlePairing() },
                     onForceReconnectMuse = { museController.wakeCloudVmAndReconnect() },
+                    onOpenOfficialMuseApp = { openOfficialMuseForWake() },
                     onFlushToolPermissionSync = { museController.flushPendingToolSync() },
                     onForceSyncToolPermissions = { museController.forceSyncToolCapabilities() },
                     onUnpairMuse = {
@@ -915,6 +916,31 @@ class MainActivity : ComponentActivity() {
         isActivityInForeground = false
         DynamicIslandController.onAppForegroundChanged(false)
         super.onPause()
+    }
+
+    /**
+     * 一键拉起官方 Muse App 唤醒已休眠的云端实例；若未安装已知包名则降级通过系统浏览器打开 https://muse.ai
+     * （Android App Links 也会在已安装时自动优先路由到官方应用）。
+     */
+    private fun openOfficialMuseForWake() {
+        val candidatePackages = listOf(
+            "com.facebook.aura",
+            "com.meta.muse",
+            "ai.muse.app",
+        )
+        for (pkg in candidatePackages) {
+            val launch = runCatching { packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { startActivity(launch); true }.getOrDefault(false)) {
+                    return
+                }
+            }
+        }
+        val webIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://muse.ai")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(webIntent) }
     }
 
     override fun onDestroy() {

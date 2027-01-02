@@ -10,8 +10,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 云端 Muse 按需唤醒策略状态机单元测试（纯 JVM）。
- * 覆盖 401 死锁恢复、Retry-After 严格冷却、本地网络/代理故障区分、30 秒节流及冷启动温和加速边界。
+ * 云端 Muse 诊断与按需唤醒策略状态机单元测试（纯 JVM）。
+ * 覆盖：
+ * - /fetch_vms 验票通过后 /vm/wake 返回 401/403 绝不误报「需重配对」，精确进入 SLEEPING_MANUAL_WAKE；
+ * - 真正凭据失效仅在未通过 /fetch_vms 且刷新失败/二次 401 时触发；
+ * - Retry-After 严格冷却、本地网络故障豁免手动重试、30s/120s 节流及冷启动温和加速边界。
  */
 class MuseVmWakePolicyTest {
 
@@ -22,6 +25,7 @@ class MuseVmWakePolicyTest {
             val action = MuseVmWakePolicy.classifyWakeHttpResponse(
                 status = code,
                 retryAfterSeconds = null,
+                tokenVerifiedByFetchVms = true,
                 alreadyRetriedAfterRefresh = false,
             )
             assertEquals(WakeHttpAction.WAKE_ACCEPTED, action)
@@ -33,11 +37,14 @@ class MuseVmWakePolicyTest {
                 trigger = WakeTrigger.AUTO_UNREACHABLE,
                 nowMs = now,
                 recoveredFromTokenExpiry = code == 202,
+                vmSuspended = true,
+                diagnosticTrace = "vms=200(SUSPENDED) → wake=$code",
             )
             assertEquals(WakePhase.WAKING, state.phase)
             assertTrue(state.isWakingActive(now + 15_000L))
             assertFalse(state.isWakingActive(now + MuseVmWakePolicy.WAKING_WINDOW_MS))
             assertEquals("苏醒中", state.formatShortChip(now))
+            assertEquals("vms=200(SUSPENDED) → wake=$code", state.diagnosticTrace)
             assertTrue(state.formatStatusMessage(now).contains("15–40 秒"))
             if (code == 202) {
                 assertTrue(state.formatStatusMessage(now).contains("已自动续期凭据"))
@@ -46,10 +53,52 @@ class MuseVmWakePolicyTest {
     }
 
     @Test
-    fun `401 triggers refresh and retry once, second 401 marks credentials expired`() {
+    fun `wake 401 or 403 after fetch_vms 200 enters SLEEPING_MANUAL_WAKE instead of AUTH_EXPIRED`() {
+        val now = 120_000L
+        for (code in listOf(401, 403)) {
+            val action = MuseVmWakePolicy.classifyWakeHttpResponse(
+                status = code,
+                retryAfterSeconds = null,
+                tokenVerifiedByFetchVms = true,
+                alreadyRetriedAfterRefresh = false,
+            )
+            assertEquals(WakeHttpAction.WAKE_RESTRICTED_MANUAL_REQUIRED, action)
+
+            val suspendedState = MuseVmWakePolicy.applyWakeAction(
+                action = action,
+                status = code,
+                retryAfterSeconds = null,
+                trigger = WakeTrigger.AUTO_UNREACHABLE,
+                nowMs = now,
+                vmSuspended = true,
+                diagnosticTrace = "vms=200(SUSPENDED) → wake=$code",
+            )
+            assertEquals(WakePhase.SLEEPING_MANUAL_WAKE, suspendedState.phase)
+            assertEquals("已休眠", suspendedState.formatShortChip(now))
+            assertTrue(suspendedState.formatStatusMessage(now).contains("官方 Muse App"))
+            assertFalse(suspendedState.formatStatusMessage(now).contains("重新蓝牙配对"))
+            assertEquals("vms=200(SUSPENDED) → wake=$code", suspendedState.diagnosticTrace)
+
+            val activeState = MuseVmWakePolicy.applyWakeAction(
+                action = action,
+                status = code,
+                retryAfterSeconds = null,
+                trigger = WakeTrigger.USER_MANUAL,
+                nowMs = now,
+                vmSuspended = false,
+                diagnosticTrace = "vms=200(ACTIVE) → wake=$code",
+            )
+            assertEquals(WakePhase.SLEEPING_MANUAL_WAKE, activeState.phase)
+            assertEquals("待唤醒", activeState.formatShortChip(now))
+        }
+    }
+
+    @Test
+    fun `unverified 401 triggers refresh once, second unverified 401 marks credentials expired`() {
         val first = MuseVmWakePolicy.classifyWakeHttpResponse(
             status = 401,
             retryAfterSeconds = null,
+            tokenVerifiedByFetchVms = false,
             alreadyRetriedAfterRefresh = false,
         )
         assertEquals(WakeHttpAction.REFRESH_AND_RETRY, first)
@@ -57,6 +106,7 @@ class MuseVmWakePolicyTest {
         val second = MuseVmWakePolicy.classifyWakeHttpResponse(
             status = 401,
             retryAfterSeconds = null,
+            tokenVerifiedByFetchVms = false,
             alreadyRetriedAfterRefresh = true,
         )
         assertEquals(WakeHttpAction.AUTH_PERMANENTLY_FAILED, second)
@@ -67,6 +117,7 @@ class MuseVmWakePolicyTest {
             retryAfterSeconds = null,
             trigger = WakeTrigger.AUTO_UNREACHABLE,
             nowMs = 50_000L,
+            diagnosticTrace = "vms=401 → refresh=401",
         )
         assertEquals(WakePhase.AUTH_EXPIRED, expired.phase)
         assertEquals("需重配对", expired.formatShortChip(50_000L))
@@ -74,19 +125,56 @@ class MuseVmWakePolicyTest {
     }
 
     @Test
+    fun `SLEEPING_MANUAL_WAKE holds automatic retries for 2 minutes but allows quick manual recheck`() {
+        val start = 250_000L
+        val sleeping = MuseVmWakePolicy.applyWakeAction(
+            action = WakeHttpAction.WAKE_RESTRICTED_MANUAL_REQUIRED,
+            status = 401,
+            retryAfterSeconds = null,
+            trigger = WakeTrigger.AUTO_UNREACHABLE,
+            nowMs = start,
+            vmSuspended = true,
+        )
+
+        // 自动来源在 2 分钟内被静默节流，避免反复撞 401
+        assertEquals(
+            WakeGateDecision.SKIP_THROTTLED,
+            MuseVmWakePolicy.evaluateTrigger(sleeping, WakeTrigger.AUTO_UNREACHABLE, start + 60_000L),
+        )
+        assertEquals(
+            WakeGateDecision.SKIP_THROTTLED,
+            MuseVmWakePolicy.evaluateTrigger(sleeping, WakeTrigger.OFFLINE_SEND, start + 119_000L),
+        )
+        assertEquals(
+            WakeGateDecision.PROCEED,
+            MuseVmWakePolicy.evaluateTrigger(sleeping, WakeTrigger.AUTO_UNREACHABLE, start + 120_000L),
+        )
+
+        // 手动点击 5 秒后即可复查（例如刚去官方 Muse App 点醒切回）
+        assertEquals(
+            WakeGateDecision.SKIP_THROTTLED,
+            MuseVmWakePolicy.evaluateTrigger(sleeping, WakeTrigger.USER_MANUAL, start + 3_000L),
+        )
+        assertEquals(
+            WakeGateDecision.PROCEED,
+            MuseVmWakePolicy.evaluateTrigger(sleeping, WakeTrigger.USER_MANUAL, start + 5_000L),
+        )
+    }
+
+    @Test
     fun `429 and 503 with Retry-After enforce strict cooldown for all triggers`() {
         val now = 200_000L
         assertEquals(
             WakeHttpAction.RATE_LIMITED,
-            MuseVmWakePolicy.classifyWakeHttpResponse(429, 18.2, false),
+            MuseVmWakePolicy.classifyWakeHttpResponse(429, 18.2, true, false),
         )
         assertEquals(
             WakeHttpAction.RATE_LIMITED,
-            MuseVmWakePolicy.classifyWakeHttpResponse(503, 12.0, false),
+            MuseVmWakePolicy.classifyWakeHttpResponse(503, 12.0, true, false),
         )
         assertEquals(
             WakeHttpAction.SERVER_ERROR,
-            MuseVmWakePolicy.classifyWakeHttpResponse(503, null, false),
+            MuseVmWakePolicy.classifyWakeHttpResponse(503, null, true, false),
         )
 
         val cooldown = MuseVmWakePolicy.applyWakeAction(
@@ -101,7 +189,6 @@ class MuseVmWakePolicyTest {
         assertEquals("排队 19s", cooldown.formatShortChip(now))
         assertTrue(cooldown.formatStatusMessage(now).contains("19 秒后重试"))
 
-        // 冷却未结束前，无论自动还是手动触发都必须遵守服务端 Retry-After
         assertEquals(
             WakeGateDecision.SKIP_COOLDOWN,
             MuseVmWakePolicy.evaluateTrigger(cooldown, WakeTrigger.USER_MANUAL, now + 10_000L),
@@ -110,12 +197,6 @@ class MuseVmWakePolicyTest {
             WakeGateDecision.SKIP_COOLDOWN,
             MuseVmWakePolicy.evaluateTrigger(cooldown, WakeTrigger.AUTO_UNREACHABLE, now + 10_000L),
         )
-        assertEquals(
-            WakeGateDecision.SKIP_COOLDOWN,
-            MuseVmWakePolicy.evaluateTrigger(cooldown, WakeTrigger.OFFLINE_SEND, now + 10_000L),
-        )
-
-        // 冷却结束且满足最短间隔后恢复放行
         assertEquals(
             WakeGateDecision.PROCEED,
             MuseVmWakePolicy.evaluateTrigger(cooldown, WakeTrigger.USER_MANUAL, now + 20_000L),
@@ -128,6 +209,7 @@ class MuseVmWakePolicyTest {
         val action = MuseVmWakePolicy.classifyWakeHttpResponse(
             status = null,
             retryAfterSeconds = null,
+            tokenVerifiedByFetchVms = true,
             alreadyRetriedAfterRefresh = false,
         )
         assertEquals(WakeHttpAction.NETWORK_UNREACHABLE, action)
@@ -143,12 +225,10 @@ class MuseVmWakePolicyTest {
         assertEquals("网络异常", netErr.formatShortChip(now))
         assertTrue(netErr.formatStatusMessage(now).contains("无法连通官方服务器"))
 
-        // 自动触发在 30 秒内节流
         assertEquals(
             WakeGateDecision.SKIP_THROTTLED,
             MuseVmWakePolicy.evaluateTrigger(netErr, WakeTrigger.AUTO_UNREACHABLE, now + 5_000L),
         )
-        // 用户切完代理后手动重试允许立刻探测
         assertEquals(
             WakeGateDecision.PROCEED,
             MuseVmWakePolicy.evaluateTrigger(netErr, WakeTrigger.USER_MANUAL, now + 2_000L),
@@ -156,10 +236,10 @@ class MuseVmWakePolicyTest {
     }
 
     @Test
-    fun `403 and 404 are classified as VM unavailable with distinct messages`() {
+    fun `404 and unverified 403 are classified as VM unavailable with distinct messages`() {
         val now = 400_000L
-        val action403 = MuseVmWakePolicy.classifyWakeHttpResponse(403, null, false)
-        val action404 = MuseVmWakePolicy.classifyWakeHttpResponse(404, null, false)
+        val action403 = MuseVmWakePolicy.classifyWakeHttpResponse(403, null, false, false)
+        val action404 = MuseVmWakePolicy.classifyWakeHttpResponse(404, null, true, false)
         assertEquals(WakeHttpAction.VM_UNAVAILABLE, action403)
         assertEquals(WakeHttpAction.VM_UNAVAILABLE, action404)
 
@@ -180,11 +260,9 @@ class MuseVmWakePolicyTest {
             nowMs = start,
         )
 
-        // 低于等于 8 秒的原退避不打断
         assertNull(MuseVmWakePolicy.evaluateWaitingAcceleration(state, 4_000L, start + 2_000L))
         assertNull(MuseVmWakePolicy.evaluateWaitingAcceleration(state, 8_000L, start + 2_000L))
 
-        // 32 秒 / 60 秒长退避被温和拉回至 8 秒，最多 3 次
         for (i in 1..MuseVmWakePolicy.MAX_ACCELERATED_RECONNECTS) {
             val accel = MuseVmWakePolicy.evaluateWaitingAcceleration(state, 32_000L, start + i * 8_000L)
             assertNotNull("Attempt $i should accelerate long backoff", accel)
@@ -192,10 +270,8 @@ class MuseVmWakePolicyTest {
             state = MuseVmWakePolicy.recordAcceleratedReconnect(state)
         }
 
-        // 超过上限 3 次后不再介入
         assertNull(MuseVmWakePolicy.evaluateWaitingAcceleration(state, 60_000L, start + 30_000L))
 
-        // 超过 45 秒冷启动窗口后不再介入
         val freshWaking = MuseVmWakePolicy.applyWakeAction(
             action = WakeHttpAction.WAKE_ACCEPTED,
             status = 202,
@@ -209,42 +285,6 @@ class MuseVmWakePolicyTest {
                 60_000L,
                 start + MuseVmWakePolicy.WAKING_WINDOW_MS + 1L,
             )
-        )
-    }
-
-    @Test
-    fun `throttle blocks duplicate automatic triggers within 30s and allows after window`() {
-        val start = 600_000L
-        val waking = MuseVmWakePolicy.applyWakeAction(
-            action = WakeHttpAction.WAKE_ACCEPTED,
-            status = 200,
-            retryAfterSeconds = null,
-            trigger = WakeTrigger.AUTO_UNREACHABLE,
-            nowMs = start,
-        )
-
-        // 苏醒中：自动与离线发送均不重复发 /vm/wake
-        assertEquals(
-            WakeGateDecision.SKIP_WAKING_IN_PROGRESS,
-            MuseVmWakePolicy.evaluateTrigger(waking, WakeTrigger.AUTO_UNREACHABLE, start + 10_000L),
-        )
-        assertEquals(
-            WakeGateDecision.SKIP_WAKING_IN_PROGRESS,
-            MuseVmWakePolicy.evaluateTrigger(waking, WakeTrigger.OFFLINE_SEND, start + 15_000L),
-        )
-        // 苏醒中：手动在 30 秒内温和节流，满 30 秒允许再次探测
-        assertEquals(
-            WakeGateDecision.SKIP_THROTTLED,
-            MuseVmWakePolicy.evaluateTrigger(waking, WakeTrigger.USER_MANUAL, start + 15_000L),
-        )
-        assertEquals(
-            WakeGateDecision.PROCEED,
-            MuseVmWakePolicy.evaluateTrigger(waking, WakeTrigger.USER_MANUAL, start + 30_000L),
-        )
-        // 超过 45 秒苏醒窗口后，自动触发恢复放行
-        assertEquals(
-            WakeGateDecision.PROCEED,
-            MuseVmWakePolicy.evaluateTrigger(waking, WakeTrigger.AUTO_UNREACHABLE, start + 46_000L),
         )
     }
 

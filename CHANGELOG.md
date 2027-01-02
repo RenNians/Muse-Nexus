@@ -2,6 +2,29 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.7.4-beta] - 2027-01-02
+
+针对 `v0.7.3-beta` 真机实测中云端休眠误报「配对凭据已失效」的快速根因热修版本；沿用同一升级签名，可直接覆盖安装保留全部数据。
+
+### 修复 / Fixed
+
+- **彻底消除云端休眠误报「需重配对」**：云端诊断与唤醒控制器改为先调用官方 `GET /fetch_vms` 交叉验证当前 `accessToken` 健康度并读取原生 `vm_state == SUSPENDED` 状态；只要 `/fetch_vms` 返回 `200`，即证实本地配对凭据完全正常，后续 `POST /vm/wake` 若因服务端设备权限策略返回 `401/403`，不再误判为凭据失效，而是准确切为「已休眠 / 待唤醒」引导态（顶栏琥珀色标签，不再红灯告警）。
+- **新增「去官方 Muse App 唤醒」一键入口**：处于休眠待唤醒状态时，连接页提供一键拉起官方 Muse App（未安装时平滑降级至 `https://muse.ai`）按钮，同时后台保持官方加密通道重连，唤醒后自动恢复在线。
+- **连接页新增脱敏诊断状态码链**：离线状态下在「设置 → 连接与配对」展示一行脱敏 HTTP 状态码轨迹（例如 `vms=200(SUSPENDED) → wake=401`），不含任何 Token、账号或私密正文，便于免电脑快速确认真实服务端返回。
+
+### 验证 / Verification
+
+- 扩充 `MuseVmWakePolicyTest` 覆盖 `/fetch_vms = 200` 后 `wake = 401/403` 零误报、2 分钟自动静默与 5 秒手动复查边界；全量 JVM 单元测试（33 个测试类 / 235 项用例）、仓库开源门禁、`lintDebug` 与 `assembleRelease` 全部通过。
+- `v0.7.3-beta` 阶段 6B 实验性受控手机操控已获真机实测通过；本热修的休眠诊断状态码链与官方 App 一键跳转待升级真机后实测复核。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.7.4-beta (public pre-release)
+
+Hotfix pre-release following `v0.7.3-beta`. Fixes false-positive "pairing credentials expired / re-pair required" alerts when the cloud Muse VM is suspended and the backend refuses device-token `POST /vm/wake` calls (HTTP 401/403): the wake controller now probes `GET /fetch_vms` first to verify token health and read the native `SUSPENDED` VM state, transitions to a clear amber sleeping state with a one-tap "Open official Muse App to wake" button (falling back to `https://muse.ai`), and surfaces a redacted HTTP status trace (`vms=200(SUSPENDED) → wake=401`) on the connection settings card. Reuses the same upgrade signing chain for in-place updates without wiping data.
+
 ## [0.7.3-beta] - 2027-01-02
 
 面向广大 Android 用户的重大功能与体验预发布：全面升级官方 Muse Gadget SDK `v0.5.1`，补齐多状态 3D 动态形象、实时视频通话、桌面双尺寸小组件、工具隐私授权中心、模块化零读屏灵动岛、独立入站文件气泡、实验性受控手机操控（无障碍 / Shizuku ADB / Root 三引擎）及云端休眠按需唤醒与 401 死锁根治。沿用同一升级签名，支持从 `v0.7.0-beta` / `v0.7.1-beta` 直接覆盖安装且保留本地数据。

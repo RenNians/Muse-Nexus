@@ -94,6 +94,8 @@ data class MuseSdkUiState(
     val wakeStatusMessage: String = "",
     val wakeChipLabel: String? = null,
     val wakeCooldownSeconds: Int = 0,
+    val wakeVmSuspended: Boolean = false,
+    val wakeDiagnosticTrace: String = "",
 )
 
 /**
@@ -280,7 +282,6 @@ class MuseGadgetController private constructor(context: Context) {
             store = store,
             scope = scope,
             isOnlineProvider = { isChannelOnline() },
-            lastKnownVmIdProvider = { lastKnownVmId ?: _uiState.value.connectedVmId },
             isInWaitingBackoffProvider = { isInWaitingBackoff },
             onWakeStateChanged = { wakeState -> applyWakeStateToUi(wakeState) },
             onRequestGentleReconnect = { reason -> triggerGentleWakeReconnect(reason) },
@@ -1714,6 +1715,7 @@ class MuseGadgetController private constructor(context: Context) {
                 WakePhase.VM_UNAVAILABLE,
                 -> return@launch
                 WakePhase.WAKING,
+                WakePhase.SLEEPING_MANUAL_WAKE,
                 WakePhase.NETWORK_ERROR,
                 WakePhase.IDLE,
                 WakePhase.CHECKING,
@@ -1739,6 +1741,7 @@ class MuseGadgetController private constructor(context: Context) {
             WakePhase.WAKING -> if (wakeState.isWakingActive(nowMs)) wakeState.formatStatusMessage(nowMs) else null
             WakePhase.COOLDOWN -> if (wakeState.remainingCooldownSec(nowMs) > 0) wakeState.formatStatusMessage(nowMs) else null
             WakePhase.CHECKING,
+            WakePhase.SLEEPING_MANUAL_WAKE,
             WakePhase.NETWORK_ERROR,
             WakePhase.AUTH_EXPIRED,
             WakePhase.VM_UNAVAILABLE,
@@ -1777,6 +1780,8 @@ class MuseGadgetController private constructor(context: Context) {
             wakeStatusMessage = formattedMessage,
             wakeChipLabel = if (online) null else chipLabel,
             wakeCooldownSeconds = cooldownSec,
+            wakeVmSuspended = !online && wakeState.vmSuspended,
+            wakeDiagnosticTrace = if (online) "" else wakeState.diagnosticTrace,
         )
     }
 
@@ -2500,6 +2505,8 @@ class MuseGadgetController private constructor(context: Context) {
                     wakeStatusMessage = "",
                     wakeChipLabel = null,
                     wakeCooldownSeconds = 0,
+                    wakeVmSuspended = false,
+                    wakeDiagnosticTrace = "",
                 )
             }
             is ServiceEvent.Disconnected -> {

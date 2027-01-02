@@ -140,6 +140,7 @@ data class RingAppActions(
     val onStartMuseBlePairing: (Boolean) -> Unit,
     val onStopMuseBlePairing: () -> Unit,
     val onForceReconnectMuse: () -> Unit,
+    val onOpenOfficialMuseApp: () -> Unit,
     val onFlushToolPermissionSync: () -> Unit,
     val onForceSyncToolPermissions: () -> Unit,
     val onUnpairMuse: () -> Unit,

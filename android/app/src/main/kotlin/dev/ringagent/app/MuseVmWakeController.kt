@@ -24,20 +24,22 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 可观测的云端 Muse 实例唤醒控制器。
+ * 可观测的云端 Muse 实例诊断与按需唤醒控制器。
  *
- * 职责边界：
- * - 仅调用官方 SDK v0.5.1 公开接口 `MuseApi.wakeVm(...)` 与并发安全的 `GadgetStateStore.refresh(pairing)`；
- * - 使用单飞互斥锁（[wakeMutex]）串行化唤醒/续期链路，防止与并发触发叠发多个 `/vm/wake`；
- * - 在 `401` 时自动通过 `store.refresh(pairing)` 换取新 `accessToken`，并重新 `store.loadPairing()` 后补发一次唤醒，
- *   彻底打破官方 SDK `WakeGate` 在「休眠 + Token 过期」场景下静默锁死 10–12.5 分钟的死循环；
- * - 绝不粗暴打断正在握手或已在线的连接，仅在 `ServiceEvent.Waiting` 长退避时按策略温和压缩等待时间。
+ * 两步真相探针链路：
+ * 1. 先查官方 `GET /fetch_vms` 验证 `accessToken` 健康度并读取权威 `vm_state == SUSPENDED`：
+ *    - 若 `/fetch_vms` 返回 401，调用官方并发安全的 `GadgetStateStore.refresh(pairing)` 自动续期并复查；
+ *    - 只有 `/fetch_vms` 刷新后仍 401 或 `store.refresh` 被 401 拒绝时，才判定配对凭据失效；
+ * 2. 在 `accessToken` 已证实有效的前提下调用 `POST /vm/wake`：
+ *    - 若服务端返回 200/202/204，进入苏醒态并温和压缩长退避；
+ *    - 若服务端返回 401/403，精确归类为 `SLEEPING_MANUAL_WAKE`（服务端暂限设备直醒，引导一键打开官方 Muse App），
+ *      彻底杜绝「配对凭据已失效」误报；
+ * 3. 全程记录脱敏 HTTP 状态码轨迹供连接页排查，绝不包含 Token、账号或私密正文。
  */
 internal class MuseVmWakeController(
     private val store: GadgetStateStore,
     private val scope: CoroutineScope,
     private val isOnlineProvider: () -> Boolean,
-    private val lastKnownVmIdProvider: () -> String?,
     private val isInWaitingBackoffProvider: () -> Boolean,
     private val onWakeStateChanged: (CloudVmWakeState) -> Unit,
     private val onRequestGentleReconnect: (reason: String) -> Unit,
@@ -52,8 +54,8 @@ internal class MuseVmWakeController(
     private var accelerateJob: Job? = null
 
     /**
-     * 请求对云端 Muse 执行一次可观测的按需唤醒。
-     * 返回本次评估/执行后的最新状态快照，便于调用方（如离线发消息或手动按钮）立即决策。
+     * 请求对云端 Muse 执行一次可观测的诊断与按需唤醒。
+     * 返回评估/执行后的最新状态快照，便于调用方（如离线发消息或手动按钮）立即决策。
      */
     suspend fun requestWake(trigger: WakeTrigger): CloudVmWakeState {
         if (isOnlineProvider()) {
@@ -77,7 +79,7 @@ internal class MuseVmWakeController(
                     return@withLock current
                 }
                 WakeGateDecision.SKIP_THROTTLED -> {
-                    Log.i(TAG, "[Wake] skipped trigger=$trigger reason=throttled")
+                    Log.i(TAG, "[Wake] skipped trigger=$trigger reason=throttled phase=${current.phase}")
                     if (trigger == WakeTrigger.USER_MANUAL && current.phase == WakePhase.WAKING) {
                         publish(
                             current.copy(
@@ -94,11 +96,10 @@ internal class MuseVmWakeController(
             val checking = MuseVmWakePolicy.markChecking(current, trigger, nowMs)
             publish(checking)
 
-            val outcome = executeWakeWithTokenRecovery(pairing, trigger)
+            val outcome = executeProbeAndWake(pairing, trigger)
             publish(outcome)
 
             if (outcome.phase == WakePhase.WAKING) {
-                // 苏醒窗口已确认启动：通知灵动岛轻提示，并在已进入长退避时温和拉回等待时间。
                 val islandMsg = if (outcome.recoveredFromTokenExpiry) {
                     "已自动续期凭据并唤醒云端（约 15–40 秒）"
                 } else {
@@ -137,29 +138,31 @@ internal class MuseVmWakeController(
 
     /** 收到 `ServiceEvent.Registered`：通道已正式连上，停止一切苏醒调度并按需弹一次完成轻提示。 */
     fun onServiceRegistered() {
-        val wasWaking = _state.value.phase == WakePhase.WAKING || _state.value.phase == WakePhase.CHECKING
+        val wasWaitingForWake = _state.value.phase == WakePhase.WAKING ||
+            _state.value.phase == WakePhase.CHECKING ||
+            _state.value.phase == WakePhase.SLEEPING_MANUAL_WAKE
         _onlineSignal.value = true
         resetInternal()
-        if (wasWaking) {
+        if (wasWaitingForWake) {
             onWakeFeedbackToIsland("云端 Muse 已苏醒", "官方加密通道已自动重连就绪", true)
         }
     }
 
-    /** 收到 `ServiceEvent.Disconnected` 时仅更新在线信号，保留唤醒诊断态供 UI 与后续判断使用。 */
+    /** 收到 `ServiceEvent.Disconnected` 时更新在线信号，保留诊断态供 UI 展示。 */
     fun onServiceDisconnected() {
         _onlineSignal.value = false
     }
 
     /**
-     * 离线发消息时调用：若当前处于苏醒冷启动窗口，则挂起等待通道上线（上限 [timeoutMs]），
-     * 一旦上线立刻放行，避免消息还没等云端开机就先报红叹号失败；
-     * 若明确判定网络故障/凭据失效/限流，则立即返回可读失败原因。
+     * 离线发消息时调用：若当前处于苏醒冷启动窗口，挂起等待通道上线（上限 [timeoutMs]）；
+     * 若明确判定需要官方 App 手动唤醒、网络故障、凭据失效或限流冷却，立刻返回可读原因不傻等。
      */
     suspend fun awaitReadyIfWaking(timeoutMs: Long = MuseVmWakePolicy.WAKING_WINDOW_MS): WakeWaitOutcome {
         if (isOnlineProvider()) return WakeWaitOutcome.Online
         val current = _state.value
         val nowMs = System.currentTimeMillis()
         when (current.phase) {
+            WakePhase.SLEEPING_MANUAL_WAKE,
             WakePhase.NETWORK_ERROR,
             WakePhase.AUTH_EXPIRED,
             WakePhase.VM_UNAVAILABLE,
@@ -180,7 +183,8 @@ internal class MuseVmWakeController(
             combine(_onlineSignal, _state) { online, wakeState ->
                 when {
                     online && isOnlineProvider() -> WakeWaitOutcome.Online
-                    wakeState.phase == WakePhase.NETWORK_ERROR ||
+                    wakeState.phase == WakePhase.SLEEPING_MANUAL_WAKE ||
+                        wakeState.phase == WakePhase.NETWORK_ERROR ||
                         wakeState.phase == WakePhase.AUTH_EXPIRED ||
                         wakeState.phase == WakePhase.VM_UNAVAILABLE ->
                         WakeWaitOutcome.Failed(wakeState.formatStatusMessage(System.currentTimeMillis()))
@@ -195,6 +199,7 @@ internal class MuseVmWakeController(
         val after = _state.value
         val afterNow = System.currentTimeMillis()
         return when (after.phase) {
+            WakePhase.SLEEPING_MANUAL_WAKE,
             WakePhase.NETWORK_ERROR,
             WakePhase.AUTH_EXPIRED,
             WakePhase.VM_UNAVAILABLE,
@@ -210,126 +215,67 @@ internal class MuseVmWakeController(
         resetInternal()
     }
 
-    private suspend fun executeWakeWithTokenRecovery(
+    private suspend fun executeProbeAndWake(
         initialPairing: SavedPairing,
         trigger: WakeTrigger,
     ): CloudVmWakeState = withContext(Dispatchers.IO) {
-        var activePairing = initialPairing
-        var recoveredFromTokenExpiry = false
+        val traceSteps = mutableListOf<String>()
 
-        // 1. 解析目标 VM ID（优先复用上次在线 vmId 与 preferredVmId，仅缺失时查官方列表；查列表 401 同步刷票自愈）。
-        val vmResolution = resolveVmIdForWake(activePairing)
-        when (vmResolution) {
-            is VmResolution.Found -> {
-                activePairing = vmResolution.pairing
-                recoveredFromTokenExpiry = vmResolution.refreshed
-            }
-            is VmResolution.Failure -> {
+        // 第一步：先查官方 /fetch_vms 验证凭据健康度并获取权威 vmId 与真实 SUSPENDED 标志。
+        val probe = probeVmViaFetchVms(initialPairing, trigger, traceSteps)
+        val verified = when (probe) {
+            is VmProbeResult.Ready -> probe
+            is VmProbeResult.Failure -> {
+                val traceText = traceSteps.joinToString(" → ")
+                Log.i(TAG, "[Wake] probe failed trigger=$trigger trace=$traceText")
                 return@withContext MuseVmWakePolicy.applyWakeAction(
-                    action = vmResolution.action,
-                    status = vmResolution.status,
+                    action = probe.action,
+                    status = probe.status,
                     retryAfterSeconds = null,
                     trigger = trigger,
                     nowMs = System.currentTimeMillis(),
+                    diagnosticTrace = traceText,
                 )
             }
         }
 
-        val vmId = vmResolution.vmId
-        val apiRoot = ServerHosts.apiRoot(activePairing.apiUrlV2)
-
-        // 2. 调用官方公开 MuseApi.wakeVm 发起唤醒，并读取真实 HTTP 返回码。
-        val firstAnswer = safeCallWakeVm(activePairing.accessToken, vmId, apiRoot)
-        Log.i(
-            TAG,
-            "[Wake] wakeVm#1 trigger=$trigger status=${firstAnswer.status} retryAfter=${firstAnswer.retryAfterSeconds}",
-        )
-        val firstAction = MuseVmWakePolicy.classifyWakeHttpResponse(
-            status = firstAnswer.status,
-            retryAfterSeconds = firstAnswer.retryAfterSeconds,
-            alreadyRetriedAfterRefresh = recoveredFromTokenExpiry,
-        )
-
-        if (firstAction != WakeHttpAction.REFRESH_AND_RETRY) {
-            return@withContext MuseVmWakePolicy.applyWakeAction(
-                action = firstAction,
-                status = firstAnswer.status,
-                retryAfterSeconds = firstAnswer.retryAfterSeconds,
-                trigger = trigger,
-                nowMs = System.currentTimeMillis(),
-                recoveredFromTokenExpiry = recoveredFromTokenExpiry,
-            )
-        }
-
-        // 3. 命中 401 死锁根因：调用官方并发安全的 store.refresh(pairing)，成功后重新 loadPairing 拿新票补发一次。
-        publish(
-            MuseVmWakePolicy.applyWakeAction(
-                action = WakeHttpAction.REFRESH_AND_RETRY,
-                status = 401,
-                retryAfterSeconds = null,
-                trigger = trigger,
-                nowMs = System.currentTimeMillis(),
-            )
-        )
-        val (refreshedOk, refreshStatus) = runCatching { store.refresh(activePairing) }
-            .onFailure { err ->
-                if (err is CancellationException) throw err
-                Log.w(TAG, "[Wake] store.refresh threw ${err.javaClass.simpleName}")
+        // 第二步：凭据已由 /fetch_vms=200 验真，调用官方 POST /vm/wake 尝试云端自动唤醒。
+        val apiRoot = ServerHosts.apiRoot(verified.pairing.apiUrlV2)
+        val answer = safeCallWakeVm(verified.pairing.accessToken, verified.vmId, apiRoot)
+        val wakeStep = buildString {
+            append("wake=")
+            append(answer.status?.toString() ?: "net_err")
+            answer.retryAfterSeconds?.takeIf { it.isFinite() && it > 0.0 }?.let { ra ->
+                append("(ra=${ra.toInt()}s)")
             }
-            .getOrElse { Pair(false, null) }
-        Log.i(TAG, "[Wake] store.refresh ok=$refreshedOk status=$refreshStatus")
-
-        if (!refreshedOk) {
-            val refreshFailAction = when (refreshStatus) {
-                401, 403 -> WakeHttpAction.AUTH_PERMANENTLY_FAILED
-                null -> WakeHttpAction.NETWORK_UNREACHABLE
-                else -> WakeHttpAction.SERVER_ERROR
-            }
-            return@withContext MuseVmWakePolicy.applyWakeAction(
-                action = refreshFailAction,
-                status = refreshStatus,
-                retryAfterSeconds = null,
-                trigger = trigger,
-                nowMs = System.currentTimeMillis(),
-            )
         }
+        traceSteps += wakeStep
+        val traceText = traceSteps.joinToString(" → ")
+        Log.i(TAG, "[Wake] completed trigger=$trigger suspended=${verified.vmSuspended} trace=$traceText")
 
-        val freshPairing = store.loadPairing()
-            ?: return@withContext MuseVmWakePolicy.applyWakeAction(
-                action = WakeHttpAction.AUTH_PERMANENTLY_FAILED,
-                status = 401,
-                retryAfterSeconds = null,
-                trigger = trigger,
-                nowMs = System.currentTimeMillis(),
-            )
-        val freshApiRoot = ServerHosts.apiRoot(freshPairing.apiUrlV2)
-        val secondAnswer = safeCallWakeVm(freshPairing.accessToken, vmId, freshApiRoot)
-        Log.i(
-            TAG,
-            "[Wake] wakeVm#2 trigger=$trigger status=${secondAnswer.status} retryAfter=${secondAnswer.retryAfterSeconds}",
-        )
-        val secondAction = MuseVmWakePolicy.classifyWakeHttpResponse(
-            status = secondAnswer.status,
-            retryAfterSeconds = secondAnswer.retryAfterSeconds,
-            alreadyRetriedAfterRefresh = true,
+        val action = MuseVmWakePolicy.classifyWakeHttpResponse(
+            status = answer.status,
+            retryAfterSeconds = answer.retryAfterSeconds,
+            tokenVerifiedByFetchVms = true,
+            alreadyRetriedAfterRefresh = verified.refreshed,
         )
         MuseVmWakePolicy.applyWakeAction(
-            action = secondAction,
-            status = secondAnswer.status,
-            retryAfterSeconds = secondAnswer.retryAfterSeconds,
+            action = action,
+            status = answer.status,
+            retryAfterSeconds = answer.retryAfterSeconds,
             trigger = trigger,
             nowMs = System.currentTimeMillis(),
-            recoveredFromTokenExpiry = secondAction == WakeHttpAction.WAKE_ACCEPTED,
+            recoveredFromTokenExpiry = verified.refreshed && action == WakeHttpAction.WAKE_ACCEPTED,
+            vmSuspended = verified.vmSuspended,
+            diagnosticTrace = traceText,
         )
     }
 
-    private suspend fun resolveVmIdForWake(initialPairing: SavedPairing): VmResolution {
-        val known = lastKnownVmIdProvider()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: initialPairing.preferredVmId?.trim()?.takeIf { it.isNotEmpty() }
-        if (known != null) {
-            return VmResolution.Found(vmId = known, pairing = initialPairing, refreshed = false)
-        }
-
+    private suspend fun probeVmViaFetchVms(
+        initialPairing: SavedPairing,
+        trigger: WakeTrigger,
+        traceSteps: MutableList<String>,
+    ): VmProbeResult {
         var pairing = initialPairing
         var refreshed = false
         for (attempt in 0..1) {
@@ -341,35 +287,58 @@ internal class MuseVmWakeController(
                 Log.w(TAG, "[Wake] fetchVmsWithStatus threw ${err.javaClass.simpleName}")
             }.getOrElse { Pair(emptyList(), null) }
 
+            val stepPrefix = if (attempt == 0) "vms" else "vms2"
             if (status == 200) {
                 val selected = MuseApi.selectVm(vms, pairing.preferredVmId)
-                return if (selected != null) {
-                    VmResolution.Found(
-                        vmId = MuseApi.vmSessionId(selected),
-                        pairing = pairing,
-                        refreshed = refreshed,
-                    )
-                } else {
-                    VmResolution.Failure(WakeHttpAction.VM_UNAVAILABLE, 404)
+                if (selected == null) {
+                    traceSteps += "$stepPrefix=200(empty)"
+                    return VmProbeResult.Failure(WakeHttpAction.VM_UNAVAILABLE, 404)
                 }
+                val vmStateLabel = if (selected.suspended) "SUSPENDED" else "ACTIVE"
+                traceSteps += "$stepPrefix=200($vmStateLabel)"
+                val vmId = MuseApi.vmSessionId(selected)
+                if (vmId.isBlank()) {
+                    return VmProbeResult.Failure(WakeHttpAction.VM_UNAVAILABLE, 404)
+                }
+                return VmProbeResult.Ready(
+                    pairing = pairing,
+                    vmId = vmId,
+                    vmSuspended = selected.suspended,
+                    refreshed = refreshed,
+                )
             }
+
+            traceSteps += "$stepPrefix=${status ?: "net_err"}"
             if (status == 401 && attempt == 0) {
+                publish(
+                    MuseVmWakePolicy.applyWakeAction(
+                        action = WakeHttpAction.REFRESH_AND_RETRY,
+                        status = 401,
+                        retryAfterSeconds = null,
+                        trigger = trigger,
+                        nowMs = System.currentTimeMillis(),
+                        diagnosticTrace = traceSteps.joinToString(" → "),
+                    )
+                )
                 val (ok, refreshStatus) = runCatching { store.refresh(pairing) }
                     .onFailure { if (it is CancellationException) throw it }
                     .getOrElse { Pair(false, null) }
+                traceSteps += "refresh=${if (ok) "200" else (refreshStatus?.toString() ?: "net_err")}"
                 if (!ok) {
+                    // 仅当 /device_token/refresh 明确 401（官方 SDK 同时写 reject 标记）才判配对失效。
                     val failAction = when (refreshStatus) {
-                        401, 403 -> WakeHttpAction.AUTH_PERMANENTLY_FAILED
+                        401 -> WakeHttpAction.AUTH_PERMANENTLY_FAILED
                         null -> WakeHttpAction.NETWORK_UNREACHABLE
                         else -> WakeHttpAction.SERVER_ERROR
                     }
-                    return VmResolution.Failure(failAction, refreshStatus)
+                    return VmProbeResult.Failure(failAction, refreshStatus)
                 }
                 pairing = store.loadPairing()
-                    ?: return VmResolution.Failure(WakeHttpAction.AUTH_PERMANENTLY_FAILED, 401)
+                    ?: return VmProbeResult.Failure(WakeHttpAction.AUTH_PERMANENTLY_FAILED, 401)
                 refreshed = true
                 continue
             }
+
             val action = when (status) {
                 null -> WakeHttpAction.NETWORK_UNREACHABLE
                 401 -> WakeHttpAction.AUTH_PERMANENTLY_FAILED
@@ -377,9 +346,9 @@ internal class MuseVmWakeController(
                 429 -> WakeHttpAction.RATE_LIMITED
                 else -> WakeHttpAction.SERVER_ERROR
             }
-            return VmResolution.Failure(action, status)
+            return VmProbeResult.Failure(action, status)
         }
-        return VmResolution.Failure(WakeHttpAction.AUTH_PERMANENTLY_FAILED, 401)
+        return VmProbeResult.Failure(WakeHttpAction.AUTH_PERMANENTLY_FAILED, 401)
     }
 
     private fun safeCallWakeVm(
@@ -440,9 +409,15 @@ internal class MuseVmWakeController(
         return clean
     }
 
-    private sealed interface VmResolution {
-        data class Found(val vmId: String, val pairing: SavedPairing, val refreshed: Boolean) : VmResolution
-        data class Failure(val action: WakeHttpAction, val status: Int?) : VmResolution
+    private sealed interface VmProbeResult {
+        data class Ready(
+            val pairing: SavedPairing,
+            val vmId: String,
+            val vmSuspended: Boolean,
+            val refreshed: Boolean,
+        ) : VmProbeResult
+
+        data class Failure(val action: WakeHttpAction, val status: Int?) : VmProbeResult
     }
 
     sealed interface WakeWaitOutcome {
