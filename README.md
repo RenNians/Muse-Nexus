@@ -8,7 +8,7 @@
 
 Nexus 是一个开源的 Android 手机伴侣：通过官方 **Muse Gadget SDK** 把手机连接到云端 Muse，让 Muse 可以打电话、发语音、提醒日程和管理手机状态。对话、记忆与推理留在云端，设备端只负责授权、交互和本地能力，不需要自建服务器。
 
-> 当前最新公开预发布为 **v0.7.2-beta**。Beta 可能调整接口、界面或数据格式，升级前请阅读对应 Release Notes。
+> 当前最新公开预发布为 **v0.7.3-beta**。Beta 可能调整接口、界面或数据格式，升级前请阅读对应 Release Notes。
 
 ## 功能
 
@@ -106,7 +106,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 ## 参与贡献
 
-欢迎提交可复现的 Bug、测试、文档、可访问性改进与经过真机验证的 Pull Request。先读 [CONTRIBUTING.md](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)、[架构说明](docs/architecture.md)；参与开发或交接可先看 [开发交接手册](HANDOFF.md)。安全问题不要公开披露。
+欢迎提交可复现的 Bug、测试、文档、可访问性改进与经过真机验证的 Pull Request。先读 [CONTRIBUTING.md](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)、[架构说明](docs/architecture.md) 与 [工程开发规范](AGENTS.md)。安全问题不要公开披露。
 
 ## 品牌与兼容性
 

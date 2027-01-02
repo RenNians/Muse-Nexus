@@ -8,7 +8,7 @@
 
 Nexus is an open-source Android companion for Meta Muse. It uses the official **Muse Gadget SDK** to let cloud Muse call the phone, send voice messages, surface reminders and use a small set of phone tools. Conversations, memory and reasoning stay in the cloud; the device handles permissions, UI and local capabilities. No self-hosted relay is required.
 
-> The latest public pre-release is **v0.7.2-beta**. APIs, UI details and data formats may change during beta.
+> The latest public pre-release is **v0.7.3-beta**. APIs, UI details and data formats may change during beta.
 
 ## Features
 
@@ -68,7 +68,7 @@ Original source, documentation, tests and artwork are licensed under **AGPL-3.0-
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/architecture.md](docs/architecture.md); contributors and maintainers handing over work can start with the [developer handoff guide](HANDOFF.md) (Simplified Chinese). Reproducible bugs, tests, documentation and device-verified pull requests are welcome. Please do not disclose security reports publicly.
+Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [docs/architecture.md](docs/architecture.md) and [AGENTS.md](AGENTS.md). Reproducible bugs, tests, documentation and device-verified pull requests are welcome. Please do not disclose security reports publicly.
 
 ## Brand and compatibility
 

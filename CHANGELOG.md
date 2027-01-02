@@ -2,7 +2,7 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
-## [0.7.2-beta] - 2027-01-02
+## [0.7.3-beta] - 2027-01-02
 
 面向广大 Android 用户的重大功能与体验预发布：全面升级官方 Muse Gadget SDK `v0.5.1`，补齐多状态 3D 动态形象、实时视频通话、桌面双尺寸小组件、工具隐私授权中心、模块化零读屏灵动岛、独立入站文件气泡、实验性受控手机操控（无障碍 / Shizuku ADB / Root 三引擎）及云端休眠按需唤醒与 401 死锁根治。沿用同一升级签名，支持从 `v0.7.0-beta` / `v0.7.1-beta` 直接覆盖安装且保留本地数据。
 
@@ -47,7 +47,7 @@
 
 ---
 
-## English summary — 0.7.2-beta (public pre-release)
+## English summary — 0.7.3-beta (public pre-release)
 
 Major feature and reliability pre-release upgrading to official Muse Gadget SDK `v0.5.1`. Highlights: observable on-demand cloud VM wake controller (resolves the hibernation + expired-token 401 deadlock via official `MuseApi.wakeVm` and `GadgetStateStore.refresh`, respects `Retry-After`, and surfaces clear status across chat header, avatar animation, connection settings, and Dynamic Island); opt-in experimental controlled phone control with hot-switchable Accessibility / Shizuku ADB / Root engines, empty-by-default whitelist, unbypassable payment/lockscreen blacklist, 3-tier confirmations, red Kill Switch, and audit log; multi-state 3D dynamic avatars, H.264 real-time video calls with in-call photo sending, 4×2 & 2×2 home-screen widgets, 23-tool privacy authorization center, Markdown AST renderer, persistent per-file inbound bubbles, modular zero-screen-read cutout Dynamic Island, 3-tab notification forwarding center, chat timeline ordering/dedup fixes, and a safe keyword compiler fixing the sherpa-onnx startup crash. Reuses the existing upgrade signing chain for in-place updates without clearing data.
 

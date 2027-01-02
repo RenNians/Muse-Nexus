@@ -15,8 +15,8 @@ android {
         applicationId = "dev.ringagent.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.2-beta"
+        versionCode = 12
+        versionName = "0.7.3-beta"
         ndk {
             // 只打包真实移动设备使用的 ARM 架构；官方 sherpa AAR 还带有 x86 模拟器库，
             // 不在这里过滤会把近 50 MB 的桌面模拟器二进制一起塞进正式安装包。
