@@ -28,10 +28,17 @@ object PhoneControlCommandBuilder {
         val inspectCmd = Command(
             name = "nexus.ui_inspect",
             description = sdkDescription("nexus.ui_inspect"),
+            optional = mapOf(
+                "ocr" to Parameter(
+                    JsonType.STRING,
+                    "Local offline PP-OCRv5 fallback mode: auto (default blind-spot補盲), force (always run OCR merge), or off",
+                ),
+            ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
-        ) {
+        ) { args ->
             executeGuardedTool("nexus.ui_inspect") {
-                coordinator.executeInspect()
+                val rawOcr = args.optString("ocr", "").ifBlank { null }
+                coordinator.executeInspect(rawOcrMode = rawOcr)
             }
         }
 
@@ -166,8 +173,10 @@ object PhoneControlCommandBuilder {
             description = sdkDescription("nexus.ui_screenshot"),
             optional = mapOf(
                 "som_overlay" to Parameter(JsonType.BOOLEAN, "Whether to overlay numbered SoM element boxes"),
-                "crop" to Parameter(JsonType.STRING, "Optional crop region 'left,top,right,bottom' (0..1 normalized or pixels) for faster focused inspection"),
-                "compact" to Parameter(JsonType.BOOLEAN, "Use faster lightweight JPEG preset (<=36 KiB, default true); set false for higher clarity (<=64 KiB)"),
+                "grid_overlay" to Parameter(JsonType.BOOLEAN, "Whether to overlay normalized 0.1..0.9 coordinate grid (auto-enabled when no SoM boxes exist)"),
+                "region" to Parameter(JsonType.STRING, "Semantic zoom preset: full, top, middle, bottom, top_half, or bottom_half"),
+                "crop" to Parameter(JsonType.STRING, "Optional crop region 'left,top,right,bottom' (0..1 normalized or pixels) for focused HD inspection"),
+                "compact" to Parameter(JsonType.BOOLEAN, "Optional compression hint: false forces max clarity (<=68 KiB), true uses faster <=46 KiB when UI tree is dense; omit for smart adaptive clarity"),
             ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
@@ -177,12 +186,24 @@ object PhoneControlCommandBuilder {
                 } else {
                     null
                 }
+                val grid = if (args.has("grid_overlay") && !args.isNull("grid_overlay")) {
+                    args.optBoolean("grid_overlay")
+                } else {
+                    null
+                }
+                val region = args.optString("region", "").ifBlank { null }
                 val rawCrop: Any? = if (args.has("crop") && !args.isNull("crop")) args.opt("crop") else null
-                val compact = optBooleanOrDefault(args, "compact", true)
+                val compact = if (args.has("compact") && !args.isNull("compact")) {
+                    args.optBoolean("compact")
+                } else {
+                    null
+                }
                 coordinator.executeScreenshot(
                     includeSom = som,
+                    includeGrid = grid,
+                    rawRegion = region,
                     rawCrop = rawCrop,
-                    compact = compact,
+                    explicitCompact = compact,
                 )
             }
         }

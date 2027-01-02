@@ -26,6 +26,9 @@ class DynamicIslandOverlay(
     onPhoneControlConfirm: (Boolean) -> Unit = {},
     onTogglePhoneControlMaster: () -> Unit = {},
     onOpenPhoneControlSettings: () -> Unit = {},
+    onPhoneControlQuickScan: () -> Unit = {},
+    onPhoneControlHighResShare: () -> Unit = {},
+    onCyclePhoneControlOcrMode: () -> Unit = {},
 ) {
     private val host = DynamicIslandWindowHost(
         appContext = context.applicationContext,
@@ -43,6 +46,9 @@ class DynamicIslandOverlay(
         onPhoneControlConfirm = onPhoneControlConfirm,
         onTogglePhoneControlMaster = onTogglePhoneControlMaster,
         onOpenPhoneControlSettings = onOpenPhoneControlSettings,
+        onPhoneControlQuickScan = onPhoneControlQuickScan,
+        onPhoneControlHighResShare = onPhoneControlHighResShare,
+        onCyclePhoneControlOcrMode = onCyclePhoneControlOcrMode,
     )
 
     fun start() = host.start()

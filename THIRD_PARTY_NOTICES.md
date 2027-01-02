@@ -16,7 +16,8 @@ This file accompanies original Nexus source and binary distributions. Original N
 | Muse Gadget Android SDK `media-rtc`、`wakeword` | 官方配对、加密连接、语音与唤醒 | `com.github.nuitsjp.muse-gadget-android:v0.5.1`，GitHub `nuitsjp/muse-gadget-android` | MIT，Copyright (c) 2026 Atsushi Nakamura |
 | Shizuku API & Provider | 可选免 Root ADB 操控引擎（UserService Binder 通道） | `dev.rikka.shizuku:api:13.1.5`、`dev.rikka.shizuku:provider:13.1.5`，Maven Central / GitHub `RikkaApps/Shizuku-API` | MIT，Copyright (c) RikkaApps |
 | sherpa-onnx Android 预编译库 | 端侧 VAD、声纹与自定义唤醒推理 | 官方发布 `v1.12.21` 的 `sherpa-onnx-static-link-onnxruntime-1.12.21.aar`；本地文件 `android/app/libs/sherpa-onnx.aar`，SHA-256 `8b2b8403eac82ed2804cbf8baeaa3883f45e119d9c9e756fb9fe5e8d5365059d` | Apache-2.0（上游 `k2-fsa/sherpa-onnx`） |
-| ONNX Runtime | 官方 sherpa AAR 内含的模型推理运行时 | 随 sherpa-onnx v1.12.21 官方产物分发 | MIT（Microsoft Corporation） |
+| ONNX Runtime（sherpa 内含） | 官方 sherpa AAR 内含的语音模型推理运行时 | 随 sherpa-onnx v1.12.21 官方产物分发 | MIT（Microsoft Corporation） |
+| ONNX Runtime Android | 端侧离线 PP-OCRv5 屏幕文字补盲原生加速推理引擎（仅 `arm64-v8a`） | `com.microsoft.onnxruntime:onnxruntime-android:1.32.0`，Maven Central | MIT（Microsoft Corporation） |
 
 说明：本项目已用 `k2-fsa/sherpa-onnx` 官方 GitHub Release 的 CPU 预编译 AAR 替换开发期间来源不明的本地构建；公开仓库中的 AAR 可通过上面的版本、URL 与哈希核对，不包含本地实验版的 RKNN 私有库。Gradle 还会解析 Compose、AndroidX、Bouncy Castle 等传递依赖，完整运行时列表应以对应提交 `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` 的输出为准；这些库的许可文本与版权声明随其上游制品或仓库提供。
 
@@ -30,6 +31,7 @@ Note: the app now uses the official CPU prebuilt artifact from the `k2-fsa/sherp
 | `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | sherpa-onnx Release `speaker-recongition-models/`（上游 URL 拼写），锁定于同一清单 | `e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25` | 3D-Speaker / CAM++ 上游仓库声明 Apache-2.0；模型由 `modelscope/3D-Speaker` 研究项目公开并随 sherpa 发布，不改变任何训练数据或第三方素材的原有条款 |
 | WenetSpeech Zipformer KWS 3.3M（`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`） | sherpa-onnx Release `kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2`；归档及成员哈希锁定于同一清单 | 见资产锁文件 | 上游模型目录/ModelScope 模型卡声明 Apache-2.0；WenetSpeech 数据集本身另有独立使用条款，不因软件许可而改变；使用或再分发模型前请按你的法域与用途复核 |
 | `assets/kws_zh/hanzi_tokens.tsv` | Nexus 项目自维护的汉字到拼音/token 映射；**不来自官方 KWS 模型归档** | `7125091ff9f21934156e1326ef8360fc4f2e460071d1b97f655805dcb5239781` | 作为 Nexus 原创数据按 AGPL-3.0-only 提供；不宣称得到上游背书 |
+| PP-OCRv5 Mobile ONNX（`ch_PP-OCRv5_det_mobile.onnx`、`ch_PP-OCRv5_rec_mobile.onnx`，**不随 APK 打包，仅用户在设置页按需下载**） | RapidOCR 官方 `v3.10.0` ModelScope 仓库及 HuggingFace 镜像（清单固化于 `OcrModelManifest.kt`） | Det `4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae`；Rec `5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5` | PaddleOCR / RapidOCR 上游声明 Apache-2.0；下载落盘前强制校验字节长度与 SHA-256，支持随时删除 |
 
 第三方模型仅用于运行端侧语音功能，不授予 Nexus 或任何第三方商标、专利或其他未明确授予的权利。模型输出与适用法下的责任由使用者自行评估。
 

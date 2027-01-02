@@ -395,6 +395,13 @@ private fun PhoneControlOverviewTab(
             onSelectMode = { PhoneControlStore.setConfirmMode(context, it) },
         )
 
+        // 卡片 3.5：端侧离线 PP-OCRv5 按需下载与补盲策略
+        PhoneControlOcrCard(
+            selectedMode = config.ocrMode,
+            forcedPackageCount = config.ocrForcedPackages.size,
+            onSelectMode = { PhoneControlStore.setOcrMode(context, it) },
+        )
+
         // 卡片 4：落点光圈、高风险截屏子开关与快捷交互自测
         LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
             Column(
@@ -440,7 +447,7 @@ private fun PhoneControlOverviewTab(
                             )
                         }
                         Text(
-                            text = "开启后允许 nexus.ui_screenshot 对白名单非隐私页采集压缩图（<=64 KB），遇 FLAG_SECURE 或黑名单始终硬拒绝。",
+                            text = "开启后允许 nexus.ui_screenshot 对白名单非隐私页采集自适应高清图（<=68 KB，空树自动叠加坐标网格，支持 region 半屏放大），遇 FLAG_SECURE 或黑名单始终硬拒绝。",
                             color = theme.textSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp,

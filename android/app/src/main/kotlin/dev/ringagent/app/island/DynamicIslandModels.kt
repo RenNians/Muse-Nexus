@@ -2,6 +2,9 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app.island
 
+import dev.ringagent.app.control.PhoneControlActionPhase
+import dev.ringagent.app.control.PhoneControlTimelineEntry
+
 /**
  * 灵动岛文件条目状态，映射入站文件总账本的实时阶段。
  */
@@ -59,6 +62,12 @@ sealed interface DynamicIslandState {
         val phoneControlReady: Boolean = false,
         val phoneControlEnabled: Boolean = false,
         val phoneControlEmergencyStopped: Boolean = false,
+        val phoneControlEngineLabel: String = "",
+        val phoneControlOcrBadge: String = "",
+        val phoneControlStepCount: Int = 0,
+        val phoneControlMaxSteps: Int = 20,
+        val phoneControlRecentSteps: List<PhoneControlTimelineEntry> = emptyList(),
+        val phoneControlQuickScanBusy: Boolean = false,
     ) : DynamicIslandState
 
     /** 应用在后台时，Muse 正在思考、查资料或执行任务的轻量态。 */
@@ -100,13 +109,18 @@ sealed interface DynamicIslandState {
         val hasPendingConfirmations: Boolean get() = entries.any { it.status == IslandFileStatus.AWAITING_CONFIRMATION }
     }
 
-    /** 6B 实验性受控手机操控实时监控与高危确认态（常驻红色一键急停）。 */
+    /** 6B 实验性受控手机操控实时监控与高危确认态（支持动作版本号防串台、柔和配色与一键帮扫）。 */
     data class PhoneControlActive(
         val engineLabel: String,
         val targetAppLabel: String,
         val actionSummary: String,
         val stepCount: Int,
         val maxSteps: Int,
+        val actionSeq: Long = 0L,
+        val phase: PhoneControlActionPhase = PhoneControlActionPhase.READING,
+        val ocrBadge: String = "",
+        val recentSteps: List<PhoneControlTimelineEntry> = emptyList(),
+        val quickScanBusy: Boolean = false,
         val awaitingConfirmation: Boolean = false,
         val confirmationRiskLabel: String = "",
         val confirmationReason: String = "",
@@ -147,6 +161,7 @@ data class IslandPresentationSnapshot(
     val phoneControlQuickEnabled: Boolean = false,
     val phoneControlEmergencyStopped: Boolean = false,
     val latestReplySnippet: String = "",
+    val captureSuppressed: Boolean = false,
 )
 
 /**

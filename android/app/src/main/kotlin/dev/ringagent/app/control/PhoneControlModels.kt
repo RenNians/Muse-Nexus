@@ -118,6 +118,60 @@ enum class PhoneControlSafeKey(
     }
 }
 
+/** 端侧离线 OCR 补盲触发策略。 */
+enum class PhoneControlOcrMode(
+    val wireValue: String,
+    val title: String,
+    val subtitle: String,
+) {
+    AUTO(
+        wireValue = "auto",
+        title = "智能补盲（推荐）",
+        subtitle = "仅在主内容区无障碍漏字或检测到无字空壳容器时自动启用本地 PP-OCRv5 补盲，平时零耗时。",
+    ),
+    ALWAYS(
+        wireValue = "always",
+        title = "总是融合",
+        subtitle = "每次读屏均将本地离线 OCR 文字与原生控件坐标去重融合，适合半残无障碍应用。",
+    ),
+    OFF(
+        wireValue = "off",
+        title = "关闭",
+        subtitle = "仅使用系统无障碍或 UIAutomator 控件树，不触发本地离线 OCR。",
+    );
+
+    companion object {
+        fun fromWire(raw: String?): PhoneControlOcrMode =
+            entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+/** 操控灵动岛动作阶段，用于严格区分布局配色、停留时长与防状态串台。 */
+enum class PhoneControlActionPhase(
+    val shortBadge: String,
+    val isWritePhase: Boolean,
+) {
+    IDLE("操控", false),
+    READING("读屏", false),
+    OCR_SCANNING("扫屏", false),
+    SCREENSHOT("截屏", false),
+    TAPPING("点击", true),
+    SWIPING("滑动", true),
+    TYPING("输入", true),
+    KEYING("按键", true),
+    SEQUENCE("连招", true),
+    CONFIRMING("待确认", true),
+}
+
+/** 操控展开卡片展示的最近单步动作微时间线条目。 */
+data class PhoneControlTimelineEntry(
+    val seq: Long,
+    val label: String,
+    val phase: PhoneControlActionPhase,
+    val completed: Boolean = true,
+    val failed: Boolean = false,
+)
+
 /** 本机持久化的 6B 受控手机操控配置快照。 */
 data class PhoneControlConfig(
     val masterEnabled: Boolean = false,
@@ -127,17 +181,22 @@ data class PhoneControlConfig(
     val tapFeedbackEnabled: Boolean = true,
     val screenshotEnabled: Boolean = false,
     val somOverlayEnabled: Boolean = true,
+    val ocrMode: PhoneControlOcrMode = PhoneControlOcrMode.AUTO,
+    val ocrForcedPackages: Set<String> = emptySet(),
     val allowedPackages: Set<String> = emptySet(),
     val maxStepsPerSession: Int = DEFAULT_MAX_STEPS,
     val minActionIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
     val sessionIdleTimeoutMs: Long = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
-    val islandIdleDismissMs: Long = DEFAULT_ISLAND_IDLE_DISMISS_MS,
+    val islandReadDismissMs: Long = DEFAULT_ISLAND_READ_DISMISS_MS,
+    val islandIdleDismissMs: Long = DEFAULT_ISLAND_WRITE_DISMISS_MS,
 ) {
     companion object {
         const val DEFAULT_MAX_STEPS = 20
         const val DEFAULT_MIN_INTERVAL_MS = 120L
         const val DEFAULT_SESSION_IDLE_TIMEOUT_MS = 5 * 60 * 1_000L
-        const val DEFAULT_ISLAND_IDLE_DISMISS_MS = 12_000L
+        const val DEFAULT_ISLAND_READ_DISMISS_MS = 1_500L
+        const val DEFAULT_ISLAND_WRITE_DISMISS_MS = 2_500L
+        const val DEFAULT_ISLAND_IDLE_DISMISS_MS = DEFAULT_ISLAND_WRITE_DISMISS_MS
     }
 }
 
@@ -178,6 +237,7 @@ data class UiNodeElement(
     val checked: Boolean? = null,
     val password: Boolean = false,
     val sensitiveMasked: Boolean = false,
+    val source: String = SOURCE_NATIVE,
 ) {
     /** 给模型与日志使用的简洁可读标签，密码/敏感节点永不泄露出原文。 */
     val displayLabel: String
@@ -217,10 +277,13 @@ data class UiNodeElement(
             if (password || sensitiveMasked) add("masked")
         }
         if (flags.isNotEmpty()) put("flags", flags.joinToString(","))
+        if (source == SOURCE_OCR) put("src", SOURCE_OCR)
     }
 
     companion object {
         const val REDACTED_FIELD_LABEL = "[已脱敏敏感字段]"
+        const val SOURCE_NATIVE = "native"
+        const val SOURCE_OCR = "ocr"
     }
 }
 
@@ -234,6 +297,9 @@ data class UiTreeSnapshot(
     val engine: PhoneControlEngineKind,
     val elements: List<UiNodeElement>,
     val truncated: Boolean = false,
+    val ocrApplied: Boolean = false,
+    val ocrAddedCount: Int = 0,
+    val ocrReason: String = "",
 ) {
     fun findByRef(ref: Int): UiNodeElement? = elements.firstOrNull { it.ref == ref }
 
@@ -263,6 +329,11 @@ data class UiTreeSnapshot(
         put("screen", JSONObject().put("width", screenWidth).put("height", screenHeight))
         put("element_count", elements.size)
         if (truncated) put("truncated", true)
+        if (ocrApplied) {
+            put("ocr_applied", true)
+            put("ocr_added_count", ocrAddedCount)
+            if (ocrReason.isNotBlank()) put("ocr_reason", ocrReason)
+        }
         val summary = buildVisibleTextSummary()
         if (summary.isNotEmpty()) {
             val summaryArr = JSONArray()
@@ -299,6 +370,10 @@ data class UiTreeSnapshot(
         if (activityName.isNotBlank()) put("activity", activityName)
         put("element_count", limited.size)
         if (truncated || limited.size < elements.size) put("truncated", true)
+        if (ocrApplied) {
+            put("ocr_applied", true)
+            put("ocr_added_count", ocrAddedCount)
+        }
         val summary = buildVisibleTextSummary()
         if (summary.isNotEmpty()) {
             val summaryArr = JSONArray()
@@ -357,11 +432,15 @@ sealed interface PhoneControlDecision {
 /** 用于动态同步给灵动岛与设置页的实时操控会话状态。 */
 data class PhoneControlLiveState(
     val active: Boolean = false,
+    val actionSeq: Long = 0L,
+    val phase: PhoneControlActionPhase = PhoneControlActionPhase.IDLE,
     val engineKind: PhoneControlEngineKind? = null,
     val stepCount: Int = 0,
     val maxSteps: Int = PhoneControlConfig.DEFAULT_MAX_STEPS,
     val targetAppLabel: String = "",
+    val targetPackageName: String = "",
     val actionSummary: String = "",
+    val recentSteps: List<PhoneControlTimelineEntry> = emptyList(),
     val awaitingConfirmation: Boolean = false,
     val confirmationRiskLabel: String = "",
     val confirmationReason: String = "",

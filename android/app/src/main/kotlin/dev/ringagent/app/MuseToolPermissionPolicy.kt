@@ -248,9 +248,9 @@ object MuseToolPermissionPolicy {
             defaultEnabled = false,
             tier = MuseToolRiskTier.EXPERIMENTAL_CONTROL,
             riskBadge = "界面读取",
-            privacyImpact = "读取你已手动放行白名单应用的脱敏界面控件树，并分配紧凑 ref 编号供后续操控使用。",
-            boundaryNote = "锁屏、支付/银行、系统安全设置与 Nexus 自身硬拦截，密码/验证码字段强制掩码。",
-            guideSummary = "nexus.ui_inspect (read redacted UI tree with ref indices of whitelisted foreground app)",
+            privacyImpact = "读取你已手动放行白名单应用的脱敏界面控件树，并在半残无障碍页按需融合本机离线 PP-OCRv5 识别结果分配紧凑 ref 编号。",
+            boundaryNote = "锁屏、支付/银行、系统安全设置、FLAG_SECURE 与 Nexus 自身硬拦截，密码/验证码字段强制掩码。",
+            guideSummary = "nexus.ui_inspect (read redacted UI tree with ref indices; optional ocr=auto|force|off merges local offline PP-OCRv5 text on partial-a11y screens)",
         ),
         MuseToolPrivacySpec(
             toolId = "nexus.ui_tap",
@@ -302,9 +302,9 @@ object MuseToolPermissionPolicy {
             defaultEnabled = false,
             tier = MuseToolRiskTier.EXPERIMENTAL_CONTROL,
             riskBadge = "高风险截屏",
-            privacyImpact = "对白名单非隐私页面采集压缩截图（默认轻量快速档，可选局部裁剪 crop 与 SoM 编号框）传给云端识别图标与画布界面。",
+            privacyImpact = "对白名单非隐私页面采集自适应高清截图（空树自动叠加坐标网格，支持 region 语义分区放大与 crop 局部裁剪）传给云端识别纯图标或画布界面。",
             boundaryNote = "除总开关与本开关外，还必须单独开启 6B 受控截屏子开关；命中 FLAG_SECURE 或黑名单一律硬拒绝。",
-            guideSummary = "nexus.ui_screenshot (capture compressed screenshot with optional crop, compact mode, and SoM markers of whitelisted non-secure screen)",
+            guideSummary = "nexus.ui_screenshot (capture adaptive HD screenshot <=68 KiB with auto coordinate grid, region=top/middle/bottom/top_half/bottom_half, crop, and SoM markers)",
         ),
     )
 

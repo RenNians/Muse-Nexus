@@ -653,6 +653,9 @@ fun ExpandedStandbyCard(
     onOpenChat: () -> Unit,
     onTogglePhoneControl: () -> Unit = {},
     onOpenPhoneControlSettings: () -> Unit = {},
+    onPhoneControlQuickScan: () -> Unit = {},
+    onPhoneControlHighResShare: () -> Unit = {},
+    onCyclePhoneControlOcrMode: () -> Unit = {},
 ) {
     val dotColor = when {
         standby.phoneControlEmergencyStopped && standby.phoneControlEnabled -> LiquidColors.AccentRed
@@ -664,7 +667,7 @@ fun ExpandedStandbyCard(
         modifier = Modifier
             .width(placement.expandedCardWidthDp.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -682,11 +685,31 @@ fun ExpandedStandbyCard(
                         .background(dotColor),
                 )
                 Column {
-                    Text("Nexus", color = tokens.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (standby.phoneControlEnabled) "Nexus 操控台" else "Nexus",
+                        color = tokens.textPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                     Text(standby.statusText, color = tokens.textSecondary, fontSize = 11.sp)
                 }
             }
             IslandClosePill(tokens = tokens, onClick = onCollapse)
+        }
+        // 手机操控总开关开启且未急停时，待命展开直接展示统一操控控制台（OCR 状态药丸、最近微时间线与一键帮扫/高清递图）。
+        if (standby.phoneControlEnabled && !standby.phoneControlEmergencyStopped) {
+            PhoneControlStandbyConsolePanel(
+                engineLabel = standby.phoneControlEngineLabel,
+                ocrBadge = standby.phoneControlOcrBadge,
+                stepCount = standby.phoneControlStepCount,
+                maxSteps = standby.phoneControlMaxSteps,
+                recentSteps = standby.phoneControlRecentSteps,
+                quickScanBusy = standby.phoneControlQuickScanBusy,
+                tokens = tokens,
+                onQuickScan = onPhoneControlQuickScan,
+                onHighResShare = onPhoneControlHighResShare,
+                onCycleOcrMode = onCyclePhoneControlOcrMode,
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -719,7 +742,7 @@ fun ExpandedStandbyCard(
                     standby.phoneControlEmergencyStopped ->
                         Triple("解除急停锁定", LiquidColors.AccentRed, Color.White)
                     standby.phoneControlEnabled ->
-                        Triple("手机操控：开", LiquidColors.AccentEmerald.copy(alpha = 0.24f), LiquidColors.AccentEmerald)
+                        Triple("手机操控：开", LiquidColors.AccentSky.copy(alpha = 0.22f), LiquidColors.AccentSky)
                     else ->
                         Triple("开启手机操控", tokens.secondaryButtonBg, tokens.textPrimary)
                 }

@@ -206,53 +206,98 @@ fun PhoneControlWhitelistTab(
             items(items = filteredApps, key = { it.packageName }) { app ->
                 val locked = PhoneControlPolicy.isHardBlacklistedPackage(app.packageName)
                 val allowed = !locked && app.packageName in config.allowedPackages
+                val forceOcr = allowed && app.packageName in config.ocrForcedPackages
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 13.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = app.label,
+                                        color = if (locked) theme.textSecondary else theme.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    if (locked) {
+                                        Text(
+                                            text = "安全锁定 · 不可放行",
+                                            color = theme.accentRed,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(theme.accentRed.copy(alpha = 0.13f))
+                                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = app.packageName,
+                                    color = theme.textMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            Switch(
+                                checked = allowed,
+                                enabled = !locked,
+                                onCheckedChange = { checked ->
+                                    PhoneControlStore.setPackageAllowed(context, app.packageName, checked)
+                                },
+                                colors = RingSwitchColors(),
+                            )
+                        }
+                        if (allowed) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = app.label,
-                                    color = if (locked) theme.textSecondary else theme.textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    text = "半残无障碍页可单独固定「总是 OCR 补盲」",
+                                    color = theme.textSecondary,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
                                 )
-                                if (locked) {
+                                val pillShape = RoundedCornerShape(999.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(pillShape)
+                                        .background(
+                                            if (forceOcr) theme.accentPrimary.copy(alpha = 0.18f)
+                                            else theme.divider.copy(alpha = 0.18f),
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (forceOcr) theme.accentPrimary else theme.divider,
+                                            shape = pillShape,
+                                        )
+                                        .clickable {
+                                            PhoneControlStore.setPackageForceOcr(context, app.packageName, !forceOcr)
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                                ) {
                                     Text(
-                                        text = "安全锁定 · 不可放行",
-                                        color = theme.accentRed,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(theme.accentRed.copy(alpha = 0.13f))
-                                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                        text = if (forceOcr) "已固定 OCR 补盲" else "跟随智能补盲",
+                                        color = if (forceOcr) theme.accentPrimary else theme.textSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (forceOcr) FontWeight.SemiBold else FontWeight.Normal,
                                     )
                                 }
                             }
-                            Text(
-                                text = app.packageName,
-                                color = theme.textMuted,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
                         }
-                        Switch(
-                            checked = allowed,
-                            enabled = !locked,
-                            onCheckedChange = { checked ->
-                                PhoneControlStore.setPackageAllowed(context, app.packageName, checked)
-                            },
-                            colors = RingSwitchColors(),
-                        )
                     }
                 }
             }

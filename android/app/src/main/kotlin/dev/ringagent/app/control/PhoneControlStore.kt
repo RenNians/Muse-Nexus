@@ -26,6 +26,8 @@ object PhoneControlStore {
     private const val KEY_TAP_FEEDBACK = "tap_feedback_enabled"
     private const val KEY_SCREENSHOT_ENABLED = "screenshot_enabled"
     private const val KEY_SOM_OVERLAY = "som_overlay_enabled"
+    private const val KEY_OCR_MODE = "ocr_mode"
+    private const val KEY_OCR_FORCED_PACKAGES = "ocr_forced_packages"
     private const val KEY_ALLOWED_PACKAGES = "allowed_packages"
     private const val KEY_AUDIT_LOG = "audit_log_json"
 
@@ -49,6 +51,9 @@ object PhoneControlStore {
         val rawAllowed = prefs.getStringSet(KEY_ALLOWED_PACKAGES, emptySet()).orEmpty()
             .filterNot { PhoneControlPolicy.isHardBlacklistedPackage(it) }
             .toCollection(LinkedHashSet())
+        val rawOcrForced = prefs.getStringSet(KEY_OCR_FORCED_PACKAGES, emptySet()).orEmpty()
+            .filter { it in rawAllowed }
+            .toCollection(LinkedHashSet())
         val riskAccepted = prefs.getBoolean(KEY_RISK_ACCEPTED, false)
         val masterEnabled = riskAccepted && prefs.getBoolean(KEY_MASTER_ENABLED, false)
         _config.value = PhoneControlConfig(
@@ -59,6 +64,8 @@ object PhoneControlStore {
             tapFeedbackEnabled = prefs.getBoolean(KEY_TAP_FEEDBACK, true),
             screenshotEnabled = prefs.getBoolean(KEY_SCREENSHOT_ENABLED, false),
             somOverlayEnabled = prefs.getBoolean(KEY_SOM_OVERLAY, true),
+            ocrMode = PhoneControlOcrMode.fromWire(prefs.getString(KEY_OCR_MODE, null)),
+            ocrForcedPackages = rawOcrForced,
             allowedPackages = rawAllowed,
         )
         _auditLogs.value = decodeAuditLogs(prefs.getString(KEY_AUDIT_LOG, null))
@@ -114,6 +121,25 @@ object PhoneControlStore {
         return updateAndPersist(ctx, _config.value.copy(somOverlayEnabled = enabled))
     }
 
+    @Synchronized
+    fun setOcrMode(context: Context, mode: PhoneControlOcrMode): PhoneControlConfig {
+        val ctx = ensure(context)
+        return updateAndPersist(ctx, _config.value.copy(ocrMode = mode))
+    }
+
+    /** 为白名单内的单个应用单独开启或关闭「总是 OCR 补盲」（半残无障碍应用一键固定补盲）。 */
+    @Synchronized
+    fun setPackageForceOcr(context: Context, packageName: String, forced: Boolean): PhoneControlConfig {
+        val ctx = ensure(context)
+        val pkg = packageName.trim()
+        val cur = _config.value
+        if (pkg.isEmpty() || pkg !in cur.allowedPackages) return cur
+        val next = LinkedHashSet(cur.ocrForcedPackages).apply {
+            if (forced) add(pkg) else remove(pkg)
+        }
+        return updateAndPersist(ctx, cur.copy(ocrForcedPackages = next))
+    }
+
     /** 放行或移出白名单应用；命中硬黑名单的应用无论如何无法被写入白名单。 */
     @Synchronized
     fun setPackageAllowed(context: Context, packageName: String, allowed: Boolean): PhoneControlConfig {
@@ -126,13 +152,18 @@ object PhoneControlStore {
         val next = LinkedHashSet(_config.value.allowedPackages).apply {
             if (allowed) add(pkg) else remove(pkg)
         }
-        return updateAndPersist(ctx, _config.value.copy(allowedPackages = next))
+        val nextForced = if (allowed) {
+            _config.value.ocrForcedPackages
+        } else {
+            LinkedHashSet(_config.value.ocrForcedPackages).apply { remove(pkg) }
+        }
+        return updateAndPersist(ctx, _config.value.copy(allowedPackages = next, ocrForcedPackages = nextForced))
     }
 
     @Synchronized
     fun clearWhitelist(context: Context): PhoneControlConfig {
         val ctx = ensure(context)
-        return updateAndPersist(ctx, _config.value.copy(allowedPackages = emptySet()))
+        return updateAndPersist(ctx, _config.value.copy(allowedPackages = emptySet(), ocrForcedPackages = emptySet()))
     }
 
     @Synchronized
@@ -170,6 +201,8 @@ object PhoneControlStore {
             .putBoolean(KEY_TAP_FEEDBACK, next.tapFeedbackEnabled)
             .putBoolean(KEY_SCREENSHOT_ENABLED, next.screenshotEnabled)
             .putBoolean(KEY_SOM_OVERLAY, next.somOverlayEnabled)
+            .putString(KEY_OCR_MODE, next.ocrMode.wireValue)
+            .putStringSet(KEY_OCR_FORCED_PACKAGES, LinkedHashSet(next.ocrForcedPackages))
             .putStringSet(KEY_ALLOWED_PACKAGES, LinkedHashSet(next.allowedPackages))
             .apply()
         return next

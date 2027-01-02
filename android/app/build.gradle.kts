@@ -15,12 +15,11 @@ android {
         applicationId = "dev.ringagent.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.8.1-beta"
+        versionCode = 16
+        versionName = "0.8.2-beta"
         ndk {
-            // 只打包真实移动设备使用的 ARM 架构；官方 sherpa AAR 还带有 x86 模拟器库，
-            // 不在这里过滤会把近 50 MB 的桌面模拟器二进制一起塞进正式安装包。
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // 仅打包现代 64 位 ARM64 移动设备库：同步精简 sherpa-onnx 与 onnxruntime-android 的 32 位与模拟器体积。
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -59,6 +58,13 @@ android {
         noCompress += "onnx"
     }
 
+    packaging {
+        jniLibs {
+            // 仅保留 64 位 ARM64 原生库，同时消除 sherpa-onnx 与 onnxruntime-android 在未打包架构 x86 下的同名冲突。
+            excludes += setOf("lib/x86/**", "lib/x86_64/**", "lib/armeabi-v7a/**")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -79,6 +85,9 @@ dependencies {
 
     // 本地 sherpa-onnx 安卓预编译 AAR（放入 android/app/libs/sherpa-onnx.aar）
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+
+    // 微软官方开源 ONNX Runtime Android 原生加速引擎（MIT 许可），用于端侧离线 PP-OCRv5 文字补盲推理
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     // Meta 官方 Muse Gadget SDK 安卓 Kotlin 实现（含 Noise XX、BLE 配对、原生双向 Opus 实时语音、H.264 视频通话、形象同步、音效与离线唤醒）
     implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:v0.5.1")

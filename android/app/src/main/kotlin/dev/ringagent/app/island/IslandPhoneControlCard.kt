@@ -3,11 +3,14 @@
 package dev.ringagent.app.island
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,9 +21,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.OpenInFull
@@ -37,14 +42,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ringagent.app.control.PhoneControlTimelineEntry
 import dev.ringagent.call.LiquidColors
 import dev.ringagent.call.LiveAudioWaveform
 import dev.ringagent.call.bouncyClick
 
 /**
- * 6B 实验性受控手机操控紧凑胶囊（支持与语音通话双活共存）：
- * - 左翼：普通操控显示呼吸灯 + 步数；若同时处于语音通话中，自动切换为实时声波 + 步数；
- * - 右翼：常驻红色「急停」快捷键，无需先展开即可一秒刹停。
+ * 6B 实验性受控手机操控紧凑胶囊（柔和青蓝执行态，支持与语音通话双活共存）：
+ * - 左翼：不再展示生硬的步数分式（如 N/20），直接展示直观动作阶段（如「读屏」「扫屏」「点击」「滑动」），通话共存时自动切为声波；
+ * - 右翼：只读阶段展示克制的细「停」胶囊，写动作或高危确认态展示醒目「急停」，一秒刹停且不刺眼。
  */
 @Composable
 fun CompactPhoneControlPill(
@@ -58,7 +64,18 @@ fun CompactPhoneControlPill(
     compactWidthDp: Float,
     onEmergencyStop: () -> Unit,
 ) {
-    val dotColor = if (control.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentRed
+    val dotColor = if (control.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentSky
+    val stopBg = if (control.awaitingConfirmation || control.phase.isWritePhase) {
+        LiquidColors.AccentRed.copy(alpha = 0.88f)
+    } else {
+        LiquidColors.AccentRed.copy(alpha = 0.24f)
+    }
+    val stopTextColor = if (control.awaitingConfirmation || control.phase.isWritePhase) {
+        Color.White
+    } else {
+        Color(0xFFFF8A80)
+    }
+
     CutoutWingCompactBar(
         placement = placement,
         compactWidthDp = compactWidthDp,
@@ -76,13 +93,8 @@ fun CompactPhoneControlPill(
             } else {
                 IslandPulsingDot(color = dotColor, size = 7.dp)
             }
-            val compactText = if (placement.useCutoutSplitWings || hasBackgroundCall) {
-                "${control.stepCount}/${control.maxSteps}"
-            } else {
-                "${control.engineLabel} · ${control.stepCount}/${control.maxSteps}"
-            }
             Text(
-                text = compactText,
+                text = control.phase.shortBadge,
                 color = tokens.textPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -94,15 +106,15 @@ fun CompactPhoneControlPill(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(LiquidColors.AccentRed)
+                    .background(stopBg)
                     .bouncyClick(onClick = onEmergencyStop)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .padding(horizontal = 7.5.dp, vertical = 2.5.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "急停",
-                    color = Color.White,
-                    fontSize = 10.5.sp,
+                    text = if (control.awaitingConfirmation || control.phase.isWritePhase) "急停" else "停",
+                    color = stopTextColor,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                 )
@@ -112,11 +124,10 @@ fun CompactPhoneControlPill(
 }
 
 /**
- * 6B 实验性受控手机操控展开监控与确认卡片（支持通话双活副控栏与最新消息摘要）：
- * - 展示当前引擎标签、目标应用、步数进度与实时动作摘要；
- * - 命中高危/审慎/每步确认规则时展开「允许本次 / 拒绝」决策条；
- * - 通话与操控双活共存时，底部附带紧凑通话副控栏（实时字幕 / 全屏 / 静音 / 挂断）；
- * - 非确认态提供「回对话」快捷入口，方便随时切回查看 Muse 聊天详情。
+ * 6B 实验性受控手机操控展开便携控制台（与待命态视觉统一、柔和青蓝主色 + 琥珀确认态）：
+ * - 顶部：引擎徽章 + 可点切的 OCR 状态药丸 + 精致细步数进度条；
+ * - 中部：实时动作摘要 + 最近 3 步动作微时间线 + 通话双活副控栏；
+ * - 操作区：支持「一键帮扫」（本地 OCR 融合秒发）与「高清递图」（官方 2 MiB 清晰截图通道）+ 回对话 + 急停。
  */
 @Composable
 fun ExpandedPhoneControlCard(
@@ -134,15 +145,22 @@ fun ExpandedPhoneControlCard(
     onHangup: () -> Unit = {},
     onConfirmDecision: (Boolean) -> Unit,
     onEmergencyStop: () -> Unit,
+    onQuickScan: () -> Unit = {},
+    onHighResShare: () -> Unit = {},
+    onCycleOcrMode: () -> Unit = {},
 ) {
-    val accent = if (control.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentRed
+    val accent = if (control.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentSky
+    val maxSteps = control.maxSteps.coerceAtLeast(1)
+    val stepFraction = (control.stepCount.toFloat() / maxSteps.toFloat()).coerceIn(0f, 1f)
+
     Column(
         modifier = Modifier
             .width(placement.expandedCardWidthDp.dp)
             .heightIn(max = placement.maxExpandedHeightDp.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // 顶栏：标题 + 引擎/OCR 状态徽章 + 收起
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -152,7 +170,7 @@ fun ExpandedPhoneControlCard(
                 modifier = Modifier
                     .size(30.dp)
                     .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.22f)),
+                    .background(accent.copy(alpha = 0.20f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -162,31 +180,42 @@ fun ExpandedPhoneControlCard(
                     modifier = Modifier.size(16.dp),
                 )
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
-                        text = if (control.isDemo) "手机操控演示" else "受控操控中",
+                        text = when {
+                            control.isDemo -> "操控台演示"
+                            control.awaitingConfirmation -> "等待高危确认"
+                            else -> "手机操控中"
+                        },
                         color = tokens.textPrimary,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                     )
                     Text(
-                        text = "${control.engineLabel} · ${control.stepCount}/${control.maxSteps}",
+                        text = control.engineLabel,
                         color = accent,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(accent.copy(alpha = 0.16f))
-                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                            .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
                     )
+                    if (control.ocrBadge.isNotBlank() && !control.awaitingConfirmation) {
+                        IslandOcrModePill(
+                            label = control.ocrBadge,
+                            tokens = tokens,
+                            onClick = onCycleOcrMode,
+                        )
+                    }
                 }
                 Text(
-                    text = "目标应用：${control.targetAppLabel.ifBlank { "当前前台" }}",
+                    text = "${control.targetAppLabel.ifBlank { "当前前台" }} · ${control.phase.shortBadge}",
                     color = tokens.textSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -198,13 +227,22 @@ fun ExpandedPhoneControlCard(
             }
         }
 
-        // 中间摘要与双活通话副控区放在可滚动容器内，确保横屏/小屏与大字体下底部「确认/急停」按钮永不被裁切。
+        // 细步数进度条（将原来的 */20 胶囊文字优雅收进展开台）
+        PhoneControlStepProgressBar(
+            stepCount = control.stepCount,
+            maxSteps = maxSteps,
+            fraction = stepFraction,
+            accent = accent,
+            tokens = tokens,
+        )
+
+        // 中部可滚动区：主状态摘要 + 最近微时间线 + 双活通话条
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -213,7 +251,7 @@ fun ExpandedPhoneControlCard(
                     .background(tokens.innerSurface)
                     .padding(horizontal = 11.dp, vertical = 8.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (control.awaitingConfirmation && control.confirmationRiskLabel.isNotBlank()) {
                         Text(
                             text = "⚠ ${control.confirmationRiskLabel}",
@@ -251,7 +289,13 @@ fun ExpandedPhoneControlCard(
                 }
             }
 
-            // 通话 + 操控双活副控条：无需退出操控即可看到 Muse 实时语音字幕并一键静音/回全屏/挂断。
+            if (!control.awaitingConfirmation && control.recentSteps.isNotEmpty()) {
+                PhoneControlMicroTimeline(
+                    entries = control.recentSteps,
+                    tokens = tokens,
+                )
+            }
+
             if (hasBackgroundCall) {
                 Row(
                     modifier = Modifier
@@ -330,6 +374,13 @@ fun ExpandedPhoneControlCard(
                 )
             }
         } else {
+            // 用户主动协同排：一键帮扫（OCR 秒发） + 高清递图（2 MiB 清晰通道）
+            PhoneControlUserAssistRow(
+                busy = control.quickScanBusy,
+                tokens = tokens,
+                onQuickScan = onQuickScan,
+                onHighResShare = onHighResShare,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -344,14 +395,231 @@ fun ExpandedPhoneControlCard(
                 )
                 IslandActionButton(
                     label = "一键急停",
-                    background = LiquidColors.AccentRed,
+                    background = LiquidColors.AccentRed.copy(alpha = 0.88f),
                     contentColor = Color.White,
                     icon = Icons.Rounded.Stop,
                     onClick = onEmergencyStop,
-                    modifier = Modifier.weight(1.25f),
+                    modifier = Modifier.weight(1.15f),
                 )
             }
         }
+    }
+}
+
+/**
+ * 供待命态操控卡片复用的便携控制台区块（实现待命态与执行态无缝视觉统一）。
+ */
+@Composable
+fun PhoneControlStandbyConsolePanel(
+    engineLabel: String,
+    ocrBadge: String,
+    stepCount: Int,
+    maxSteps: Int,
+    recentSteps: List<PhoneControlTimelineEntry>,
+    quickScanBusy: Boolean,
+    tokens: IslandSkinTokens,
+    onQuickScan: () -> Unit,
+    onHighResShare: () -> Unit,
+    onCycleOcrMode: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(tokens.innerSurface)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = engineLabel.ifBlank { "操控待命" },
+                    color = LiquidColors.AccentSky,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(LiquidColors.AccentSky.copy(alpha = 0.16f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                if (ocrBadge.isNotBlank()) {
+                    IslandOcrModePill(
+                        label = ocrBadge,
+                        tokens = tokens,
+                        onClick = onCycleOcrMode,
+                    )
+                }
+            }
+            Text(
+                text = "本轮 $stepCount/$maxSteps 步",
+                color = tokens.textSecondary,
+                fontSize = 10.5.sp,
+            )
+        }
+
+        if (recentSteps.isNotEmpty()) {
+            PhoneControlMicroTimeline(
+                entries = recentSteps,
+                tokens = tokens,
+            )
+        }
+
+        PhoneControlUserAssistRow(
+            busy = quickScanBusy,
+            tokens = tokens,
+            onQuickScan = onQuickScan,
+            onHighResShare = onHighResShare,
+        )
+    }
+}
+
+@Composable
+private fun IslandOcrModePill(
+    label: String,
+    tokens: IslandSkinTokens,
+    onClick: () -> Unit,
+) {
+    val active = !label.contains("关") && !label.contains("未")
+    val tint = if (active) LiquidColors.AccentEmerald else tokens.textSecondary
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(tint.copy(alpha = if (active) 0.16f else 0.12f))
+            .border(0.75.dp, tint.copy(alpha = 0.45f), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.5.dp, vertical = 1.5.dp),
+    ) {
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PhoneControlStepProgressBar(
+    stepCount: Int,
+    maxSteps: Int,
+    fraction: Float,
+    accent: Color,
+    tokens: IslandSkinTokens,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "本轮安全步数",
+                color = tokens.textSecondary,
+                fontSize = 10.sp,
+            )
+            Text(
+                text = "$stepCount / $maxSteps",
+                color = tokens.textPrimary.copy(alpha = 0.85f),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.5.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White.copy(alpha = 0.12f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction.coerceAtLeast(if (stepCount > 0) 0.05f else 0f))
+                    .height(3.5.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(accent),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PhoneControlMicroTimeline(
+    entries: List<PhoneControlTimelineEntry>,
+    tokens: IslandSkinTokens,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(3.5.dp),
+    ) {
+        entries.takeLast(3).forEach { item ->
+            val (symbol, tint) = when {
+                item.failed -> "✕" to LiquidColors.AccentRed
+                item.completed -> "✓" to LiquidColors.AccentEmerald
+                else -> "●" to LiquidColors.AccentSky
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = symbol,
+                    color = tint,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = item.label,
+                    color = if (item.completed) tokens.textSecondary else tokens.textPrimary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneControlUserAssistRow(
+    busy: Boolean,
+    tokens: IslandSkinTokens,
+    onQuickScan: () -> Unit,
+    onHighResShare: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        IslandActionButton(
+            label = if (busy) "帮扫中…" else "一键帮扫",
+            background = LiquidColors.AccentSky.copy(alpha = if (busy) 0.45f else 0.90f),
+            contentColor = Color(0xFF04131E),
+            icon = Icons.Rounded.CenterFocusWeak,
+            onClick = { if (!busy) onQuickScan() },
+            modifier = Modifier.weight(1.1f),
+        )
+        IslandActionButton(
+            label = "高清递图",
+            background = tokens.secondaryButtonBg,
+            contentColor = tokens.textPrimary,
+            icon = Icons.Rounded.Image,
+            onClick = { if (!busy) onHighResShare() },
+            modifier = Modifier.weight(0.95f),
+        )
     }
 }
 

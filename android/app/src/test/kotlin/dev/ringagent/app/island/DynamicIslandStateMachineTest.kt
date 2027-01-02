@@ -2,6 +2,8 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app.island
 
+import dev.ringagent.app.control.PhoneControlActionPhase
+import dev.ringagent.app.control.PhoneControlTimelineEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -382,5 +384,65 @@ class DynamicIslandStateMachineTest {
         assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
         sm.onAutoHideTimeout(IslandAutoHideDirective.Target.ALERT)
         assertTrue(sm.snapshot.primary is DynamicIslandState.CallActive)
+    }
+
+    @Test
+    fun phoneControlActionSeqPreventsStaleOverwriteAndGuardedClearPreservesNewAction() {
+        val sm = DynamicIslandStateMachine(nowMs = { 70_000L })
+        sm.setPhoneControlQuickState(
+            riskAccepted = true,
+            masterEnabled = true,
+            emergencyStopped = false,
+            engineLabel = "Root",
+            ocrBadge = "OCR 智能",
+        )
+
+        // 先进入第 5 号点击动作
+        sm.updatePhoneControl(
+            engineLabel = "Root",
+            targetAppLabel = "示例应用",
+            actionSummary = "正在点击「发现」",
+            stepCount = 2,
+            maxSteps = 20,
+            actionSeq = 5L,
+            phase = PhoneControlActionPhase.TAPPING,
+            recentSteps = listOf(
+                PhoneControlTimelineEntry(5L, "正在点击「发现」", PhoneControlActionPhase.TAPPING, completed = false),
+            ),
+        )
+        val active5 = sm.snapshot.primary as DynamicIslandState.PhoneControlActive
+        assertEquals(5L, active5.actionSeq)
+        assertEquals(PhoneControlActionPhase.TAPPING, active5.phase)
+
+        // 迟到的第 4 号旧读屏回调必须被直接丢弃，绝不能把「点击」覆盖回「读屏」
+        sm.updatePhoneControl(
+            engineLabel = "Root",
+            targetAppLabel = "示例应用",
+            actionSummary = "已读取 12 个元素",
+            stepCount = 1,
+            maxSteps = 20,
+            actionSeq = 4L,
+            phase = PhoneControlActionPhase.READING,
+        )
+        val still5 = sm.snapshot.primary as DynamicIslandState.PhoneControlActive
+        assertEquals(5L, still5.actionSeq)
+        assertEquals(PhoneControlActionPhase.TAPPING, still5.phase)
+        assertEquals("正在点击「发现」", still5.actionSummary)
+
+        // 旧动作 4 的延迟退场定时器绝不能清掉当前动作 5
+        sm.clearPhoneControlIfSeqMatches(expectedSeq = 4L)
+        assertTrue(sm.snapshot.primary is DynamicIslandState.PhoneControlActive)
+
+        // 匹配当前动作 5 才平滑回落至待命控制台，并保留最近时间线与 OCR 药丸
+        sm.clearPhoneControlIfSeqMatches(expectedSeq = 5L)
+        val standby = sm.snapshot.primary as DynamicIslandState.Standby
+        assertEquals("OCR 智能", standby.phoneControlOcrBadge)
+        assertEquals(1, standby.phoneControlRecentSteps.size)
+
+        // 截屏隐身标志透传至快照
+        sm.setCaptureSuppressed(true)
+        assertTrue(sm.snapshot.captureSuppressed)
+        sm.setCaptureSuppressed(false)
+        assertFalse(sm.snapshot.captureSuppressed)
     }
 }

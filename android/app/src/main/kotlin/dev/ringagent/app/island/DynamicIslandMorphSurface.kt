@@ -86,6 +86,9 @@ fun DynamicIslandMorphSurface(
     onPhoneControlConfirm: (Boolean) -> Unit = {},
     onTogglePhoneControlMaster: () -> Unit = {},
     onOpenPhoneControlSettings: () -> Unit = {},
+    onPhoneControlQuickScan: () -> Unit = {},
+    onPhoneControlHighResShare: () -> Unit = {},
+    onCyclePhoneControlOcrMode: () -> Unit = {},
 ) {
     val state = snapshot.primary
     val haptics = LocalHapticFeedback.current
@@ -94,7 +97,7 @@ fun DynamicIslandMorphSurface(
     var mounted by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { mounted = true }
 
-    val visible = mounted && state !is DynamicIslandState.Hidden && !shadeOccluding
+    val visible = mounted && state !is DynamicIslandState.Hidden && !shadeOccluding && !snapshot.captureSuppressed
     val compactWidth = resolveCompactWidthDp(state, placement)
     val expandedWidth = placement.expandedCardWidthDp
     val targetWidth = if (animationExpanded) expandedWidth else compactWidth
@@ -318,6 +321,9 @@ fun DynamicIslandMorphSurface(
                                     onOpenChat = onOpenAppChat,
                                     onTogglePhoneControl = onTogglePhoneControlMaster,
                                     onOpenPhoneControlSettings = onOpenPhoneControlSettings,
+                                    onPhoneControlQuickScan = onPhoneControlQuickScan,
+                                    onPhoneControlHighResShare = onPhoneControlHighResShare,
+                                    onCyclePhoneControlOcrMode = onCyclePhoneControlOcrMode,
                                 )
                             } else {
                                 CompactStandbyPill(
@@ -388,6 +394,9 @@ fun DynamicIslandMorphSurface(
                                     onHangup = onHangup,
                                     onConfirmDecision = onPhoneControlConfirm,
                                     onEmergencyStop = onPhoneControlEmergencyStop,
+                                    onQuickScan = onPhoneControlQuickScan,
+                                    onHighResShare = onPhoneControlHighResShare,
+                                    onCycleOcrMode = onCyclePhoneControlOcrMode,
                                 )
                             } else {
                                 CompactPhoneControlPill(
@@ -490,7 +499,7 @@ private fun resolveCompactWidthDp(
         is DynamicIslandState.Standby -> 96f
         is DynamicIslandState.Thinking -> 132f
         is DynamicIslandState.CallActive -> 138f
-        is DynamicIslandState.PhoneControlActive -> 166f
+        is DynamicIslandState.PhoneControlActive -> 140f
         is DynamicIslandState.FileHub -> 144f
         is DynamicIslandState.Alert -> 144f
         is DynamicIslandState.Hidden -> 96f
@@ -501,10 +510,15 @@ private fun resolveCompactWidthDp(
 
 private fun resolveStateAccent(state: DynamicIslandState): Color = when (state) {
     is DynamicIslandState.CallActive -> if (state.isMuted) LiquidColors.AccentAmber else LiquidColors.AccentEmerald
-    is DynamicIslandState.PhoneControlActive -> if (state.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentRed
+    is DynamicIslandState.PhoneControlActive -> if (state.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentSky
     is DynamicIslandState.FileHub -> fileStatusAccent(state.primaryStatus)
     is DynamicIslandState.Alert -> Color(state.accentHex)
     is DynamicIslandState.Thinking -> Color(0xFF8B7BFF)
-    is DynamicIslandState.Standby -> if (state.online) LiquidColors.AccentEmerald else LiquidColors.AccentAmber
+    is DynamicIslandState.Standby -> when {
+        state.phoneControlEmergencyStopped && state.phoneControlEnabled -> LiquidColors.AccentRed
+        state.phoneControlEnabled && state.online -> LiquidColors.AccentSky
+        state.online -> LiquidColors.AccentEmerald
+        else -> LiquidColors.AccentAmber
+    }
     is DynamicIslandState.Hidden -> LiquidColors.AccentBlue
 }

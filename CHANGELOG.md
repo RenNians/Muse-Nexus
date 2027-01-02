@@ -2,6 +2,44 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.8.2-beta] - 2027-01-03
+
+面向半残无障碍应用与纯视觉/自绘界面的受控操控体验跃迁版本：新增手机端侧离线中文 OCR 补盲（PP-OCRv5 Mobile 按需下载 + 三道保险空间盲区融合）、自适应满血清晰度截图（<=68 KiB 安全顶格 + 空树自动坐标网格 + 语义半屏放大）、纯 64 位（`arm64-v8a`）打包，并全面焕新操控模式灵动岛（告别无脑全红与 `*/20`、引入动作版本号防串台与 1.5s/2.5s 紧致退场、新增「一键帮扫」与「高清递图」）。沿用同一升级签名，可直接覆盖安装并保留全部数据。
+
+### 新增 / Added
+
+- **手机端侧离线中文 OCR 补盲（PP-OCRv5 Mobile · ONNX Runtime ARM64 原生加速，App 内按需下载）**：
+  - 安装包不预置权重，在「设置 → 实验性手机操控」新增离线 OCR 管理卡片，支持一键下载 RapidOCR 官方 `v3.10.0` PP-OCRv5 Mobile ONNX 双模型（共约 20.5 MB，ModelScope 国内高速主源 + HuggingFace 镜像自动回退、强制字节数与 SHA-256 校验、随时取消与一键删除）；
+  - 文本检测后处理（DBNet BFS 连通域 + 自适应行高阅读序排序）与 PP-OCRv5 内嵌 18,383 字 CTC 解码全部采用纯 Kotlin 零 OpenCV 依赖实现，空闲 120 秒自动卸载会话回收内存；
+  - **三道保险空间盲区检测 + 原生/OCR 坐标去重融合**：除全屏可读字过少外，专门识别“顶栏底栏有原生控件但中间 10%–90% 主内容区缺字”与“占屏 >= 35% 无字大容器”的半残无障碍页面，仅把原生漏检文字按坐标去重融合为标准 `ref` 编号（标注 `src="ocr"`）并补入 `visible_text_summary`，同步继承密码框重叠与验证码敏感词强制脱敏及 `FLAG_SECURE` 硬拦截；
+  - `nexus.ui_inspect` 新增可选参数 `ocr="auto" | "force" | "off"`，写动作附带的 `after_ui` 同步享受自动补盲，应用白名单内每个已放行应用均支持单独一键固定「总是 OCR 补盲」。
+- **工具内截图满血清晰度、自动坐标标尺网格与语义半屏放大（`nexus.ui_screenshot`）**：
+  - 取消默认 `440px / 36 KiB` 过度压缩：无障碍控件稀疏（`< 8` 项）或局部裁剪时自动拉满至官方 SDK 96 KiB 工具上限内的安全顶格（宽 `720px`、`<= 68 KiB`）；
+  - 当页面未能画出任何 SoM 编号框时自动叠加柔和的 `0.1–0.9` 全局归一化坐标网格（裁剪区同样精确标示整屏坐标）；
+  - 新增 `region` 语义分区预设（`full` / `top` / `middle` / `bottom` / `top_half` / `bottom_half`，相邻分区留有防裁断重叠带）与 `grid_overlay` 显式开关。
+- **操控模式灵动岛全面焕新 + 严格防串台 +「一键帮扫 / 高清递图」**：
+  - 统一待命与执行视觉：常态切换为柔和青蓝微光，仅高危确认亮琥珀橙、真正急停/异常才亮红；紧凑胶囊不再暴露生硬的步数分式，直接显示清晰动作阶段短词（`读屏` / `扫屏` / `点击` / `滑动` / `输入` / `连招`），步数收进展开台细进度条；
+  - 引入单调递增动作序号 `actionSeq` 防状态串台：新动作抢占立即取消旧退场倒计时并丢弃过期回调，写动作后置 `after_ui` 不再误将界面刷回「读取」；退场节奏收敛为只读 1.5 秒、写入 2.5 秒平滑回落待命控制台；
+  - 展开便携控制台新增引擎徽章、可点切的 OCR 状态药丸、最近 3 步动作微时间线，以及两颗协同快捷键：**「一键帮扫」**（自动藏岛 65ms 防自拍 → 本地无障碍+OCR 融合 → 秒发结构化文字清单给云端 Muse）与**「高清递图」**（经官方 2 MB 聊天图片通道递送 1080p 清晰图，合法突破 96 KiB 工具帧上限；两者均严格过白名单、黑名单、锁屏与 `FLAG_SECURE` 隐私防线）。
+
+### 变更 / Changed
+
+- **纯 64 位原生打包（`arm64-v8a`）**：移除不再主流的 32 位 `armeabi-v7a` 与模拟器原生库，同时接入微软开源 `onnxruntime-android:1.32.0`（MIT 许可）并更新 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### 验证 / Verification
+
+- 仓库开源门禁（`python scripts/check_repository.py --tag v0.8.2-beta`）、第三方离线模型校验（`python scripts/fetch_third_party_assets.py --check`）、`:app:lintDebug` 与 `:app:assembleRelease` 全部通过（0 编译错误，0 Lint 错误）。
+- 全量 JVM 单元测试扩充至 **45 个测试类 / 288 项用例**全部通过，覆盖三道保险半残页空间盲区检测、原生/OCR 去重融合与密码/验证码强制脱敏、DBNet BFS 与 PP-OCRv5 CTC 解码、自适应清晰度/语义分区/坐标网格策略、一键帮扫脱敏摘要、灵动岛 `actionSeq` 防串台及 24 项工具四处一致性。
+- 已对 ModelScope `v3.10.0` 真实 PP-OCRv5 ONNX 模型完成字节数、SHA-256 与中文合成界面图端到端识别核验；真机内按需下载速度、移动端 CPU 推理耗时、社交/自绘应用实操与灵动岛藏岛手感待安装本预发布包后在真机实测复核。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.8.2-beta (public pre-release)
+
+Major phone-control clarity, offline OCR fallback, and Dynamic Island console upgrade for accessibility-unfriendly and partial-accessibility apps. Added: (1) On-device offline Chinese/English OCR fallback powered by PP-OCRv5 Mobile ONNX (RapidOCR `v3.10.0`, ~20.5 MB) downloaded on demand inside settings with ModelScope primary + HuggingFace fallback mirrors, mandatory byte-length and SHA-256 verification, zero-OpenCV pure-Kotlin DBNet BFS + CTC decoding, 120s idle session unload, 3-insurance spatial blind-spot detection (sparse total text, empty 10%–90% main content zone, or >=35% empty container), native/OCR coordinate deduplication with password/OTP redaction and `FLAG_SECURE` enforcement, `nexus.ui_inspect(ocr=auto|force|off)`, and per-app whitelist forced-OCR toggles; (2) Adaptive HD screenshots for `nexus.ui_screenshot` scaling up to 720px / <=68 KiB (within the official SDK 96 KiB tool-response cap) whenever UI trees are sparse or cropped, automatic 0.1–0.9 normalized coordinate grid overlay when SoM boxes are empty, and semantic `region` presets (`full`/`top`/`middle`/`bottom`/`top_half`/`bottom_half`); (3) Redesigned unified Phone Control Dynamic Island with calm sky-blue active styling, monotonic `actionSeq` anti-stale state protection, crisp 1.5s read / 2.5s write auto-dismiss, recent 3-step micro-timeline, inline OCR mode pill, and user-initiated "One-Tap Quick Scan" and "HD Image Share" (auto-hiding the island during capture and routing 1080p HD screenshots through the official 2 MiB chat image channel under full whitelist/blacklist/`FLAG_SECURE` enforcement). Switched native packaging to `arm64-v8a` only with `onnxruntime-android:1.32.0` (MIT). Verified with 45 test classes / 288 JVM unit tests, lint, release build, and repository gates; reuses the existing upgrade signing chain.
+
 ## [0.8.1-beta] - 2027-01-03
 
 基于 `v0.8.0-beta` 真机实测反馈的快速根因热修与受控操控整链路提速版本：彻底解决自定义中英混写唤醒词连发误触、Root 截屏缓存权限拒绝、社交类深层应用控件树为空三大问题，并新增受控连续动作打包（`nexus.ui_sequence`）、可见文字摘要（`visible_text_summary`）与局部裁剪/轻量截屏。沿用同一升级签名，可直接覆盖安装并保留全部数据。

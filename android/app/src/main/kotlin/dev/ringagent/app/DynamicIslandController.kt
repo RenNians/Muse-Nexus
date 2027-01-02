@@ -2,6 +2,8 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app
 
+import dev.ringagent.app.control.PhoneControlActionPhase
+import dev.ringagent.app.control.PhoneControlTimelineEntry
 import dev.ringagent.app.island.DynamicIslandState
 import dev.ringagent.app.island.DynamicIslandStateMachine
 import dev.ringagent.app.island.IslandAlertKind
@@ -56,12 +58,24 @@ object DynamicIslandController {
         riskAccepted: Boolean,
         masterEnabled: Boolean,
         emergencyStopped: Boolean = false,
+        engineLabel: String? = null,
+        ocrBadge: String? = null,
     ) = mutate {
         machine.setPhoneControlQuickState(
             riskAccepted = riskAccepted,
             masterEnabled = masterEnabled,
             emergencyStopped = emergencyStopped,
+            engineLabel = engineLabel,
+            ocrBadge = ocrBadge,
         )
+    }
+
+    fun setPhoneControlQuickScanBusy(busy: Boolean) = mutate {
+        machine.setPhoneControlQuickScanBusy(busy)
+    }
+
+    fun setCaptureSuppressed(suppressed: Boolean) = mutate {
+        machine.setCaptureSuppressed(suppressed)
     }
 
     fun setUserInteracting(interacting: Boolean) {
@@ -144,6 +158,9 @@ object DynamicIslandController {
         actionSummary: String,
         stepCount: Int,
         maxSteps: Int,
+        actionSeq: Long = 0L,
+        phase: PhoneControlActionPhase = PhoneControlActionPhase.READING,
+        recentSteps: List<PhoneControlTimelineEntry>? = null,
         awaitingConfirmation: Boolean = false,
         confirmationRiskLabel: String = "",
         confirmationReason: String = "",
@@ -154,6 +171,9 @@ object DynamicIslandController {
             actionSummary = actionSummary,
             stepCount = stepCount,
             maxSteps = maxSteps,
+            actionSeq = actionSeq,
+            phase = phase,
+            recentSteps = recentSteps,
             awaitingConfirmation = awaitingConfirmation,
             confirmationRiskLabel = confirmationRiskLabel,
             confirmationReason = confirmationReason,
@@ -164,6 +184,14 @@ object DynamicIslandController {
         machine.clearPhoneControl()
     }
 
+    fun clearPhoneControlIfSeqMatches(expectedSeq: Long) = mutate {
+        machine.clearPhoneControlIfSeqMatches(expectedSeq)
+    }
+
+    fun clearPhoneControlTimeline() = mutate {
+        machine.clearPhoneControlTimeline()
+    }
+
     fun showDemoPhoneControl(awaitingConfirmation: Boolean = true) = mutate {
         machine.showDemo(
             DynamicIslandState.PhoneControlActive(
@@ -172,6 +200,14 @@ object DynamicIslandController {
                 actionSummary = if (awaitingConfirmation) "点击「确认付款」" else "正在点击「搜索」",
                 stepCount = 3,
                 maxSteps = 20,
+                actionSeq = 999L,
+                phase = if (awaitingConfirmation) PhoneControlActionPhase.CONFIRMING else PhoneControlActionPhase.TAPPING,
+                ocrBadge = "OCR 智能",
+                recentSteps = listOf(
+                    PhoneControlTimelineEntry(1L, "已读取 26 项元素", PhoneControlActionPhase.READING, completed = true),
+                    PhoneControlTimelineEntry(2L, "已点击「订单列表」", PhoneControlActionPhase.TAPPING, completed = true),
+                    PhoneControlTimelineEntry(3L, if (awaitingConfirmation) "等待确认「确认付款」" else "正在点击「搜索」", PhoneControlActionPhase.TAPPING, completed = false),
+                ),
                 awaitingConfirmation = awaitingConfirmation,
                 confirmationRiskLabel = if (awaitingConfirmation) "资金/高危确认" else "",
                 confirmationReason = if (awaitingConfirmation) "命中高危关键词「付款」，需要你手动点头才会继续执行。" else "",

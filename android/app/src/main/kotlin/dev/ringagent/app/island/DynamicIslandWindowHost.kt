@@ -13,6 +13,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -86,6 +87,9 @@ class DynamicIslandWindowHost(
     private val onPhoneControlConfirm: (Boolean) -> Unit = {},
     private val onTogglePhoneControlMaster: () -> Unit = {},
     private val onOpenPhoneControlSettings: () -> Unit = {},
+    private val onPhoneControlQuickScan: () -> Unit = {},
+    private val onPhoneControlHighResShare: () -> Unit = {},
+    private val onCyclePhoneControlOcrMode: () -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -139,6 +143,7 @@ class DynamicIslandWindowHost(
         stateJob = scope.launch {
             // 使用 collectLatest，防止短暂闪过 Hidden 时 170ms 延迟阻塞紧随到达的活跃状态。
             DynamicIslandController.snapshot.collectLatest { snap ->
+                overlayView?.visibility = if (snap.captureSuppressed) View.INVISIBLE else View.VISIBLE
                 val primary = snap.primary
                 if (primary is DynamicIslandState.Hidden) {
                     contentExpanded.value = false
@@ -476,6 +481,28 @@ class DynamicIslandWindowHost(
                             onOpenPhoneControlSettings = {
                                 DynamicIslandController.collapseCurrent()
                                 onOpenPhoneControlSettings()
+                            },
+                            onPhoneControlQuickScan = {
+                                val pc = snapshot.primary as? DynamicIslandState.PhoneControlActive
+                                if (pc?.isDemo == true) {
+                                    DynamicIslandController.dismissTransient()
+                                } else {
+                                    onPhoneControlQuickScan()
+                                }
+                            },
+                            onPhoneControlHighResShare = {
+                                val pc = snapshot.primary as? DynamicIslandState.PhoneControlActive
+                                if (pc?.isDemo == true) {
+                                    DynamicIslandController.dismissTransient()
+                                } else {
+                                    onPhoneControlHighResShare()
+                                }
+                            },
+                            onCyclePhoneControlOcrMode = {
+                                val pc = snapshot.primary as? DynamicIslandState.PhoneControlActive
+                                if (pc?.isDemo != true) {
+                                    onCyclePhoneControlOcrMode()
+                                }
                             },
                         )
                     }

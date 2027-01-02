@@ -211,6 +211,15 @@ class NexusForegroundService : Service() {
             onOpenPhoneControlSettings = {
                 openPhoneControlSettingsPage()
             },
+            onPhoneControlQuickScan = {
+                triggerIslandQuickScan(includeHighResImage = false)
+            },
+            onPhoneControlHighResShare = {
+                triggerIslandQuickScan(includeHighResImage = true)
+            },
+            onCyclePhoneControlOcrMode = {
+                cyclePhoneControlOcrModeFromIsland()
+            },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
             fileTransferManager.handleIncomingOffer(req)
@@ -366,19 +375,45 @@ class NexusForegroundService : Service() {
                 DynamicIslandController.onCloudTurnStateChanged(turn)
             }
         }
-        // 同步 6B 总开关与急停态至灵动岛：开启总开关后自动复用 Standby 胶囊常驻待命。
+        // 同步 6B 总开关、急停态、引擎与离线 OCR 状态至灵动岛：开启总开关后自动复用 Standby 胶囊常驻待命。
+        dev.ringagent.app.control.ocr.OcrModelManager.refreshStatus(this)
         serviceScope.launch {
             val pcCoord = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this@NexusForegroundService)
             kotlinx.coroutines.flow.combine(
                 dev.ringagent.app.control.PhoneControlStore.config,
                 pcCoord.liveState,
-            ) { cfg, live ->
-                Triple(cfg.riskAccepted, cfg.masterEnabled, live.emergencyStopped)
-            }.collect { (riskAccepted, masterEnabled, emergencyStopped) ->
+                dev.ringagent.app.control.ocr.OcrModelManager.state,
+            ) { cfg, live, ocrState ->
+                val engineLabel = live.engineKind?.shortLabel ?: when (cfg.engineMode) {
+                    dev.ringagent.app.control.PhoneControlEngineMode.AUTO -> "自动引擎"
+                    dev.ringagent.app.control.PhoneControlEngineMode.ACCESSIBILITY_ONLY -> "无障碍"
+                    dev.ringagent.app.control.PhoneControlEngineMode.SHIZUKU_ONLY -> "ADB·Shizuku"
+                    dev.ringagent.app.control.PhoneControlEngineMode.ROOT_ONLY -> "Root"
+                }
+                val ocrBadge = when (ocrState) {
+                    is dev.ringagent.app.control.ocr.OcrModelUiState.Downloading -> "OCR 下载中"
+                    is dev.ringagent.app.control.ocr.OcrModelUiState.Verifying -> "OCR 校验中"
+                    is dev.ringagent.app.control.ocr.OcrModelUiState.Ready -> when (cfg.ocrMode) {
+                        dev.ringagent.app.control.PhoneControlOcrMode.AUTO -> "OCR 智能"
+                        dev.ringagent.app.control.PhoneControlOcrMode.ALWAYS -> "OCR 强扫"
+                        dev.ringagent.app.control.PhoneControlOcrMode.OFF -> "OCR 关"
+                    }
+                    else -> "OCR 未下"
+                }
+                QuadPhoneControlIslandMeta(
+                    riskAccepted = cfg.riskAccepted,
+                    masterEnabled = cfg.masterEnabled,
+                    emergencyStopped = live.emergencyStopped,
+                    engineLabel = engineLabel,
+                    ocrBadge = ocrBadge,
+                )
+            }.collect { meta ->
                 DynamicIslandController.updatePhoneControlQuickState(
-                    riskAccepted = riskAccepted,
-                    masterEnabled = masterEnabled,
-                    emergencyStopped = emergencyStopped,
+                    riskAccepted = meta.riskAccepted,
+                    masterEnabled = meta.masterEnabled,
+                    emergencyStopped = meta.emergencyStopped,
+                    engineLabel = meta.engineLabel,
+                    ocrBadge = meta.ocrBadge,
                 )
                 dynamicIslandOverlay?.refreshAttachmentIfNeeded()
             }
@@ -542,6 +577,88 @@ class NexusForegroundService : Service() {
             startExpanded = enabledControlCount == 0 || cfg.allowedPackages.isEmpty(),
             durationMs = if (enabledControlCount == 0 || cfg.allowedPackages.isEmpty()) 4_000L else 2_800L,
         )
+    }
+
+    /** 灵动岛「一键帮扫 / 高清递图」：先收起岛、严格走白名单与 FLAG_SECURE 门禁，再把结果递给云端 Muse。 */
+    private fun triggerIslandQuickScan(includeHighResImage: Boolean) {
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        if (km?.isKeyguardLocked == true) {
+            DynamicIslandController.collapseCurrent()
+            DynamicIslandController.showAlert(
+                title = "请先解锁手机",
+                message = "锁屏状态下禁止执行一键帮扫或高清递图。",
+                kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                accentHex = 0xFFF59E0BL,
+                actionLabel = null,
+                sourceLabel = "安全保护",
+                startExpanded = false,
+                durationMs = 2_400L,
+            )
+            return
+        }
+        DynamicIslandController.collapseCurrent()
+        serviceScope.launch {
+            val coord = dev.ringagent.app.control.PhoneControlCoordinator.getInstance(this@NexusForegroundService)
+            val res = coord.executeUserQuickScan(
+                includeHighResImage = includeHighResImage,
+                sendTextToMuse = { text -> museController.sendTextChatNonBlocking(text) },
+                sendImageToMuse = { bytes, mime, name, caption ->
+                    museController.sendImageChatNonBlocking(bytes, mime, name, caption)
+                },
+            )
+            res.fold(
+                onSuccess = { msg ->
+                    DynamicIslandController.showAlert(
+                        title = if (includeHighResImage) "高清图已递给 Muse" else "一键帮扫完成",
+                        message = msg,
+                        kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                        accentHex = 0xFF38BDF8L,
+                        actionLabel = null,
+                        sourceLabel = "手机操控",
+                        startExpanded = false,
+                        durationMs = 2_200L,
+                    )
+                },
+                onFailure = { err ->
+                    DynamicIslandController.showAlert(
+                        title = if (includeHighResImage) "高清递图未执行" else "一键帮扫未执行",
+                        message = err.message ?: "请检查白名单、隐私页限制或网络连接。",
+                        kind = dev.ringagent.app.island.IslandAlertKind.ERROR,
+                        accentHex = 0xFFF59E0BL,
+                        actionLabel = null,
+                        sourceLabel = "手机操控",
+                        startExpanded = true,
+                        durationMs = 3_200L,
+                    )
+                },
+            )
+        }
+    }
+
+    /** 在灵动岛操控台内一键循环切换离线 OCR 补盲模式；未下载模型时引导前往 6B 设置页下载。 */
+    private fun cyclePhoneControlOcrModeFromIsland() {
+        if (!dev.ringagent.app.control.ocr.OcrModelManager.isModelReady(this)) {
+            DynamicIslandController.collapseCurrent()
+            openPhoneControlSettingsPage()
+            DynamicIslandController.showAlert(
+                title = "尚未下载离线 OCR 模型",
+                message = "请在 6B 设置页点击一键下载 PP-OCRv5（约 20.5 MB）即可启用。",
+                kind = dev.ringagent.app.island.IslandAlertKind.INFO,
+                accentHex = 0xFF38BDF8L,
+                actionLabel = null,
+                sourceLabel = "离线 OCR",
+                startExpanded = true,
+                durationMs = 3_200L,
+            )
+            return
+        }
+        val cur = dev.ringagent.app.control.PhoneControlStore.currentConfig(this).ocrMode
+        val next = when (cur) {
+            dev.ringagent.app.control.PhoneControlOcrMode.AUTO -> dev.ringagent.app.control.PhoneControlOcrMode.ALWAYS
+            dev.ringagent.app.control.PhoneControlOcrMode.ALWAYS -> dev.ringagent.app.control.PhoneControlOcrMode.OFF
+            dev.ringagent.app.control.PhoneControlOcrMode.OFF -> dev.ringagent.app.control.PhoneControlOcrMode.AUTO
+        }
+        dev.ringagent.app.control.PhoneControlStore.setOcrMode(this, next)
     }
 
     private fun openPhoneControlSettingsPage() {
@@ -1232,6 +1349,14 @@ class NexusForegroundService : Service() {
         )
         manager.createNotificationChannel(channel)
     }
+
+    private data class QuadPhoneControlIslandMeta(
+        val riskAccepted: Boolean,
+        val masterEnabled: Boolean,
+        val emergencyStopped: Boolean,
+        val engineLabel: String,
+        val ocrBadge: String,
+    )
 
     companion object {
         private const val TAG = "NexusService"

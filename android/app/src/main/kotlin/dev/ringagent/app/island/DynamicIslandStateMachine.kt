@@ -2,6 +2,9 @@
 // Copyright (C) 2027 RenNian <yuniananmax@Gmail.com>
 package dev.ringagent.app.island
 
+import dev.ringagent.app.control.PhoneControlActionPhase
+import dev.ringagent.app.control.PhoneControlTimelineEntry
+
 /**
  * 灵动岛纯领域状态机（零 Android 依赖、确定性时钟注入，供 JVM 单元测试全覆盖）。
  *
@@ -24,6 +27,13 @@ class DynamicIslandStateMachine(
     private var phoneControlRiskAccepted: Boolean = false
     private var phoneControlMasterEnabled: Boolean = false
     private var phoneControlEmergencyStopped: Boolean = false
+    private var phoneControlEngineLabel: String = ""
+    private var phoneControlOcrBadge: String = ""
+    private var phoneControlLastStepCount: Int = 0
+    private var phoneControlLastMaxSteps: Int = 20
+    private var phoneControlRecentSteps: List<PhoneControlTimelineEntry> = emptyList()
+    private var phoneControlQuickScanBusy: Boolean = false
+    private var captureSuppressed: Boolean = false
     private var latestReplySnippet: String = ""
 
     private var activeCall: DynamicIslandState.CallActive? = null
@@ -86,13 +96,32 @@ class DynamicIslandStateMachine(
         riskAccepted: Boolean,
         masterEnabled: Boolean,
         emergencyStopped: Boolean = false,
+        engineLabel: String? = null,
+        ocrBadge: String? = null,
     ): IslandPresentationSnapshot {
         phoneControlRiskAccepted = riskAccepted
         phoneControlMasterEnabled = riskAccepted && masterEnabled
         phoneControlEmergencyStopped = emergencyStopped
+        if (engineLabel != null) phoneControlEngineLabel = engineLabel
+        if (ocrBadge != null) phoneControlOcrBadge = ocrBadge
         if (!persistentIdleEnabled && !phoneControlMasterEnabled) {
             standbyExpanded = false
         }
+        phoneControlState = phoneControlState?.copy(
+            ocrBadge = phoneControlOcrBadge,
+        )
+        return recompute()
+    }
+
+    fun setPhoneControlQuickScanBusy(busy: Boolean): IslandPresentationSnapshot {
+        phoneControlQuickScanBusy = busy
+        phoneControlState = phoneControlState?.copy(quickScanBusy = busy)
+        return recompute()
+    }
+
+    /** 截屏或一键帮扫瞬间短暂隐身悬浮窗，避免灵动岛遮挡或被截进屏幕画面。 */
+    fun setCaptureSuppressed(suppressed: Boolean): IslandPresentationSnapshot {
+        captureSuppressed = suppressed
         return recompute()
     }
 
@@ -192,18 +221,37 @@ class DynamicIslandStateMachine(
         actionSummary: String,
         stepCount: Int,
         maxSteps: Int,
+        actionSeq: Long = 0L,
+        phase: PhoneControlActionPhase = PhoneControlActionPhase.READING,
+        recentSteps: List<PhoneControlTimelineEntry>? = null,
         awaitingConfirmation: Boolean = false,
         confirmationRiskLabel: String = "",
         confirmationReason: String = "",
     ): IslandPresentationSnapshot {
+        // 严格按单调递增序号防状态串台：迟到的旧动作回调绝不允许覆盖新动作。
+        val existing = phoneControlState
+        if (actionSeq > 0L && existing != null && existing.actionSeq > 0L && actionSeq < existing.actionSeq) {
+            return snapshot
+        }
         demoState = null
-        val prevExpanded = phoneControlState?.expanded == true
+        phoneControlEngineLabel = engineLabel
+        phoneControlLastStepCount = stepCount
+        phoneControlLastMaxSteps = maxSteps
+        if (recentSteps != null) {
+            phoneControlRecentSteps = recentSteps.takeLast(3)
+        }
+        val prevExpanded = existing?.expanded ?: standbyExpanded
         phoneControlState = DynamicIslandState.PhoneControlActive(
             engineLabel = engineLabel,
             targetAppLabel = targetAppLabel,
             actionSummary = actionSummary,
             stepCount = stepCount,
             maxSteps = maxSteps,
+            actionSeq = if (actionSeq > 0L) actionSeq else (existing?.actionSeq ?: 0L),
+            phase = if (awaitingConfirmation) PhoneControlActionPhase.CONFIRMING else phase,
+            ocrBadge = phoneControlOcrBadge,
+            recentSteps = phoneControlRecentSteps,
+            quickScanBusy = phoneControlQuickScanBusy,
             awaitingConfirmation = awaitingConfirmation,
             confirmationRiskLabel = confirmationRiskLabel,
             confirmationReason = confirmationReason,
@@ -214,8 +262,30 @@ class DynamicIslandStateMachine(
     }
 
     fun clearPhoneControl(): IslandPresentationSnapshot {
+        val wasExpanded = phoneControlState?.expanded == true && phoneControlState?.awaitingConfirmation != true
         phoneControlState = null
         latestReplySnippet = ""
+        if (phoneControlMasterEnabled && !phoneControlEmergencyStopped) {
+            standbyExpanded = wasExpanded
+        } else {
+            standbyExpanded = false
+        }
+        return recompute()
+    }
+
+    /** 仅当灵动岛当前仍停留在 [expectedSeq] 对应动作时才执行超时退场，防止误清已切入的新动作。 */
+    fun clearPhoneControlIfSeqMatches(expectedSeq: Long): IslandPresentationSnapshot {
+        val cur = phoneControlState ?: return snapshot
+        if (expectedSeq > 0L && cur.actionSeq > 0L && cur.actionSeq != expectedSeq) {
+            return snapshot
+        }
+        return clearPhoneControl()
+    }
+
+    fun clearPhoneControlTimeline(): IslandPresentationSnapshot {
+        phoneControlRecentSteps = emptyList()
+        phoneControlLastStepCount = 0
+        phoneControlState = phoneControlState?.copy(recentSteps = emptyList(), stepCount = 0)
         return recompute()
     }
 
@@ -677,6 +747,12 @@ class DynamicIslandStateMachine(
                 phoneControlReady = phoneControlRiskAccepted,
                 phoneControlEnabled = phoneControlMasterEnabled,
                 phoneControlEmergencyStopped = phoneControlEmergencyStopped,
+                phoneControlEngineLabel = phoneControlEngineLabel,
+                phoneControlOcrBadge = phoneControlOcrBadge,
+                phoneControlStepCount = phoneControlLastStepCount,
+                phoneControlMaxSteps = phoneControlLastMaxSteps,
+                phoneControlRecentSteps = phoneControlRecentSteps,
+                phoneControlQuickScanBusy = phoneControlQuickScanBusy,
             )
             else -> DynamicIslandState.Hidden
         }
@@ -702,6 +778,7 @@ class DynamicIslandStateMachine(
             phoneControlQuickEnabled = phoneControlMasterEnabled,
             phoneControlEmergencyStopped = phoneControlEmergencyStopped,
             latestReplySnippet = latestReplySnippet,
+            captureSuppressed = captureSuppressed,
         )
         return snapshot
     }
