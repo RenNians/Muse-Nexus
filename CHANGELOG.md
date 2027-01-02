@@ -2,6 +2,38 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.8.3-beta] - 2027-01-03
+
+基于 `v0.8.2-beta` 真机实测反馈的操控灵动岛实时响应提速与步数上限灵活化版本：彻底消除写动作落手后灵动岛滞留 1 秒以上不更新的“慢半拍”手感，同时支持单轮步数上限自由切换（20 / 40 / 80 步或直接关闭上限）、新指令自动清零与灵动岛一键清零。沿用同一升级签名，可直接覆盖安装并保留全部数据。
+
+### 新增 / Added
+
+- **单轮连续步数上限可配置、可关闭与智能自动重置**：
+  - 在「设置 → 实验性手机操控」新增「单轮连续步数上限」选择卡片，支持 **20 步（推荐）/ 40 步 / 80 步 / 关闭上限（无步数熔断）** 随时切换，关闭上限后硬黑名单、锁屏阻断、高危资金确认与灵动岛急停依然全程不可绕过；
+  - 步数自动重置更贴合日常操作习惯：用户每次在聊天页发出新文字/语音/图片指令或点击灵动岛「一键帮扫 / 高清递图」时自动清零本轮计数，无动作静置自动清零时间由 5 分钟缩短至 **90 秒**；
+  - 灵动岛展开控制台与 6B 设置页均新增轻量 **「重置 / 清零」** 快捷按钮，关闭上限时自动切换为「已执行 N 步 · 无上限」清晰展示。
+
+### 优化 / Improved
+
+- **灵动岛状态更新全面提速（落手毫秒级翻状态，彻底告别慢半拍）**：
+  - 写动作（点击、滑动、输入、按键与连招）在底层引擎落手成功的毫秒瞬间即立刻将灵动岛状态翻转为「读新页」（`AFTER_UI_READING`），若 `after_ui` 触发本地 PP-OCRv5 补盲再即时切至「扫屏」（`OCR_SCANNING`），不再卡在「点击」干等 1 秒后的页面稳定与 OCR 结束；
+  - 按文字/ID 定位目标的前置查找同步提前点亮「读屏」状态，动作收尾退场时长进一步压缩至 **只读 0.8 秒 / 写入 1.0 秒**；
+  - 缩短灵动岛紧凑胶囊文字切帧动画（55ms / 35ms）并提高弹簧刚度，对齐操控待命态与执行态胶囊宽度（108dp vs 128dp），显著减少连续操控期间的视觉拉扯与拖尾。
+
+### 验证 / Verification
+
+- 仓库开源门禁（`python scripts/check_repository.py --tag v0.8.3-beta`）、第三方离线模型校验（`python scripts/fetch_third_party_assets.py --check`）、`:app:lintDebug` 与 `:app:assembleRelease` 全部通过（0 编译错误，0 Lint 错误）。
+- 全量 JVM 单元测试 **45 个测试类 / 288 项用例**全部通过，覆盖关闭步数上限（`maxStepsPerSession = 0`）放行与边界规范化、灵动岛步数重置与无上限状态同步及既有全部安全与 OCR 回归用例。
+- 灵动岛真机瞬切手感与无上限/自动清零实操体验待升级本预发布包后在手机上实测复核。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.8.3-beta (public pre-release)
+
+Follow-up polish release addressing `v0.8.2-beta` real-device feedback on Dynamic Island update latency and phone-control step limits. Improved: (1) Real-time Dynamic Island transitions now flip immediately to "读新页" (`AFTER_UI_READING`) the millisecond a tap/swipe/input/key lands and immediately to "扫屏" (`OCR_SCANNING`) if post-action `after_ui` triggers local PP-OCRv5, instead of lingering on "点击" throughout settle + OCR; tightened auto-dismiss to 0.8s (read) / 1.0s (write), accelerated cross-fade/spring animations (55ms/35ms, stiffness 980), and harmonized standby vs active compact pill widths (108dp vs 128dp); (2) Configurable & disableable per-session write step limit (`20 / 40 / 80 / Unlimited`) in settings (hard blacklists, lockscreen, high-risk confirmation, and emergency stop remain strictly enforced), automatic step counter reset on every new user chat message/voice/image/Quick Scan or after 90s idle (down from 5 minutes), plus one-tap "Reset" chips in both the Dynamic Island console and settings. Verified with 45 test classes / 288 JVM unit tests, lint, release build, and repository gates; reuses the existing upgrade signing chain.
+
 ## [0.8.2-beta] - 2027-01-03
 
 面向半残无障碍应用与纯视觉/自绘界面的受控操控体验跃迁版本：新增手机端侧离线中文 OCR 补盲（PP-OCRv5 Mobile 按需下载 + 三道保险空间盲区融合）、自适应满血清晰度截图（<=68 KiB 安全顶格 + 空树自动坐标网格 + 语义半屏放大）、纯 64 位（`arm64-v8a`）打包，并全面焕新操控模式灵动岛（告别无脑全红与 `*/20`、引入动作版本号防串台与 1.5s/2.5s 紧致退场、新增「一键帮扫」与「高清递图」）。沿用同一升级签名，可直接覆盖安装并保留全部数据。

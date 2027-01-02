@@ -153,6 +153,7 @@ enum class PhoneControlActionPhase(
 ) {
     IDLE("操控", false),
     READING("读屏", false),
+    AFTER_UI_READING("读新页", false),
     OCR_SCANNING("扫屏", false),
     SCREENSHOT("截屏", false),
     TAPPING("点击", true),
@@ -190,13 +191,24 @@ data class PhoneControlConfig(
     val islandReadDismissMs: Long = DEFAULT_ISLAND_READ_DISMISS_MS,
     val islandIdleDismissMs: Long = DEFAULT_ISLAND_WRITE_DISMISS_MS,
 ) {
+    val isStepLimitEnabled: Boolean
+        get() = maxStepsPerSession > 0
+
     companion object {
+        const val UNLIMITED_MAX_STEPS = 0
         const val DEFAULT_MAX_STEPS = 20
+        val STEP_LIMIT_PRESETS: List<Int> = listOf(20, 40, 80, UNLIMITED_MAX_STEPS)
         const val DEFAULT_MIN_INTERVAL_MS = 120L
-        const val DEFAULT_SESSION_IDLE_TIMEOUT_MS = 5 * 60 * 1_000L
-        const val DEFAULT_ISLAND_READ_DISMISS_MS = 1_500L
-        const val DEFAULT_ISLAND_WRITE_DISMISS_MS = 2_500L
+        /** 连续无动作 90 秒自动清零当前轮步数（不再死等 5 分钟）。 */
+        const val DEFAULT_SESSION_IDLE_TIMEOUT_MS = 90 * 1_000L
+        const val DEFAULT_ISLAND_READ_DISMISS_MS = 800L
+        const val DEFAULT_ISLAND_WRITE_DISMISS_MS = 1_000L
         const val DEFAULT_ISLAND_IDLE_DISMISS_MS = DEFAULT_ISLAND_WRITE_DISMISS_MS
+
+        fun normalizeMaxSteps(raw: Int): Int = when {
+            raw <= 0 -> UNLIMITED_MAX_STEPS
+            else -> raw.coerceIn(5, 500)
+        }
     }
 }
 

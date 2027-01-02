@@ -220,6 +220,9 @@ class NexusForegroundService : Service() {
             onCyclePhoneControlOcrMode = {
                 cyclePhoneControlOcrModeFromIsland()
             },
+            onResetPhoneControlSteps = {
+                phoneControlCoordinator.resetSessionSteps("用户在灵动岛手动清零步数")
+            },
         ).also { it.start() }
         museController.setIncomingFileHandler { req ->
             fileTransferManager.handleIncomingOffer(req)
@@ -406,6 +409,7 @@ class NexusForegroundService : Service() {
                     emergencyStopped = live.emergencyStopped,
                     engineLabel = engineLabel,
                     ocrBadge = ocrBadge,
+                    maxSteps = cfg.maxStepsPerSession,
                 )
             }.collect { meta ->
                 DynamicIslandController.updatePhoneControlQuickState(
@@ -414,6 +418,7 @@ class NexusForegroundService : Service() {
                     emergencyStopped = meta.emergencyStopped,
                     engineLabel = meta.engineLabel,
                     ocrBadge = meta.ocrBadge,
+                    maxSteps = meta.maxSteps,
                 )
                 dynamicIslandOverlay?.refreshAttachmentIfNeeded()
             }
@@ -1356,6 +1361,7 @@ class NexusForegroundService : Service() {
         val emergencyStopped: Boolean,
         val engineLabel: String,
         val ocrBadge: String,
+        val maxSteps: Int,
     )
 
     companion object {

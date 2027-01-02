@@ -89,6 +89,7 @@ fun DynamicIslandMorphSurface(
     onPhoneControlQuickScan: () -> Unit = {},
     onPhoneControlHighResShare: () -> Unit = {},
     onCyclePhoneControlOcrMode: () -> Unit = {},
+    onResetPhoneControlSteps: () -> Unit = {},
 ) {
     val state = snapshot.primary
     val haptics = LocalHapticFeedback.current
@@ -107,8 +108,8 @@ fun DynamicIslandMorphSurface(
         animatedWidth.animateTo(
             targetValue = targetWidth,
             animationSpec = spring(
-                dampingRatio = if (animationExpanded) 0.62f else 0.78f,
-                stiffness = if (animationExpanded) 620f else 680f,
+                dampingRatio = if (animationExpanded) 0.66f else 0.86f,
+                stiffness = if (animationExpanded) 680f else 980f,
             ),
         )
         if (!animationExpanded) {
@@ -293,7 +294,8 @@ fun DynamicIslandMorphSurface(
                     targetState = state,
                     contentAlignment = Alignment.TopCenter,
                     transitionSpec = {
-                        fadeIn(tween(120)) togetherWith fadeOut(tween(75))
+                        // 缩短紧凑态文字与状态切换动画，杜绝高频操控下出现慢半拍视觉拖尾。
+                        fadeIn(tween(55)) togetherWith fadeOut(tween(35))
                     },
                     contentKey = { item ->
                         when (item) {
@@ -324,6 +326,7 @@ fun DynamicIslandMorphSurface(
                                     onPhoneControlQuickScan = onPhoneControlQuickScan,
                                     onPhoneControlHighResShare = onPhoneControlHighResShare,
                                     onCyclePhoneControlOcrMode = onCyclePhoneControlOcrMode,
+                                    onResetPhoneControlSteps = onResetPhoneControlSteps,
                                 )
                             } else {
                                 CompactStandbyPill(
@@ -397,6 +400,7 @@ fun DynamicIslandMorphSurface(
                                     onQuickScan = onPhoneControlQuickScan,
                                     onHighResShare = onPhoneControlHighResShare,
                                     onCycleOcrMode = onCyclePhoneControlOcrMode,
+                                    onResetSteps = onResetPhoneControlSteps,
                                 )
                             } else {
                                 CompactPhoneControlPill(
@@ -496,10 +500,10 @@ private fun resolveCompactWidthDp(
 ): Float {
     val splitBonus = if (placement.useCutoutSplitWings) placement.centerCutoutGapDp * 0.48f else 0f
     val base = when (state) {
-        is DynamicIslandState.Standby -> 96f
+        is DynamicIslandState.Standby -> if (state.phoneControlEnabled) 108f else 96f
         is DynamicIslandState.Thinking -> 132f
         is DynamicIslandState.CallActive -> 138f
-        is DynamicIslandState.PhoneControlActive -> 140f
+        is DynamicIslandState.PhoneControlActive -> 128f
         is DynamicIslandState.FileHub -> 144f
         is DynamicIslandState.Alert -> 144f
         is DynamicIslandState.Hidden -> 96f

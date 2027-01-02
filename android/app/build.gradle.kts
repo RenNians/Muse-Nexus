@@ -15,8 +15,8 @@ android {
         applicationId = "dev.ringagent.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.8.2-beta"
+        versionCode = 17
+        versionName = "0.8.3-beta"
         ndk {
             // 仅打包现代 64 位 ARM64 移动设备库：同步精简 sherpa-onnx 与 onnxruntime-android 的 32 位与模拟器体积。
             abiFilters += listOf("arm64-v8a")

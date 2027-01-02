@@ -267,6 +267,23 @@ class PhoneControlPolicyTest {
             targetLabel = "下一页",
         )
         assertEquals("step_limit_reached", (capHit as PhoneControlDecision.Deny).errorCode)
+
+        // 用户关闭步数上限（maxStepsPerSession = 0）时，高步数写动作放行，但硬黑名单与高危确认仍不可绕过。
+        val unlimitedCfg = cfg.copy(maxStepsPerSession = PhoneControlConfig.UNLIMITED_MAX_STEPS)
+        assertFalse(unlimitedCfg.isStepLimitEnabled)
+        assertTrue(
+            PhoneControlPolicy.evaluateAction(
+                config = unlimitedCfg,
+                toolId = "nexus.ui_tap",
+                actionType = PhoneControlActionType.TAP,
+                foregroundPackage = "com.example.browser",
+                stepCount = 999,
+                targetLabel = "下一页",
+            ) is PhoneControlDecision.Allow,
+        )
+        assertEquals(0, PhoneControlConfig.normalizeMaxSteps(-10))
+        assertEquals(5, PhoneControlConfig.normalizeMaxSteps(1))
+        assertEquals(500, PhoneControlConfig.normalizeMaxSteps(9999))
     }
 
     @Test

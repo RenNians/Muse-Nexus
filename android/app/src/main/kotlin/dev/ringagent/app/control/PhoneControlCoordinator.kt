@@ -178,6 +178,23 @@ class PhoneControlCoordinator private constructor(
         DynamicIslandController.clearPhoneControlTimeline()
     }
 
+    /** 用户发出新对话消息或主动帮扫时自动清零本轮连续步数（急停锁死态除外）。 */
+    fun onUserNewInstruction() {
+        if (emergencyStopped) return
+        if (stepCount == 0) return
+        resetSessionSteps("收到用户新指令，自动清零本轮步数")
+    }
+
+    /** 手动或自动重置本轮连续写操作步数计数，立即同步至灵动岛与设置页。 */
+    fun resetSessionSteps(reason: String = "用户重置本轮步数") {
+        stepCount = 0
+        lastSessionActiveWallMs = 0L
+        val maxSteps = PhoneControlStore.currentConfig(appContext).maxStepsPerSession
+        _liveState.value = _liveState.value.copy(stepCount = 0, maxSteps = maxSteps)
+        DynamicIslandController.syncPhoneControlStepMeta(stepCount = 0, maxSteps = maxSteps)
+        Log.i(TAG, "Phone control step counter reset: $reason")
+    }
+
     /** 用户在灵动岛确认条点击「允许本次」或「拒绝」。 */
     fun resolvePendingConfirmation(approved: Boolean) {
         pendingConfirmation?.complete(approved)
@@ -322,6 +339,12 @@ class PhoneControlCoordinator private constructor(
             return@withLock PhoneControlResponseBuilder.buildDenyPayload(preGate, resolveAppLabel(preGate.foregroundPackage.orEmpty()))
         }
 
+        val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
+        val earlySeq = if (ref == null && (!targetText.isNullOrBlank() || !targetId.isNullOrBlank())) {
+            beginAction(PhoneControlActionPhase.READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "正在定位点击目标")
+        } else {
+            0L
+        }
         val activeSnapshot = ensureFreshSnapshotForLookup(
             config = config,
             engine = engine,
@@ -339,10 +362,15 @@ class PhoneControlCoordinator private constructor(
         }
         val coords = matchedNode?.let { it.bounds.centerX to it.bounds.centerY }
             ?: PhoneControlPolicy.resolvePoint(rawX, rawY, screenW, screenH)
-            ?: return@withLock PhoneControlResponseBuilder.buildErrorPayload(
-                "target_not_found",
-                "未能定位点击目标，请提供有效的 ref、text、resource_id 或 x/y 坐标。",
-            )
+            ?: run {
+                if (earlySeq > 0L) {
+                    finishAction(earlySeq, PhoneControlActionPhase.READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "未定位到点击目标", isWriteAction = false, succeeded = false)
+                }
+                return@withLock PhoneControlResponseBuilder.buildErrorPayload(
+                    "target_not_found",
+                    "未能定位点击目标，请提供有效的 ref、text、resource_id 或 x/y 坐标。",
+                )
+            }
 
         val label = matchedNode?.displayLabel ?: targetText?.trim().orEmpty().ifBlank { "(${coords.first}, ${coords.second})" }
         val decision = PhoneControlPolicy.evaluateAction(
@@ -360,7 +388,6 @@ class PhoneControlCoordinator private constructor(
         enforceDecision(decision, engine, config, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」")?.let { return@withLock it }
 
         enforceStepThrottle(config)
-        val appLabel = resolveAppLabel(fg?.packageName.orEmpty())
         val seq = beginAction(PhoneControlActionPhase.TAPPING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "正在点击「$label」")
         if (config.tapFeedbackEnabled) {
             tapFeedback.showTapRipple(coords.first, coords.second)
@@ -371,8 +398,21 @@ class PhoneControlCoordinator private constructor(
         return@withLock result.fold(
             onSuccess = {
                 stepCount++
+                // 落手成功瞬间立即推进灵动岛状态，不再死等 1 秒的页面稳定与 OCR 扫屏才变字。
+                if (returnUi) {
+                    updateActiveActionPhase(seq, PhoneControlActionPhase.AFTER_UI_READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已点击「$label」· 读新页")
+                }
                 awaitUiSettledAfterWrite()
-                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val afterUi = captureAfterUiSafely(
+                    config = config,
+                    engine = engine,
+                    screenW = screenW,
+                    screenH = screenH,
+                    returnUi = returnUi,
+                    onOcrStarting = {
+                        updateActiveActionPhase(seq, PhoneControlActionPhase.OCR_SCANNING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已点击「$label」· 扫屏")
+                    },
+                )
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 val finalPkg = (afterUi as? AfterUiAttachment.Attached)?.snapshot?.packageName ?: fg?.packageName.orEmpty()
                 finishAction(seq, PhoneControlActionPhase.TAPPING, engine.kind, config, finalLabel, finalPkg, "已点击「$label」", isWriteAction = true, succeeded = true)
@@ -457,8 +497,20 @@ class PhoneControlCoordinator private constructor(
         return@withLock result.fold(
             onSuccess = {
                 stepCount++
+                if (returnUi) {
+                    updateActiveActionPhase(seq, PhoneControlActionPhase.AFTER_UI_READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已完成$dirLabel · 读新页")
+                }
                 awaitUiSettledAfterWrite()
-                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val afterUi = captureAfterUiSafely(
+                    config = config,
+                    engine = engine,
+                    screenW = screenW,
+                    screenH = screenH,
+                    returnUi = returnUi,
+                    onOcrStarting = {
+                        updateActiveActionPhase(seq, PhoneControlActionPhase.OCR_SCANNING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已完成$dirLabel · 扫屏")
+                    },
+                )
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 val finalPkg = (afterUi as? AfterUiAttachment.Attached)?.snapshot?.packageName ?: fg?.packageName.orEmpty()
                 finishAction(seq, PhoneControlActionPhase.SWIPING, engine.kind, config, finalLabel, finalPkg, "已完成$dirLabel", isWriteAction = true, succeeded = true)
@@ -586,11 +638,23 @@ class PhoneControlCoordinator private constructor(
         return@withLock result.fold(
             onSuccess = { actuallySubmitted ->
                 stepCount++
+                val doneText = if (actuallySubmitted) "已输入 ${text.length} 字并提交" else "已输入 ${text.length} 字"
+                if (returnUi) {
+                    updateActiveActionPhase(seq, PhoneControlActionPhase.AFTER_UI_READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "$doneText · 读新页")
+                }
                 awaitUiSettledAfterWrite()
-                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val afterUi = captureAfterUiSafely(
+                    config = config,
+                    engine = engine,
+                    screenW = screenW,
+                    screenH = screenH,
+                    returnUi = returnUi,
+                    onOcrStarting = {
+                        updateActiveActionPhase(seq, PhoneControlActionPhase.OCR_SCANNING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "$doneText · 扫屏")
+                    },
+                )
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 val finalPkg = (afterUi as? AfterUiAttachment.Attached)?.snapshot?.packageName ?: fg?.packageName.orEmpty()
-                val doneText = if (actuallySubmitted) "已输入 ${text.length} 字并提交" else "已输入 ${text.length} 字"
                 finishAction(seq, PhoneControlActionPhase.TYPING, engine.kind, config, finalLabel, finalPkg, doneText, isWriteAction = true, succeeded = true)
                 // 审计日志仅记字数与脱敏目标，绝不落盘输入原文。
                 recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary, PhoneControlAuditOutcome.ALLOWED, formatAfterUiAuditNote("已执行（原文已脱敏）", afterUi))
@@ -650,8 +714,20 @@ class PhoneControlCoordinator private constructor(
         return@withLock result.fold(
             onSuccess = {
                 stepCount++
+                if (returnUi) {
+                    updateActiveActionPhase(seq, PhoneControlActionPhase.AFTER_UI_READING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已执行「${safeKey.label}」· 读新页")
+                }
                 awaitUiSettledAfterWrite()
-                val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
+                val afterUi = captureAfterUiSafely(
+                    config = config,
+                    engine = engine,
+                    screenW = screenW,
+                    screenH = screenH,
+                    returnUi = returnUi,
+                    onOcrStarting = {
+                        updateActiveActionPhase(seq, PhoneControlActionPhase.OCR_SCANNING, engine.kind, config, appLabel, fg?.packageName.orEmpty(), "已执行「${safeKey.label}」· 扫屏")
+                    },
+                )
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 val finalPkg = (afterUi as? AfterUiAttachment.Attached)?.snapshot?.packageName ?: fg?.packageName.orEmpty()
                 finishAction(seq, PhoneControlActionPhase.KEYING, engine.kind, config, finalLabel, finalPkg, "已执行「${safeKey.label}」", isWriteAction = true, succeeded = true)
@@ -996,6 +1072,10 @@ class PhoneControlCoordinator private constructor(
             awaitUiSettledAfterWrite()
         }
         val latestConfig = PhoneControlStore.currentConfig(appContext)
+        val seqAfter = currentActionSeq
+        if (returnUi && !stoppedByPolicyDeny && executedWriteCount > 0 && seqAfter > 0L) {
+            updateActiveActionPhase(seqAfter, PhoneControlActionPhase.AFTER_UI_READING, engine.kind, latestConfig, resolveAppLabel(lastPkg), lastPkg, "连招完成 · 读新页")
+        }
         val afterUi: AfterUiAttachment = when {
             !returnUi -> AfterUiAttachment.Skipped
             stoppedByPolicyDeny -> AfterUiAttachment.BlockedByPolicy(
@@ -1003,7 +1083,18 @@ class PhoneControlCoordinator private constructor(
                 reason = stopMessage ?: "连续动作触发安全拦截",
                 foregroundPackage = lastPkg.ifBlank { null },
             )
-            else -> captureAfterUiSafely(latestConfig, engine, screenW, screenH, returnUi = true)
+            else -> captureAfterUiSafely(
+                config = latestConfig,
+                engine = engine,
+                screenW = screenW,
+                screenH = screenH,
+                returnUi = true,
+                onOcrStarting = {
+                    if (seqAfter > 0L) {
+                        updateActiveActionPhase(seqAfter, PhoneControlActionPhase.OCR_SCANNING, engine.kind, latestConfig, resolveAppLabel(lastPkg), lastPkg, "连招完成 · 扫屏")
+                    }
+                },
+            )
         }
 
         val completedSteps = outcomes.count { it.status == "ok" }
@@ -1364,6 +1455,8 @@ class PhoneControlCoordinator private constructor(
 
                 return@withLock sendResult.fold(
                     onSuccess = {
+                        // 用户主动帮扫协同视为新任务节点，顺手清零本轮步数计数。
+                        stepCount = 0
                         val summaryMsg = if (includeHighResImage) {
                             "已递出高清图与 ${mergedSnapshot.elements.size} 项清单"
                         } else if (mergedSnapshot.ocrApplied) {
@@ -1478,6 +1571,7 @@ class PhoneControlCoordinator private constructor(
         screenW: Int,
         screenH: Int,
         returnUi: Boolean,
+        onOcrStarting: (() -> Unit)? = null,
     ): AfterUiAttachment {
         if (!returnUi) return AfterUiAttachment.Skipped
         val postFg = resolveForegroundContext(engine)
@@ -1521,7 +1615,7 @@ class PhoneControlCoordinator private constructor(
                 foregroundPackage = postDecision.foregroundPackage,
             )
         }
-        // 写后 after_ui 同样享受三道保险空间盲区 OCR 补盲，但不篡改灵动岛主动作阶段（避免点击后闪回“读屏”）。
+        // 写后 after_ui 同样享受三道保险空间盲区 OCR 补盲，若触发 OCR 实时告知灵动岛切至「扫屏」。
         val (enrichedSnap, _) = enrichSnapshotWithOcrIfNeeded(
             snapshot = snap,
             config = config,
@@ -1529,7 +1623,7 @@ class PhoneControlCoordinator private constructor(
             screenW = screenW,
             screenH = screenH,
             requestOverride = OcrRequestOverride.AUTO,
-            onOcrStarting = null,
+            onOcrStarting = onOcrStarting,
         )
         lastSnapshot = enrichedSnap
         return AfterUiAttachment.Attached(
@@ -1863,11 +1957,11 @@ class PhoneControlCoordinator private constructor(
 
     private fun scheduleIslandDismiss(config: PhoneControlConfig, seq: Long, isWriteAction: Boolean) {
         lastSessionActiveWallMs = System.currentTimeMillis()
-        // 1. 紧凑退场计时：只读动作约 1.5s、写入动作约 2.5s 无新动作即平滑回落待命台，且严格校验 seq 防串台误清。
+        // 1. 极速收尾退场：只读约 0.8s、写入约 1.0s 无新动作即平滑回落待命台，消除慢半拍拖尾。
         val dismissMs = if (isWriteAction) {
-            config.islandIdleDismissMs.coerceIn(1_200L, 5_000L)
+            config.islandIdleDismissMs.coerceIn(500L, 2_500L)
         } else {
-            config.islandReadDismissMs.coerceIn(800L, 3_000L)
+            config.islandReadDismissMs.coerceIn(400L, 2_000L)
         }
         islandIdleDismissJob?.cancel()
         islandIdleDismissJob = scope.launch {
@@ -1877,7 +1971,7 @@ class PhoneControlCoordinator private constructor(
                 DynamicIslandController.clearPhoneControlIfSeqMatches(seq)
             }
         }
-        // 2. 会话防循环步数上限继续维持 5 分钟独立窗口。
+        // 2. 会话防循环步数上限默认 90 秒无动作自动归零。
         sessionResetJob?.cancel()
         sessionResetJob = scope.launch {
             delay(config.sessionIdleTimeoutMs.coerceAtLeast(30_000L))
@@ -1885,7 +1979,7 @@ class PhoneControlCoordinator private constructor(
             lastSnapshot = null
             synchronized(recentTimeline) { recentTimeline.clear() }
             if (!emergencyStopped && pendingConfirmation == null) {
-                _liveState.value = PhoneControlLiveState()
+                _liveState.value = PhoneControlLiveState(maxSteps = config.maxStepsPerSession)
                 DynamicIslandController.clearPhoneControl()
                 DynamicIslandController.clearPhoneControlTimeline()
             }

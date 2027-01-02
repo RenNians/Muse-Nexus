@@ -656,6 +656,7 @@ fun ExpandedStandbyCard(
     onPhoneControlQuickScan: () -> Unit = {},
     onPhoneControlHighResShare: () -> Unit = {},
     onCyclePhoneControlOcrMode: () -> Unit = {},
+    onResetPhoneControlSteps: () -> Unit = {},
 ) {
     val dotColor = when {
         standby.phoneControlEmergencyStopped && standby.phoneControlEnabled -> LiquidColors.AccentRed
@@ -709,6 +710,7 @@ fun ExpandedStandbyCard(
                 onQuickScan = onPhoneControlQuickScan,
                 onHighResShare = onPhoneControlHighResShare,
                 onCycleOcrMode = onCyclePhoneControlOcrMode,
+                onResetSteps = onResetPhoneControlSteps,
             )
         }
         Row(

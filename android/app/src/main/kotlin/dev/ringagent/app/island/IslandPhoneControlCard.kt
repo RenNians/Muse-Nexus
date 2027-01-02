@@ -148,10 +148,15 @@ fun ExpandedPhoneControlCard(
     onQuickScan: () -> Unit = {},
     onHighResShare: () -> Unit = {},
     onCycleOcrMode: () -> Unit = {},
+    onResetSteps: () -> Unit = {},
 ) {
     val accent = if (control.awaitingConfirmation) LiquidColors.AccentAmber else LiquidColors.AccentSky
-    val maxSteps = control.maxSteps.coerceAtLeast(1)
-    val stepFraction = (control.stepCount.toFloat() / maxSteps.toFloat()).coerceIn(0f, 1f)
+    val unlimited = control.maxSteps <= 0
+    val stepFraction = if (unlimited) {
+        0f
+    } else {
+        (control.stepCount.toFloat() / control.maxSteps.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+    }
 
     Column(
         modifier = Modifier
@@ -227,13 +232,14 @@ fun ExpandedPhoneControlCard(
             }
         }
 
-        // 细步数进度条（将原来的 */20 胶囊文字优雅收进展开台）
+        // 细步数进度条（将步数信息优雅收进展开台；支持无上限展示与一键清零）
         PhoneControlStepProgressBar(
             stepCount = control.stepCount,
-            maxSteps = maxSteps,
+            maxSteps = control.maxSteps,
             fraction = stepFraction,
             accent = accent,
             tokens = tokens,
+            onResetSteps = onResetSteps,
         )
 
         // 中部可滚动区：主状态摘要 + 最近微时间线 + 双活通话条
@@ -421,6 +427,7 @@ fun PhoneControlStandbyConsolePanel(
     onQuickScan: () -> Unit,
     onHighResShare: () -> Unit,
     onCycleOcrMode: () -> Unit,
+    onResetSteps: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -457,11 +464,29 @@ fun PhoneControlStandbyConsolePanel(
                     )
                 }
             }
-            Text(
-                text = "本轮 $stepCount/$maxSteps 步",
-                color = tokens.textSecondary,
-                fontSize = 10.5.sp,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (maxSteps <= 0) "已执行 $stepCount 步 · 无上限" else "本轮 $stepCount/$maxSteps 步",
+                    color = tokens.textSecondary,
+                    fontSize = 10.5.sp,
+                )
+                if (stepCount > 0) {
+                    Text(
+                        text = "重置",
+                        color = LiquidColors.AccentSky,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(LiquidColors.AccentSky.copy(alpha = 0.16f))
+                            .clickable(onClick = onResetSteps)
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                    )
+                }
+            }
         }
 
         if (recentSteps.isNotEmpty()) {
@@ -514,7 +539,9 @@ private fun PhoneControlStepProgressBar(
     fraction: Float,
     accent: Color,
     tokens: IslandSkinTokens,
+    onResetSteps: () -> Unit,
 ) {
+    val unlimited = maxSteps <= 0
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -525,31 +552,51 @@ private fun PhoneControlStepProgressBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "本轮安全步数",
+                text = if (unlimited) "本轮步数（已关上限）" else "本轮安全步数",
                 color = tokens.textSecondary,
                 fontSize = 10.sp,
             )
-            Text(
-                text = "$stepCount / $maxSteps",
-                color = tokens.textPrimary.copy(alpha = 0.85f),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (unlimited) "已执行 $stepCount 步" else "$stepCount / $maxSteps",
+                    color = tokens.textPrimary.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (stepCount > 0) {
+                    Text(
+                        text = "重置",
+                        color = LiquidColors.AccentSky,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(LiquidColors.AccentSky.copy(alpha = 0.16f))
+                            .clickable(onClick = onResetSteps)
+                            .padding(horizontal = 5.5.dp, vertical = 1.dp),
+                    )
+                }
+            }
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(3.5.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color.White.copy(alpha = 0.12f)),
-        ) {
+        if (!unlimited) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(fraction.coerceAtLeast(if (stepCount > 0) 0.05f else 0f))
+                    .fillMaxWidth()
                     .height(3.5.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(accent),
-            )
+                    .background(Color.White.copy(alpha = 0.12f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction.coerceAtLeast(if (stepCount > 0) 0.05f else 0f))
+                        .height(3.5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(accent),
+                )
+            }
         }
     }
 }

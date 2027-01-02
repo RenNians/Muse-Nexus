@@ -2129,6 +2129,8 @@ class MuseGadgetController private constructor(context: Context) {
                 }
             }
             publishTurnState(turnTracker.onReceiptAccepted(receipt))
+            // 用户发出新文字指令即视为开启新任务，自动清零本轮手机操控连续步数计数。
+            dev.ringagent.app.control.PhoneControlCoordinator.getInstance(appContext).onUserNewInstruction()
             Unit
         }
     }
@@ -2158,6 +2160,7 @@ class MuseGadgetController private constructor(context: Context) {
                 }
             }
             publishTurnState(turnTracker.onReceiptAccepted(receipt))
+            dev.ringagent.app.control.PhoneControlCoordinator.getInstance(appContext).onUserNewInstruction()
             Unit
         }
     }
@@ -2198,6 +2201,7 @@ class MuseGadgetController private constructor(context: Context) {
                 }
             }
             publishTurnState(turnTracker.onReceiptAccepted(receipt))
+            dev.ringagent.app.control.PhoneControlCoordinator.getInstance(appContext).onUserNewInstruction()
             Unit
         }
     }

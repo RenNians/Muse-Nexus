@@ -28,6 +28,7 @@ object PhoneControlStore {
     private const val KEY_SOM_OVERLAY = "som_overlay_enabled"
     private const val KEY_OCR_MODE = "ocr_mode"
     private const val KEY_OCR_FORCED_PACKAGES = "ocr_forced_packages"
+    private const val KEY_MAX_STEPS = "max_steps_per_session"
     private const val KEY_ALLOWED_PACKAGES = "allowed_packages"
     private const val KEY_AUDIT_LOG = "audit_log_json"
 
@@ -67,6 +68,9 @@ object PhoneControlStore {
             ocrMode = PhoneControlOcrMode.fromWire(prefs.getString(KEY_OCR_MODE, null)),
             ocrForcedPackages = rawOcrForced,
             allowedPackages = rawAllowed,
+            maxStepsPerSession = PhoneControlConfig.normalizeMaxSteps(
+                prefs.getInt(KEY_MAX_STEPS, PhoneControlConfig.DEFAULT_MAX_STEPS),
+            ),
         )
         _auditLogs.value = decodeAuditLogs(prefs.getString(KEY_AUDIT_LOG, null))
     }
@@ -125,6 +129,13 @@ object PhoneControlStore {
     fun setOcrMode(context: Context, mode: PhoneControlOcrMode): PhoneControlConfig {
         val ctx = ensure(context)
         return updateAndPersist(ctx, _config.value.copy(ocrMode = mode))
+    }
+
+    /** 设置单轮连续写操作步数上限（传 0 表示关闭步数上限）。 */
+    @Synchronized
+    fun setMaxStepsPerSession(context: Context, maxSteps: Int): PhoneControlConfig {
+        val ctx = ensure(context)
+        return updateAndPersist(ctx, _config.value.copy(maxStepsPerSession = PhoneControlConfig.normalizeMaxSteps(maxSteps)))
     }
 
     /** 为白名单内的单个应用单独开启或关闭「总是 OCR 补盲」（半残无障碍应用一键固定补盲）。 */
@@ -203,6 +214,7 @@ object PhoneControlStore {
             .putBoolean(KEY_SOM_OVERLAY, next.somOverlayEnabled)
             .putString(KEY_OCR_MODE, next.ocrMode.wireValue)
             .putStringSet(KEY_OCR_FORCED_PACKAGES, LinkedHashSet(next.ocrForcedPackages))
+            .putInt(KEY_MAX_STEPS, next.maxStepsPerSession)
             .putStringSet(KEY_ALLOWED_PACKAGES, LinkedHashSet(next.allowedPackages))
             .apply()
         return next

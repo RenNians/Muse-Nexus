@@ -29,6 +29,7 @@ class DynamicIslandOverlay(
     onPhoneControlQuickScan: () -> Unit = {},
     onPhoneControlHighResShare: () -> Unit = {},
     onCyclePhoneControlOcrMode: () -> Unit = {},
+    onResetPhoneControlSteps: () -> Unit = {},
 ) {
     private val host = DynamicIslandWindowHost(
         appContext = context.applicationContext,
@@ -49,6 +50,7 @@ class DynamicIslandOverlay(
         onPhoneControlQuickScan = onPhoneControlQuickScan,
         onPhoneControlHighResShare = onPhoneControlHighResShare,
         onCyclePhoneControlOcrMode = onCyclePhoneControlOcrMode,
+        onResetPhoneControlSteps = onResetPhoneControlSteps,
     )
 
     fun start() = host.start()

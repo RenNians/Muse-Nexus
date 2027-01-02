@@ -346,11 +346,11 @@ object PhoneControlPolicy {
             )
         }
 
-        // 6. 防失控步数上限熔断（仅针对写操作计数）
-        if (actionType.isWriteAction && stepCount >= config.maxStepsPerSession) {
+        // 6. 防失控步数上限熔断（仅针对写操作计数；用户显式设为 0 即关闭上限时不拦截）
+        if (config.isStepLimitEnabled && actionType.isWriteAction && stepCount >= config.maxStepsPerSession) {
             return PhoneControlDecision.Deny(
                 errorCode = "step_limit_reached",
-                message = "单次连续操作已达到安全上限（${config.maxStepsPerSession} 步），已自动暂停以防死循环。请向用户汇报进展，等待用户指示后再继续。",
+                message = "单次连续操作已达到安全上限（${config.maxStepsPerSession} 步），已自动暂停以防死循环。请向用户汇报进展，用户发送新消息、点击灵动岛「重置」或等待 90 秒后会自动清零继续。",
                 foregroundPackage = pkg,
             )
         }

@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ringagent.app.control.PhoneControlConfig
 import dev.ringagent.app.control.PhoneControlConfirmMode
 import dev.ringagent.app.control.PhoneControlEngineKind
 import dev.ringagent.app.control.PhoneControlEngineMode
@@ -146,6 +147,94 @@ internal fun PhoneControlConfirmModeCard(
                     subtitle = mode.subtitle,
                     selected = selectedMode == mode,
                     onClick = { onSelectMode(mode) },
+                )
+            }
+        }
+    }
+}
+
+/** 单轮连续写操作步数上限配置卡：支持 20 / 40 / 80 步或直接关闭上限，并提供当前步数一键清零。 */
+@Composable
+internal fun PhoneControlStepLimitCard(
+    selectedMaxSteps: Int,
+    currentStepCount: Int,
+    onSelectMaxSteps: (Int) -> Unit,
+    onResetSteps: () -> Unit,
+) {
+    val theme = LocalRingTheme.current
+    LiquidGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "单轮连续步数上限",
+                        color = theme.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "仅对点击/滑动/输入/按键计步（读屏与帮扫不计步）；发出新消息、点灵动岛重置或静置 90 秒自动清零。",
+                        color = theme.textSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+                if (currentStepCount > 0) {
+                    TextButton(onClick = onResetSteps) {
+                        Text("清零（$currentStepCount）", fontSize = 12.sp, color = theme.accentPrimary)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                PhoneControlConfig.STEP_LIMIT_PRESETS.forEach { preset ->
+                    val selected = selectedMaxSteps == preset
+                    val label = if (preset <= 0) "关闭上限" else "$preset 步"
+                    val shape = RoundedCornerShape(9.dp)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .background(
+                                if (selected) theme.accentPrimary.copy(alpha = if (theme.isDark) 0.22f else 0.14f)
+                                else theme.divider.copy(alpha = 0.14f),
+                            )
+                            .border(
+                                width = if (selected) 1.dp else 0.5.dp,
+                                color = if (selected) theme.accentPrimary else theme.divider.copy(alpha = 0.6f),
+                                shape = shape,
+                            )
+                            .clickable { onSelectMaxSteps(preset) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) theme.accentPrimary else theme.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            if (selectedMaxSteps <= 0) {
+                Text(
+                    text = "已关闭步数熔断：硬黑名单、锁屏阻断、高危资金确认与灵动岛一键急停依然全程有效。",
+                    color = theme.accentAmber,
+                    fontSize = 11.sp,
+                    lineHeight = 15.5.sp,
                 )
             }
         }

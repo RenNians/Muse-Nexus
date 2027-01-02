@@ -90,6 +90,7 @@ class DynamicIslandWindowHost(
     private val onPhoneControlQuickScan: () -> Unit = {},
     private val onPhoneControlHighResShare: () -> Unit = {},
     private val onCyclePhoneControlOcrMode: () -> Unit = {},
+    private val onResetPhoneControlSteps: () -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -502,6 +503,12 @@ class DynamicIslandWindowHost(
                                 val pc = snapshot.primary as? DynamicIslandState.PhoneControlActive
                                 if (pc?.isDemo != true) {
                                     onCyclePhoneControlOcrMode()
+                                }
+                            },
+                            onResetPhoneControlSteps = {
+                                val pc = snapshot.primary as? DynamicIslandState.PhoneControlActive
+                                if (pc?.isDemo != true) {
+                                    onResetPhoneControlSteps()
                                 }
                             },
                         )

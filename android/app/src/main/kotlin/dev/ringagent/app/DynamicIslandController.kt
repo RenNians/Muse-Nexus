@@ -60,6 +60,7 @@ object DynamicIslandController {
         emergencyStopped: Boolean = false,
         engineLabel: String? = null,
         ocrBadge: String? = null,
+        maxSteps: Int? = null,
     ) = mutate {
         machine.setPhoneControlQuickState(
             riskAccepted = riskAccepted,
@@ -67,7 +68,12 @@ object DynamicIslandController {
             emergencyStopped = emergencyStopped,
             engineLabel = engineLabel,
             ocrBadge = ocrBadge,
+            maxSteps = maxSteps,
         )
+    }
+
+    fun syncPhoneControlStepMeta(stepCount: Int, maxSteps: Int) = mutate {
+        machine.syncPhoneControlStepMeta(stepCount = stepCount, maxSteps = maxSteps)
     }
 
     fun setPhoneControlQuickScanBusy(busy: Boolean) = mutate {

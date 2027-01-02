@@ -444,5 +444,11 @@ class DynamicIslandStateMachineTest {
         assertTrue(sm.snapshot.captureSuppressed)
         sm.setCaptureSuppressed(false)
         assertFalse(sm.snapshot.captureSuppressed)
+
+        // 手动清零步数与切换关闭上限（maxSteps=0）即时同步至待命台
+        sm.syncPhoneControlStepMeta(stepCount = 0, maxSteps = 0)
+        val updatedStandby = sm.snapshot.primary as DynamicIslandState.Standby
+        assertEquals(0, updatedStandby.phoneControlStepCount)
+        assertEquals(0, updatedStandby.phoneControlMaxSteps)
     }
 }

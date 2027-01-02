@@ -98,17 +98,31 @@ class DynamicIslandStateMachine(
         emergencyStopped: Boolean = false,
         engineLabel: String? = null,
         ocrBadge: String? = null,
+        maxSteps: Int? = null,
     ): IslandPresentationSnapshot {
         phoneControlRiskAccepted = riskAccepted
         phoneControlMasterEnabled = riskAccepted && masterEnabled
         phoneControlEmergencyStopped = emergencyStopped
         if (engineLabel != null) phoneControlEngineLabel = engineLabel
         if (ocrBadge != null) phoneControlOcrBadge = ocrBadge
+        if (maxSteps != null) phoneControlLastMaxSteps = maxSteps
         if (!persistentIdleEnabled && !phoneControlMasterEnabled) {
             standbyExpanded = false
         }
         phoneControlState = phoneControlState?.copy(
             ocrBadge = phoneControlOcrBadge,
+            maxSteps = phoneControlLastMaxSteps,
+        )
+        return recompute()
+    }
+
+    /** 同步当前步数与单轮步数上限（如用户手动清零、发新消息清零或修改上限档位时即时更新）。 */
+    fun syncPhoneControlStepMeta(stepCount: Int, maxSteps: Int): IslandPresentationSnapshot {
+        phoneControlLastStepCount = stepCount.coerceAtLeast(0)
+        phoneControlLastMaxSteps = maxSteps
+        phoneControlState = phoneControlState?.copy(
+            stepCount = phoneControlLastStepCount,
+            maxSteps = phoneControlLastMaxSteps,
         )
         return recompute()
     }

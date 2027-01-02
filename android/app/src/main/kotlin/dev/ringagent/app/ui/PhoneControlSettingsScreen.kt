@@ -395,6 +395,14 @@ private fun PhoneControlOverviewTab(
             onSelectMode = { PhoneControlStore.setConfirmMode(context, it) },
         )
 
+        // 卡片 3.2：单轮连续步数上限（支持 20/40/80 或直接关闭上限，含手动清零）
+        PhoneControlStepLimitCard(
+            selectedMaxSteps = config.maxStepsPerSession,
+            currentStepCount = liveState.stepCount,
+            onSelectMaxSteps = { PhoneControlStore.setMaxStepsPerSession(context, it) },
+            onResetSteps = { coordinator.resetSessionSteps("用户在设置页手动清零步数") },
+        )
+
         // 卡片 3.5：端侧离线 PP-OCRv5 按需下载与补盲策略
         PhoneControlOcrCard(
             selectedMode = config.ocrMode,
