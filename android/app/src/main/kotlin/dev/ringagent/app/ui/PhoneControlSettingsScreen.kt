@@ -270,7 +270,7 @@ private fun PhoneControlOverviewTab(
                             text = if (config.masterEnabled) {
                                 "已开启 · 白名单 ${config.allowedPackages.size} 应用 · 已开操控工具 $enabledControlToolCount/6"
                             } else {
-                                "默认关闭 · 关闭时协议层彻底隐藏全部 6 项操控工具"
+                                "默认关闭 · 关闭时协议层彻底隐藏全部 ${PhoneControlPolicy.controlToolIds.size} 项操控工具"
                             },
                             color = if (config.masterEnabled) theme.accentEmerald else theme.textSecondary,
                             fontSize = 12.sp,
@@ -324,23 +324,32 @@ private fun PhoneControlOverviewTab(
                         border = RingOutlinedButtonBorder(),
                         colors = OutlinedButtonDefaultsColor(),
                     ) {
-                        Text("工具细项 ($enabledControlToolCount/6)", fontSize = 12.sp)
+                        Text("工具细项 ($enabledControlToolCount/${PhoneControlPolicy.controlToolIds.size})", fontSize = 12.sp)
                     }
                 }
 
-                if (config.masterEnabled && enabledControlToolCount == 0) {
+                val basicControlIds = remember {
+                    PhoneControlPolicy.controlToolIds.filterNot { it == PhoneControlPolicy.SCREENSHOT_TOOL_ID }
+                }
+                val missingBasicCount = basicControlIds.count { it !in enabledTools }
+                if (config.masterEnabled && missingBasicCount > 0) {
                     Button(
                         onClick = {
-                            PhoneControlPolicy.controlToolIds
-                                .filterNot { it == PhoneControlPolicy.SCREENSHOT_TOOL_ID }
-                                .forEach { MuseToolPermissionsStore.setEnabled(context, it, true) }
-                            Toast.makeText(context, "已一键开启 5 项基础操控工具（截屏保持关闭）", Toast.LENGTH_SHORT).show()
+                            basicControlIds.forEach { MuseToolPermissionsStore.setEnabled(context, it, true) }
+                            Toast.makeText(context, "已一键开启全部 ${basicControlIds.size} 项基础操控工具（截屏保持独立开关）", Toast.LENGTH_SHORT).show()
                         },
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary, contentColor = Color.White),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("一键开启 5 项基础操控工具（不含截屏）", fontSize = 12.5.sp)
+                        Text(
+                            text = if (enabledControlToolCount == 0) {
+                                "一键开启 ${basicControlIds.size} 项基础操控工具（不含截屏）"
+                            } else {
+                                "一键补齐新增基础操控工具（缺 $missingBasicCount 项，含连续动作）"
+                            },
+                            fontSize = 12.5.sp,
+                        )
                     }
                 }
             }

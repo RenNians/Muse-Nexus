@@ -24,6 +24,7 @@ object PhoneControlPolicy {
         "nexus.ui_swipe",
         "nexus.ui_input",
         "nexus.ui_key",
+        "nexus.ui_sequence",
         "nexus.ui_screenshot",
     )
 
@@ -489,6 +490,7 @@ object PhoneControlPolicy {
                 if (cleanTarget.isNotEmpty()) "向「$cleanTarget」输入 $len 字$submitSuffix" else "向输入框填入 $len 字$submitSuffix"
             }
             PhoneControlActionType.KEY -> if (cleanTarget.isNotEmpty()) "执行导航键「$cleanTarget」" else "执行系统导航键"
+            PhoneControlActionType.SEQUENCE -> if (cleanTarget.isNotEmpty()) "连续动作（$cleanTarget）" else "执行受控连续动作"
         }
     }
 }

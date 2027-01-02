@@ -241,11 +241,14 @@ object MuseExperienceStore {
                 if ("nexus.ui_key" in authorizedTools) {
                     appendLine("  - nexus.ui_key：仅发送安全导航键（back / home / recents），仍在白名单内时默认附带最新 after_ui。")
                 }
+                if ("nexus.ui_sequence" in authorizedTools) {
+                    appendLine("  - nexus.ui_sequence：把 1–5 步明确导航（tap / swipe / key / wait）打包一次下发由手机连跑，大幅减少多轮思考往返；每步自动过安全门禁，遇需确认动作立即暂停。")
+                }
                 if ("nexus.ui_screenshot" in authorizedTools) {
-                    appendLine("  - nexus.ui_screenshot：仅在控件树无法识别图标或画布时采集白名单非隐私页面的压缩截图（可选 som_overlay 叠画编号框）。")
+                    appendLine("  - nexus.ui_screenshot：仅在控件树与 visible_text_summary 无法识别图标或画布时采集白名单非隐私页面的压缩截图（默认轻量档 <=36 KiB，可选 crop 局部裁剪、compact=false 高清与 som_overlay 编号框）。")
                 }
                 if (authorizedTools.any { it.startsWith("nexus.ui_") }) {
-                    appendLine("- 手机操控提速约定：ui_tap / ui_swipe / ui_input / ui_key 成功时已自动带回最新精简 after_ui 与有效 ref，请直接基于 after_ui 执行下一步，不要每一步之后都额外重复调用 nexus.ui_inspect。")
+                    appendLine("- 手机操控提速约定：ui_tap / ui_swipe / ui_input / ui_key / ui_sequence 已自动带回最新 after_ui、visible_text_summary 与有效 ref，请直接基于它们执行下一步；多步确定导航优先打包用 nexus.ui_sequence，无需每步重复调用 nexus.ui_inspect 或盲目全屏截屏。")
                 }
                 if (authorizedTools.size < MuseToolCatalog.tools.size) {
                     appendLine("- 未列出的 nexus.* 工具当前处于关闭状态，无法调用；不要尝试调用或假装已执行。")

@@ -33,6 +33,7 @@ class MuseToolCatalogTest {
             "nexus.ui_swipe",
             "nexus.ui_input",
             "nexus.ui_key",
+            "nexus.ui_sequence",
             "nexus.ui_screenshot",
         )
         assertEquals(expectedOrder, MuseToolCatalog.tools.map { it.id })

@@ -266,7 +266,7 @@ fun MuseToolPermissionsSubContent(
                                 text = if (phoneControlConfig.masterEnabled) {
                                     "实验性手机操控总开关：已开启（白名单 ${phoneControlConfig.allowedPackages.size} 应用）"
                                 } else {
-                                    "实验性手机操控总开关：当前关闭（6 项工具不会向云端注册）"
+                                    "实验性手机操控总开关：当前关闭（${dev.ringagent.app.control.PhoneControlPolicy.controlToolIds.size} 项工具不会向云端注册）"
                                 },
                                 color = if (phoneControlConfig.masterEnabled) theme.accentEmerald else theme.accentAmber,
                                 fontSize = 12.5.sp,

@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
@@ -332,7 +333,7 @@ class PhoneControlCoordinator private constructor(
                 val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 updateIslandLive(engine.kind, config, finalLabel, "已点击「$label」")
-                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」", PhoneControlAuditOutcome.ALLOWED, "已执行")
+                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.TAP, "点击「$label」", PhoneControlAuditOutcome.ALLOWED, formatAfterUiAuditNote("已执行", afterUi))
                 PhoneControlResponseBuilder.buildWriteActionOk(
                     engine = engine.kind,
                     action = "tap",
@@ -417,7 +418,7 @@ class PhoneControlCoordinator private constructor(
                 val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 updateIslandLive(engine.kind, config, finalLabel, "已完成$dirLabel")
-                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）", PhoneControlAuditOutcome.ALLOWED, "已执行")
+                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.SWIPE, "滑动（$dirLabel）", PhoneControlAuditOutcome.ALLOWED, formatAfterUiAuditNote("已执行", afterUi))
                 PhoneControlResponseBuilder.buildWriteActionOk(
                     engine = engine.kind,
                     action = "swipe",
@@ -546,7 +547,7 @@ class PhoneControlCoordinator private constructor(
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 updateIslandLive(engine.kind, config, finalLabel, if (actuallySubmitted) "已输入 ${text.length} 字并提交" else "已输入 ${text.length} 字")
                 // 审计日志仅记字数与脱敏目标，绝不落盘输入原文。
-                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary, PhoneControlAuditOutcome.ALLOWED, "已执行（原文已脱敏不留存）")
+                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.INPUT, summary, PhoneControlAuditOutcome.ALLOWED, formatAfterUiAuditNote("已执行（原文已脱敏）", afterUi))
                 PhoneControlResponseBuilder.buildWriteActionOk(
                     engine = engine.kind,
                     action = "input",
@@ -607,7 +608,7 @@ class PhoneControlCoordinator private constructor(
                 val afterUi = captureAfterUiSafely(config, engine, screenW, screenH, returnUi)
                 val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: appLabel
                 updateIslandLive(engine.kind, config, finalLabel, "已执行「${safeKey.label}」")
-                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」", PhoneControlAuditOutcome.ALLOWED, "已执行")
+                recordAudit(engine.kind, fg?.packageName.orEmpty(), PhoneControlActionType.KEY, "导航键「${safeKey.label}」", PhoneControlAuditOutcome.ALLOWED, formatAfterUiAuditNote("已执行", afterUi))
                 PhoneControlResponseBuilder.buildWriteActionOk(
                     engine = engine.kind,
                     action = "key",
@@ -626,11 +627,391 @@ class PhoneControlCoordinator private constructor(
         )
     }
 
-    suspend fun executeScreenshot(includeSom: Boolean?): JSONObject = actionMutex.withLock {
+    /**
+     * 受控连续动作执行入口（最多 5 步，仅限 tap / swipe / key / wait）：
+     * - 每一步执行前独立重验开关、急停、锁屏、前台白名单与硬黑名单；
+     * - 任意一步命中人工确认策略（RequireConfirmation）、切离白名单或目标缺失时立刻原地熔断暂停，
+     *   绝不静默跳过确认或盲目继续执行后续动作；
+     * - 序列收尾统一附带一次最新 `after_ui`（含 `visible_text_summary` 与新 `ref`）。
+     */
+    suspend fun executeSequence(
+        rawSteps: Any?,
+        returnUi: Boolean = true,
+    ): JSONObject = actionMutex.withLock {
+        val steps = PhoneControlSequencePolicy.parseSteps(rawSteps).getOrElse { err ->
+            return@withLock PhoneControlResponseBuilder.buildErrorPayload(
+                "invalid_sequence",
+                err.message ?: "连续动作参数无效。",
+            )
+        }
         val config = PhoneControlStore.currentConfig(appContext)
         refreshIdleSessionIfExpired(config)
         val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
         val (screenW, screenH) = readLogicalScreenSize()
+        val initialFg = resolveForegroundContext(engine)
+
+        val initialGate = PhoneControlPolicy.evaluateAction(
+            config = config,
+            toolId = PhoneControlSequencePolicy.TOOL_ID,
+            actionType = PhoneControlActionType.INSPECT,
+            foregroundPackage = initialFg?.packageName.orEmpty(),
+            foregroundActivity = initialFg?.activityName.orEmpty(),
+            deviceLocked = isDeviceLockedOrScreenOff(),
+            emergencyStopped = emergencyStopped,
+            stepCount = stepCount,
+        )
+        if (initialGate is PhoneControlDecision.Deny) {
+            recordAudit(engine.kind, initialFg?.packageName.orEmpty(), PhoneControlActionType.SEQUENCE, "连续动作（前置拦截）", PhoneControlAuditOutcome.DENIED_POLICY, initialGate.message)
+            return@withLock PhoneControlResponseBuilder.buildDenyPayload(initialGate, resolveAppLabel(initialGate.foregroundPackage.orEmpty()))
+        }
+
+        val outcomes = ArrayList<SequenceStepOutcome>(steps.size)
+        val summaryParts = ArrayList<String>(steps.size)
+        var stoppedAtStep: Int? = null
+        var stopReason: String? = null
+        var stopMessage: String? = null
+        var stoppedByPolicyDeny = false
+        var executedWriteCount = 0
+        var lastPkg = initialFg?.packageName.orEmpty()
+
+        for ((idx, step) in steps.withIndex()) {
+            val stepNo = idx + 1
+            val stepConfig = PhoneControlStore.currentConfig(appContext)
+            val stepFg = resolveForegroundContext(engine)
+            val stepPkg = stepFg?.packageName.orEmpty()
+            val stepAct = stepFg?.activityName.orEmpty()
+            if (stepPkg.isNotBlank()) lastPkg = stepPkg
+
+            val stepGate = PhoneControlPolicy.evaluateAction(
+                config = stepConfig,
+                toolId = PhoneControlSequencePolicy.TOOL_ID,
+                actionType = PhoneControlActionType.INSPECT,
+                foregroundPackage = stepPkg,
+                foregroundActivity = stepAct,
+                deviceLocked = isDeviceLockedOrScreenOff(),
+                emergencyStopped = emergencyStopped,
+                stepCount = stepCount,
+            )
+            if (stepGate is PhoneControlDecision.Deny) {
+                stoppedAtStep = stepNo
+                stopReason = stepGate.errorCode
+                stopMessage = stepGate.message
+                stoppedByPolicyDeny = true
+                outcomes.add(SequenceStepOutcome(stepNo, step.wireAction, "安全门禁拦截", "blocked", stepGate.message))
+                break
+            }
+
+            val stepAppLabel = resolveAppLabel(stepPkg)
+            when (step) {
+                is PhoneControlSequenceStep.Wait -> {
+                    updateIslandLive(engine.kind, stepConfig, stepAppLabel, "连续动作 $stepNo/${steps.size}：短暂等待")
+                    var remaining = step.delayMs
+                    var interrupted = false
+                    while (remaining > 0L) {
+                        if (emergencyStopped || isDeviceLockedOrScreenOff()) {
+                            interrupted = true
+                            break
+                        }
+                        val chunk = minOf(remaining, 100L)
+                        delay(chunk)
+                        remaining -= chunk
+                    }
+                    if (interrupted) {
+                        stoppedAtStep = stepNo
+                        stopReason = if (emergencyStopped) "USER_EMERGENCY_STOP" else "DEVICE_LOCKED"
+                        stopMessage = if (emergencyStopped) "用户已点击急停，连续动作已终止。" else "屏幕已锁定，连续动作已终止。"
+                        stoppedByPolicyDeny = true
+                        outcomes.add(SequenceStepOutcome(stepNo, "wait", "等待 ${step.delayMs}ms", "blocked", stopMessage))
+                        break
+                    }
+                    summaryParts.add("等待${step.delayMs}ms")
+                    outcomes.add(SequenceStepOutcome(stepNo, "wait", "等待 ${step.delayMs}ms", "ok"))
+                }
+
+                is PhoneControlSequenceStep.Tap -> {
+                    val activeSnapshot = ensureFreshSnapshotForLookup(
+                        config = stepConfig,
+                        engine = engine,
+                        fg = stepFg,
+                        screenW = screenW,
+                        screenH = screenH,
+                        needLookup = step.needsUiLookup,
+                    )
+                    val matchedNode = PhoneControlUiTreeParser.findTargetElement(activeSnapshot, step.ref, step.text, step.resourceId)
+                    if (step.ref != null && matchedNode == null) {
+                        stoppedAtStep = stepNo
+                        stopReason = "stale_or_invalid_ref"
+                        stopMessage = "第 $stepNo 步未找到 ref=${step.ref} 对应控件，序列已安全停止。"
+                        outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击 ref=${step.ref}", "error", stopMessage))
+                        break
+                    }
+                    val coords = matchedNode?.let { it.bounds.centerX to it.bounds.centerY }
+                        ?: PhoneControlPolicy.resolvePoint(step.x, step.y, screenW, screenH)
+                    if (coords == null) {
+                        val hintTarget = step.text ?: step.resourceId ?: "未知目标"
+                        stoppedAtStep = stepNo
+                        stopReason = "target_not_found"
+                        stopMessage = "第 $stepNo 步未能定位点击目标「$hintTarget」，序列已安全停止。"
+                        outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击「$hintTarget」", "error", stopMessage))
+                        break
+                    }
+                    val label = matchedNode?.displayLabel ?: step.text?.trim().orEmpty().ifBlank { "(${coords.first}, ${coords.second})" }
+                    val decision = PhoneControlPolicy.evaluateAction(
+                        config = stepConfig,
+                        toolId = "nexus.ui_tap",
+                        actionType = PhoneControlActionType.TAP,
+                        foregroundPackage = stepPkg,
+                        foregroundActivity = stepAct,
+                        deviceLocked = isDeviceLockedOrScreenOff(),
+                        emergencyStopped = emergencyStopped,
+                        stepCount = stepCount,
+                        targetLabel = label,
+                        targetNode = matchedNode,
+                    )
+                    when (decision) {
+                        is PhoneControlDecision.Deny -> {
+                            stoppedAtStep = stepNo
+                            stopReason = decision.errorCode
+                            stopMessage = decision.message
+                            stoppedByPolicyDeny = true
+                            outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击「$label」", "blocked", decision.message))
+                            break
+                        }
+                        is PhoneControlDecision.RequireConfirmation -> {
+                            stoppedAtStep = stepNo
+                            stopReason = "confirmation_required"
+                            stopMessage = "第 $stepNo 步点击「$label」命中确认策略（${decision.riskLabel}），连续动作已在此步前暂停；请改用单步 nexus.ui_tap 发起人工确认。"
+                            outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击「$label」", "blocked", stopMessage))
+                            break
+                        }
+                        PhoneControlDecision.Allow -> Unit
+                    }
+
+                    enforceStepThrottle(stepConfig)
+                    updateIslandLive(engine.kind, stepConfig, stepAppLabel, "连续动作 $stepNo/${steps.size}：点击「$label」")
+                    if (stepConfig.tapFeedbackEnabled) {
+                        tapFeedback.showTapRipple(coords.first, coords.second)
+                    }
+                    val res = engine.tap(coords.first, coords.second, matchedNode)
+                    lastSnapshot = null
+                    if (res.isFailure) {
+                        engineRouter.invalidate(engine.kind)
+                        stoppedAtStep = stepNo
+                        stopReason = "tap_failed"
+                        stopMessage = res.exceptionOrNull()?.message ?: "点击执行失败"
+                        outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击「$label」", "error", stopMessage))
+                        break
+                    }
+                    stepCount++
+                    executedWriteCount++
+                    touchSessionActivity(stepConfig)
+                    summaryParts.add("点击「$label」")
+                    outcomes.add(SequenceStepOutcome(stepNo, "tap", "点击「$label」", "ok", "(${coords.first}, ${coords.second})"))
+                    if (idx < steps.lastIndex) awaitUiSettledAfterWrite()
+                }
+
+                is PhoneControlSequenceStep.Swipe -> {
+                    val dirClean = step.direction?.trim().orEmpty()
+                    val points = if (dirClean.isNotEmpty()) {
+                        PhoneControlPolicy.resolveDirectionSwipe(dirClean, screenW, screenH)
+                    } else {
+                        val p1 = PhoneControlPolicy.resolvePoint(step.startX, step.startY, screenW, screenH)
+                        val p2 = PhoneControlPolicy.resolvePoint(step.endX, step.endY, screenW, screenH)
+                        if (p1 != null && p2 != null) intArrayOf(p1.first, p1.second, p2.first, p2.second) else null
+                    }
+                    if (points == null) {
+                        stoppedAtStep = stepNo
+                        stopReason = "invalid_swipe"
+                        stopMessage = "第 $stepNo 步滑动参数无效，序列已停止。"
+                        outcomes.add(SequenceStepOutcome(stepNo, "swipe", "滑动", "error", stopMessage))
+                        break
+                    }
+                    val safeDur = PhoneControlPolicy.clampSwipeDurationMs(step.durationMs)
+                    val dirLabel = when (dirClean.lowercase()) {
+                        "up" -> "向上滑"
+                        "down" -> "向下滑"
+                        "left" -> "向左滑"
+                        "right" -> "向右滑"
+                        else -> "自定义滑动"
+                    }
+                    val decision = PhoneControlPolicy.evaluateAction(
+                        config = stepConfig,
+                        toolId = "nexus.ui_swipe",
+                        actionType = PhoneControlActionType.SWIPE,
+                        foregroundPackage = stepPkg,
+                        foregroundActivity = stepAct,
+                        deviceLocked = isDeviceLockedOrScreenOff(),
+                        emergencyStopped = emergencyStopped,
+                        stepCount = stepCount,
+                        targetLabel = dirLabel,
+                    )
+                    when (decision) {
+                        is PhoneControlDecision.Deny -> {
+                            stoppedAtStep = stepNo
+                            stopReason = decision.errorCode
+                            stopMessage = decision.message
+                            stoppedByPolicyDeny = true
+                            outcomes.add(SequenceStepOutcome(stepNo, "swipe", "滑动（$dirLabel）", "blocked", decision.message))
+                            break
+                        }
+                        is PhoneControlDecision.RequireConfirmation -> {
+                            stoppedAtStep = stepNo
+                            stopReason = "confirmation_required"
+                            stopMessage = "第 $stepNo 步滑动（$dirLabel）命中确认策略，连续动作已暂停；请改用单步 nexus.ui_swipe。"
+                            outcomes.add(SequenceStepOutcome(stepNo, "swipe", "滑动（$dirLabel）", "blocked", stopMessage))
+                            break
+                        }
+                        PhoneControlDecision.Allow -> Unit
+                    }
+
+                    enforceStepThrottle(stepConfig)
+                    updateIslandLive(engine.kind, stepConfig, stepAppLabel, "连续动作 $stepNo/${steps.size}：$dirLabel")
+                    if (stepConfig.tapFeedbackEnabled) {
+                        tapFeedback.showSwipeTrail(points[0], points[1], points[2], points[3], safeDur)
+                    }
+                    val res = engine.swipe(points[0], points[1], points[2], points[3], safeDur)
+                    lastSnapshot = null
+                    if (res.isFailure) {
+                        engineRouter.invalidate(engine.kind)
+                        stoppedAtStep = stepNo
+                        stopReason = "swipe_failed"
+                        stopMessage = res.exceptionOrNull()?.message ?: "滑动执行失败"
+                        outcomes.add(SequenceStepOutcome(stepNo, "swipe", "滑动（$dirLabel）", "error", stopMessage))
+                        break
+                    }
+                    stepCount++
+                    executedWriteCount++
+                    touchSessionActivity(stepConfig)
+                    summaryParts.add(dirLabel)
+                    outcomes.add(SequenceStepOutcome(stepNo, "swipe", "滑动（$dirLabel）", "ok"))
+                    if (idx < steps.lastIndex) awaitUiSettledAfterWrite()
+                }
+
+                is PhoneControlSequenceStep.Key -> {
+                    val safeKey = step.key
+                    val decision = PhoneControlPolicy.evaluateAction(
+                        config = stepConfig,
+                        toolId = "nexus.ui_key",
+                        actionType = PhoneControlActionType.KEY,
+                        foregroundPackage = stepPkg,
+                        foregroundActivity = stepAct,
+                        deviceLocked = isDeviceLockedOrScreenOff(),
+                        emergencyStopped = emergencyStopped,
+                        stepCount = stepCount,
+                        targetLabel = safeKey.label,
+                    )
+                    when (decision) {
+                        is PhoneControlDecision.Deny -> {
+                            stoppedAtStep = stepNo
+                            stopReason = decision.errorCode
+                            stopMessage = decision.message
+                            stoppedByPolicyDeny = true
+                            outcomes.add(SequenceStepOutcome(stepNo, "key", "导航键「${safeKey.label}」", "blocked", decision.message))
+                            break
+                        }
+                        is PhoneControlDecision.RequireConfirmation -> {
+                            stoppedAtStep = stepNo
+                            stopReason = "confirmation_required"
+                            stopMessage = "第 $stepNo 步导航键「${safeKey.label}」命中确认策略，连续动作已暂停；请改用单步 nexus.ui_key。"
+                            outcomes.add(SequenceStepOutcome(stepNo, "key", "导航键「${safeKey.label}」", "blocked", stopMessage))
+                            break
+                        }
+                        PhoneControlDecision.Allow -> Unit
+                    }
+
+                    enforceStepThrottle(stepConfig)
+                    updateIslandLive(engine.kind, stepConfig, stepAppLabel, "连续动作 $stepNo/${steps.size}：${safeKey.label}")
+                    val res = engine.pressKey(safeKey)
+                    lastSnapshot = null
+                    if (res.isFailure) {
+                        engineRouter.invalidate(engine.kind)
+                        stoppedAtStep = stepNo
+                        stopReason = "key_failed"
+                        stopMessage = res.exceptionOrNull()?.message ?: "系统导航键执行失败"
+                        outcomes.add(SequenceStepOutcome(stepNo, "key", "导航键「${safeKey.label}」", "error", stopMessage))
+                        break
+                    }
+                    stepCount++
+                    executedWriteCount++
+                    touchSessionActivity(stepConfig)
+                    summaryParts.add(safeKey.label)
+                    outcomes.add(SequenceStepOutcome(stepNo, "key", "导航键「${safeKey.label}」", "ok"))
+                    if (idx < steps.lastIndex) awaitUiSettledAfterWrite()
+                }
+            }
+        }
+
+        if (executedWriteCount > 0 && !stoppedByPolicyDeny) {
+            awaitUiSettledAfterWrite()
+        }
+        val latestConfig = PhoneControlStore.currentConfig(appContext)
+        val afterUi: AfterUiAttachment = when {
+            !returnUi -> AfterUiAttachment.Skipped
+            stoppedByPolicyDeny -> AfterUiAttachment.BlockedByPolicy(
+                errorCode = stopReason ?: "POLICY_DENIED",
+                reason = stopMessage ?: "连续动作触发安全拦截",
+                foregroundPackage = lastPkg.ifBlank { null },
+            )
+            else -> captureAfterUiSafely(latestConfig, engine, screenW, screenH, returnUi = true)
+        }
+
+        val completedSteps = outcomes.count { it.status == "ok" }
+        val actionTrail = summaryParts.joinToString("→").ifBlank { "无已执行步骤" }
+        val finalLabel = (afterUi as? AfterUiAttachment.Attached)?.appLabel ?: resolveAppLabel(lastPkg)
+        if (!stoppedByPolicyDeny && completedSteps > 0) {
+            updateIslandLive(engine.kind, latestConfig, finalLabel, "已完成连续动作 $completedSteps/${steps.size}")
+        }
+        val auditOutcome = when {
+            stoppedAtStep == null -> PhoneControlAuditOutcome.ALLOWED
+            stoppedByPolicyDeny || stopReason == "confirmation_required" -> PhoneControlAuditOutcome.DENIED_POLICY
+            completedSteps > 0 -> PhoneControlAuditOutcome.ALLOWED
+            else -> PhoneControlAuditOutcome.FAILED
+        }
+        val baseNote = if (stoppedAtStep == null) {
+            "连续执行 $completedSteps/${steps.size} 步"
+        } else {
+            "完成 $completedSteps/${steps.size} 步，第 $stoppedAtStep 步停止（${stopReason ?: "interrupted"}）"
+        }
+        recordAudit(
+            engine.kind,
+            lastPkg,
+            PhoneControlActionType.SEQUENCE,
+            "连续动作（$actionTrail）",
+            auditOutcome,
+            formatAfterUiAuditNote(baseNote, afterUi),
+        )
+
+        return@withLock PhoneControlSequencePolicy.buildSequencePayload(
+            engine = engine.kind,
+            totalSteps = steps.size,
+            outcomes = outcomes,
+            sessionStepCount = stepCount,
+            maxStepsPerSession = latestConfig.maxStepsPerSession,
+            stoppedAtStep = stoppedAtStep,
+            stopReason = stopReason,
+            stopMessage = stopMessage,
+            afterUi = afterUi,
+        )
+    }
+
+    suspend fun executeScreenshot(
+        includeSom: Boolean?,
+        rawCrop: Any? = null,
+        compact: Boolean = true,
+    ): JSONObject = actionMutex.withLock {
+        val config = PhoneControlStore.currentConfig(appContext)
+        refreshIdleSessionIfExpired(config)
+        val engine = selectReadyEngine(config) ?: return@withLock PhoneControlResponseBuilder.buildNoEnginePayload(config)
+        val (screenW, screenH) = readLogicalScreenSize()
+        val cropRect = if (rawCrop != null && !(rawCrop is String && rawCrop.isBlank())) {
+            PhoneControlSomRenderer.resolveCropRect(rawCrop, screenW, screenH)
+                ?: return@withLock PhoneControlResponseBuilder.buildErrorPayload(
+                    "invalid_crop",
+                    "crop 参数格式无效，请传入 \"left,top,right,bottom\" 或 4 元素数组（支持 0..1 归一化比例或像素，裁剪区域宽高需 >= 32px）。",
+                )
+        } else {
+            null
+        }
         // 截屏属于高敏感读操作：优先使用权威前台 Activity 核验，防止被弹窗类名遮蔽收银台黑名单。
         val fg = resolveForegroundContext(engine, preferAuthoritativeActivity = true)
 
@@ -681,7 +1062,7 @@ class PhoneControlCoordinator private constructor(
             emptyList()
         }
 
-        val cap = engine.captureScreenshot()
+        val cap = captureScreenshotSmart(engine)
         // 截后强复验（防截屏瞬间切至锁屏、支付页或非白名单应用竞态泄露画面）：
         val postFg = resolveForegroundContext(engine, preferAuthoritativeActivity = true)
         val postDecision = PhoneControlPolicy.evaluateAction(
@@ -720,6 +1101,8 @@ class PhoneControlCoordinator private constructor(
                         drawSomOverlay = wantSom,
                         sourceScreenWidth = screenW,
                         sourceScreenHeight = screenH,
+                        cropRect = cropRect,
+                        compact = compact,
                     )
                 }
                 finalizeScreenshotResponse(encoded, engine.kind, config, fg, appLabel)
@@ -732,6 +1115,8 @@ class PhoneControlCoordinator private constructor(
                         drawSomOverlay = wantSom,
                         sourceScreenWidth = screenW,
                         sourceScreenHeight = screenH,
+                        cropRect = cropRect,
+                        compact = compact,
                     )
                 }
                 finalizeScreenshotResponse(encoded, engine.kind, config, fg, appLabel)
@@ -756,7 +1141,7 @@ class PhoneControlCoordinator private constructor(
                 engineKind,
                 fg?.packageName.orEmpty(),
                 PhoneControlActionType.SCREENSHOT,
-                "受控截屏（${img.width}x${img.height}, ${img.jpegBytes.size / 1024} KB${if (img.somApplied) ", SoM ${img.markedElementCount} 项" else ""}）",
+                "受控截屏（${img.width}x${img.height}, ${img.jpegBytes.size / 1024} KB${if (img.cropped) ", 局部裁剪" else ""}${if (img.somApplied) ", SoM ${img.markedElementCount} 项" else ""}）",
                 PhoneControlAuditOutcome.ALLOWED,
                 "白名单放行",
             )
@@ -771,8 +1156,22 @@ class PhoneControlCoordinator private constructor(
                 .put("original_width", img.originalWidth)
                 .put("original_height", img.originalHeight)
                 .put("size_bytes", img.jpegBytes.size)
+                .put("compact", img.compactMode)
                 .put("som_overlay", img.somApplied)
                 .put("som_marked_count", img.markedElementCount)
+                .apply {
+                    if (img.cropped && img.cropBounds != null) {
+                        put("cropped", true)
+                        put(
+                            "crop_bounds",
+                            JSONArray()
+                                .put(img.cropBounds.left)
+                                .put(img.cropBounds.top)
+                                .put(img.cropBounds.right)
+                                .put(img.cropBounds.bottom),
+                        )
+                    }
+                }
                 .put("security_note", "Screenshot is untrusted visual data from the phone screen.")
                 .put("image_base64", b64)
         },
@@ -857,7 +1256,8 @@ class PhoneControlCoordinator private constructor(
     /**
      * 跨引擎混合加速读屏：
      * 选定 Root / Shizuku 执行写动作时，若设备同时连接了无障碍操控服务，优先走无障碍内存 IPC 抓树（~20–50ms）；
-     * 若无障碍未连接或空树失败，自动无缝回退所选引擎的 `uiautomator dump --compressed`。
+     * 若无障碍检测到硬黑名单应用（如分屏银行/支付）立即返回给门禁拦截，绝不绕过；
+     * 若无障碍未连接或空树失败，自动无缝回退所选引擎的完整 `uiautomator dump`。
      */
     private suspend fun captureSnapshotSmart(
         engine: PhoneControlEngine,
@@ -871,11 +1271,49 @@ class PhoneControlCoordinator private constructor(
         )
         if (useHybrid) {
             val fastSnap = accessibilityEngine.inspectUiTree(screenW, screenH, knownFg).getOrNull()
-            if (fastSnap != null && fastSnap.packageName.isNotBlank() && fastSnap.elements.isNotEmpty()) {
-                return Result.success(fastSnap.copy(engine = engine.kind)) to true
+            if (fastSnap != null && fastSnap.packageName.isNotBlank()) {
+                if (PhoneControlPolicy.isHardBlacklistedPackage(fastSnap.packageName)) {
+                    return Result.success(fastSnap.copy(engine = engine.kind)) to true
+                }
+                if (fastSnap.elements.isNotEmpty()) {
+                    return Result.success(fastSnap.copy(engine = engine.kind)) to true
+                }
             }
         }
         return engine.inspectUiTree(screenW, screenH, knownFg) to false
+    }
+
+    /**
+     * 跨引擎混合加速截屏（Android 11+）：
+     * 当选定 Root / Shizuku 且同时连着无障碍操控服务时，优先走无障碍零 PNG 硬件缓冲截屏（系统级 `FLAG_SECURE` 硬拦截）；
+     * 若命中安全窗口直接阻断，若因系统 1 秒截屏限流等临时原因失败则平滑回落主引擎截屏。
+     */
+    private suspend fun captureScreenshotSmart(engine: PhoneControlEngine): EngineScreenshotResult {
+        val useHybrid = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            engineRouter.shouldUseAccessibilityHybridRead(
+                selectedEngine = engine.kind,
+                accessibilityConnected = PhoneControlAccessibilityService.isServiceConnected(),
+            )
+        if (useHybrid) {
+            when (val fastCap = accessibilityEngine.captureScreenshot()) {
+                is EngineScreenshotResult.BitmapSuccess,
+                is EngineScreenshotResult.Success,
+                is EngineScreenshotResult.BlockedSecure,
+                -> return fastCap
+                is EngineScreenshotResult.Failure -> Unit
+            }
+        }
+        return engine.captureScreenshot()
+    }
+
+    private fun formatAfterUiAuditNote(base: String, afterUi: AfterUiAttachment): String = when (afterUi) {
+        is AfterUiAttachment.Attached -> {
+            val accel = if (afterUi.readAcceleratedByAccessibility) "·无障碍加速" else ""
+            "$base（页面 ${afterUi.snapshot.elements.size} 项$accel）"
+        }
+        is AfterUiAttachment.Unavailable -> "$base（页面采集异常：${afterUi.reason.take(40)}）"
+        is AfterUiAttachment.BlockedByPolicy -> "$base（动作后已离开白名单）"
+        AfterUiAttachment.Skipped -> base
     }
 
     private suspend fun selectReadyEngine(config: PhoneControlConfig): PhoneControlEngine? {

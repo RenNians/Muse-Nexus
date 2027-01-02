@@ -149,8 +149,8 @@ internal fun VoiceAndWakeSubContent(
                         customPhrasesDraft = it
                         customPhrasesSavedHint = ""
                     },
-                    label = { Text("自定义中文唤醒词（逗号分隔，建议 3~4 字）") },
-                    placeholder = { Text("例如：你好奈克瑟斯，嘿小助手") },
+                    label = { Text("自定义唤醒词（逗号分隔，至少 3 字汉字，支持 Muse/Nexus）") },
+                    placeholder = { Text("例如：你好Muse，你好奈克瑟斯") },
                     singleLine = false,
                     maxLines = 2,
                     colors = RingTextFieldColors(),

@@ -9,7 +9,7 @@ import jp.nuits.muse.protocol.Parameter
 import org.json.JSONObject
 
 /**
- * 6B 实验性受控手机操控 6 项官方协议指令构造器。
+ * 6B 实验性受控手机操控 7 项官方协议指令构造器。
  *
  * 从 [dev.ringagent.app.MuseGadgetController] 拆离以保持控制器精简；
  * 每项指令统一设置 60 秒超时窗口，确保灵动岛高危/审慎确认弹窗（45 秒等待）不会早于用户决策被 SDK 超时掐断。
@@ -138,11 +138,36 @@ object PhoneControlCommandBuilder {
             }
         }
 
+        val sequenceCmd = Command(
+            name = PhoneControlSequencePolicy.TOOL_ID,
+            description = sdkDescription(PhoneControlSequencePolicy.TOOL_ID),
+            required = mapOf(
+                "steps" to Parameter(
+                    JsonType.ARRAY,
+                    "1..5 sequential action objects: {action:'tap', ref/text/resource_id/x/y}, {action:'swipe', direction/coords}, {action:'key', key:'back|home|recents'}, or {action:'wait', delay_ms:100..2000}",
+                ),
+            ),
+            optional = mapOf(
+                "return_ui" to Parameter(JsonType.BOOLEAN, "Whether to return refreshed compact after_ui snapshot after the sequence (default true)"),
+            ),
+            timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
+        ) { args ->
+            executeGuardedTool(PhoneControlSequencePolicy.TOOL_ID) {
+                val rawSteps: Any? = if (args.has("steps") && !args.isNull("steps")) args.opt("steps") else null
+                coordinator.executeSequence(
+                    rawSteps = rawSteps,
+                    returnUi = optBooleanOrDefault(args, "return_ui", true),
+                )
+            }
+        }
+
         val screenshotCmd = Command(
             name = "nexus.ui_screenshot",
             description = sdkDescription("nexus.ui_screenshot"),
             optional = mapOf(
                 "som_overlay" to Parameter(JsonType.BOOLEAN, "Whether to overlay numbered SoM element boxes"),
+                "crop" to Parameter(JsonType.STRING, "Optional crop region 'left,top,right,bottom' (0..1 normalized or pixels) for faster focused inspection"),
+                "compact" to Parameter(JsonType.BOOLEAN, "Use faster lightweight JPEG preset (<=36 KiB, default true); set false for higher clarity (<=64 KiB)"),
             ),
             timeoutMs = CONTROL_COMMAND_TIMEOUT_MS,
         ) { args ->
@@ -152,11 +177,17 @@ object PhoneControlCommandBuilder {
                 } else {
                     null
                 }
-                coordinator.executeScreenshot(includeSom = som)
+                val rawCrop: Any? = if (args.has("crop") && !args.isNull("crop")) args.opt("crop") else null
+                val compact = optBooleanOrDefault(args, "compact", true)
+                coordinator.executeScreenshot(
+                    includeSom = som,
+                    rawCrop = rawCrop,
+                    compact = compact,
+                )
             }
         }
 
-        return listOf(inspectCmd, tapCmd, swipeCmd, inputCmd, keyCmd, screenshotCmd)
+        return listOf(inspectCmd, tapCmd, swipeCmd, inputCmd, keyCmd, sequenceCmd, screenshotCmd)
     }
 
     private fun optNullableInt(args: JSONObject, key: String): Int? =

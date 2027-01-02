@@ -2,6 +2,45 @@
 
 本项目遵循语义化版本；预发布阶段仍可能调整内部接口。日期为 Asia/Shanghai。
 
+## [0.8.1-beta] - 2027-01-03
+
+基于 `v0.8.0-beta` 真机实测反馈的快速根因热修与受控操控整链路提速版本：彻底解决自定义中英混写唤醒词连发误触、Root 截屏缓存权限拒绝、社交类深层应用控件树为空三大问题，并新增受控连续动作打包（`nexus.ui_sequence`）、可见文字摘要（`visible_text_summary`）与局部裁剪/轻量截屏。沿用同一升级签名，可直接覆盖安装并保留全部数据。
+
+### 新增 / Added
+
+- **新增受控连续动作打包工具 `nexus.ui_sequence`（原生工具增至 24 项，默认关闭）**：
+  - 支持一次下发 1–5 步基础导航动作（`tap` / `swipe` / `key` / `wait`），手机端连贯执行并大幅削减多轮云端思考往返耗时；
+  - 严禁将 `input` 或 `screenshot` 混入批处理；每一步执行前独立复验应用白名单、硬黑名单、锁屏与急停状态，遇到需人工确认的高危动作或页面变化立刻原地熔断暂停并返回停在哪一步与最新 `after_ui`。
+- **界面快照新增 `visible_text_summary` 可见文字摘要**：`nexus.ui_inspect` 与所有写动作附带的 `after_ui` 均自动携带去重且已脱敏的关键可见文字短清单（绝不含密码/验证码原文），云端模型多数场景无需截屏即可迅速判断当前页面状态。
+- **`nexus.ui_screenshot` 支持局部裁剪（`crop`）与默认轻量快速档（`compact`）**：
+  - 默认启用轻量档（宽 <= 440px、JPEG <= 36 KiB）加速传图与视觉解码，需要细小文字清晰度时可传 `compact=false` 切回高清档（<= 64 KiB）；
+  - 可选传 `crop`（像素或 0..1 归一化坐标）仅截取关注区域，SoM 编号框自动重映射到裁剪区内；
+  - 当选用 Root/Shizuku 引擎且同时连接受控无障碍服务（Android 11+）时，自动优先走无障碍零 PNG 硬件缓冲截屏（`FLAG_SECURE` 命中直接阻断，临时限流平滑回落主引擎）。
+
+### 修复 / Fixed
+
+- **根治离线自定义唤醒词（如「你好Muse」）持续误触发语音通话**：
+  - `WakeWordKeywordCompiler` 内置常见受控品牌/唤醒词近音展开（`Muse` → `谬斯` `m iù s ī`、`Nexus` → `奈克瑟斯`、`Hey` → `嘿`、`Hi` → `嗨`，并校正「缪斯」音素），同时禁止静默丢弃未识别英文词导致短语退化成 2 字「你好」；最低有效音节门槛提升至 3 音节；
+  - `OfflineWakeWordController` 上调稳健灵敏度（`keywordsThreshold` `0.25` → `0.50`、`keywordsScore` `1.5` → `1.0`），新增 PCM 人声能量门限（RMS Gate）与连续静音自动重置流，补齐通话结束/触发后 3.5 秒冷却期及语音气泡外放（`ChatVoicePlayer`）回声抑制，彻底切断连发死循环。
+- **根治 Root 截屏报错 `open failed: EACCES (Permission denied)`**：`RootControlBridge.captureScreenPng` 改为先由 App 自身进程预创建严格 `0600` 的私有缓存文件（保留本 App UID 属主与 `app_data_file` SELinux 上下文），再由 Root Shell 通过原地重定向写入（并保留 `chown <appUid> && chmod 600` 兜底），同时清理历史残留临时文件，兼顾零全局暴露与 App 稳定可读。
+- **根治微信等深层自定义视图应用控件树为空（`elements: []`）**：
+  - `RootControlBridge` 与 `ShizukuPhoneControlUserService` 改回默认执行完整 `uiautomator dump`（避免 `--compressed` 丢弃 `importantForAccessibility=no` 的关键交互按钮），严格校验输出必须真正包含 `<node`（拒绝空 `<hierarchy/>`），并增加 Root 侧 `su 2000` Shell UID 降级路径；
+  - `phone_control_accessibility_config.xml` 补齐 `flagIncludeNotImportantViews`，`PhoneControlAccessibilityService` 提升遍历深度至 64、将 600 节点配额仅用于有语义/交互/跨包节点，并新增多窗口同包补采与分屏黑名单前置扫描；审计日志同步展示每次动作后的页面元素数量与读屏加速来源。
+
+### 验证 / Verification
+
+- 仓库开源门禁（`python scripts/check_repository.py --tag v0.8.1-beta`）、第三方离线模型校验（`python scripts/fetch_third_party_assets.py --check`）、`:app:lintDebug` 与 `:app:assembleRelease` 全部通过（0 编译错误，0 Lint 错误）。
+- 全量 JVM 单元测试扩充至 **41 个测试类 / 273 项用例**全部通过，覆盖「你好Muse」4 音节展开与未知英文拒截断、PCM RMS 静音门限、空 `<hierarchy/>` 校验、`visible_text_summary` 脱敏、`nexus.ui_sequence` 5 步限制与安全拒入/拒截屏、局部裁剪 `crop` 解析及 24 项工具目录/手册/权限四处一致性。
+- 真机「你好Muse」静默防误触、Root 截屏读写与微信朋友圈元素树/点赞/连续动作连跑待升级安装本预发布包后在手机上实测复核。
+
+完整许可证见 [LICENSE](LICENSE)，隐私见 [PRIVACY.md](PRIVACY.md)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English summary — 0.8.1-beta (public pre-release)
+
+Targeted hotfix and phone-control latency upgrade following `v0.8.0-beta` real-device testing. Fixes: (1) continuous false triggers on mixed Chinese/English custom wake words such as "你好Muse" by phonetically expanding known brand terms (`Muse`/`Nexus`/`Hey`/`Hi`) instead of silently truncating to 2-character prefixes, enforcing a 3-syllable minimum, adding a PCM RMS speech-energy gate with silence stream reset, tuning `sherpa-onnx` threshold/score (`0.50` / `1.0`), adding a 3.5s post-call/post-trigger cooldown, and suppressing `ChatVoicePlayer` echo; (2) Root screenshot `EACCES (Permission denied)` caused by root-owned `chmod 600` temp files by pre-creating app-owned `0600` cache files before in-place redirection (plus `chown` fallback and Android 11+ hybrid zero-PNG Accessibility screenshot acceleration); (3) empty UI element trees in deep custom-view apps by defaulting `uiautomator dump` to full uncompressed mode requiring `<node` tags with `su 2000` fallback, adding `flagIncludeNotImportantViews`, raising Accessibility traversal depth to 64 without burning node quota on empty layout wrappers, and adding multi-window same-package merging. Added: `visible_text_summary` on all UI snapshots, safe 1–5 step `nexus.ui_sequence` action batching (24 native tools total, per-step policy checks and immediate halt on confirmation/error), and `crop` + `compact` (<=36 KiB default) screenshot options. Verified with 41 test classes / 273 JVM unit tests, lint, release build, and repository gates; reuses the existing upgrade signing chain.
+
 ## [0.8.0-beta] - 2027-01-03
 
 阶段七大版本预发布：全新 5 步新手引导与端侧声纹锁引导自测、Android 9–16 多设备/挖孔/前台服务全兼容、受控手机操控端到端提速与灵动岛/通话协同重构、核心大文件模块化拆包，以及独立安全隐私与交互审计的全面加固。沿用同一升级签名，可直接覆盖安装并保留全部本地数据。

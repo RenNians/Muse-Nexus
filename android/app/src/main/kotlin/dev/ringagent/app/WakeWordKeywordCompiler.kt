@@ -32,11 +32,25 @@ data class CompiledKwsKeywords(
 object WakeWordKeywordCompiler {
 
     private const val MAX_PHRASES = 8
-    private const val MIN_HANZI_SYLLABLES = 2
+    // 3.3M 轻量中文 KWS 模型对 2 字短词（如「你好」）极易受环境底噪误触，最低要求 3 个有效音节。
+    private const val MIN_HANZI_SYLLABLES = 3
     private val SPECIAL_MODEL_TOKENS = setOf("<blk>", "<sos/eos>", "<unk>", "<eps>")
     private val PHRASE_DELIMITERS = charArrayOf('\n', '\r', ',', '，', ';', '；', '/', '|')
     private val WHITESPACE_REGEX = Regex("[\\s\\u00A0\\u1680\\u2000-\\u200F\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]+")
     private val RESERVED_LABEL_CHARS = setOf('@', ':', '#', '/', '\\', '|')
+    private val ASCII_WORD_REGEX = Regex("[A-Za-z]+")
+
+    /**
+     * 常见品牌/唤醒英文词到中文近音汉字的受控映射（仅用于中文 KWS 音素展开，保留用户原展示名）：
+     * - `muse` 映射为「谬斯」（`m iù s ī`），还原英文 /mjuːs/ 真实读音；
+     * - 未列入映射表的其他英文单词绝不静默丢弃（防止「你好Abc」退化成 2 字「你好」疯狂误触发）。
+     */
+    private val KNOWN_ENGLISH_PHONETIC_WORDS = mapOf(
+        "muse" to "谬斯",
+        "nexus" to "奈克瑟斯",
+        "hey" to "嘿",
+        "hi" to "嗨",
+    )
 
     /**
      * 解析 `tokens.txt` 中的合法模型音素集合（每行形如 `<token> <id>`）。
@@ -119,11 +133,18 @@ object WakeWordKeywordCompiler {
         val seenLines = HashSet<String>()
 
         for (phrase in rawItems) {
+            val phoneticSource = expandPhoneticSource(phrase, hanziToTokens)
+            if (phoneticSource == null) {
+                // 含未支持英文单词：绝不静默截断成前几个汉字，直接跳过防止退化成短词误触。
+                skipped.add(phrase)
+                continue
+            }
+
             val matchedTokens = mutableListOf<String>()
             val matchedHanzi = StringBuilder()
             var syllableCount = 0
 
-            for (ch in phrase) {
+            for (ch in phoneticSource) {
                 val mapped = hanziToTokens[ch] ?: continue
                 if (mapped.all { token -> token in validTokens && !startsWithReservedPrefix(token) }) {
                     matchedTokens.addAll(mapped)
@@ -191,4 +212,31 @@ object WakeWordKeywordCompiler {
 
     private fun startsWithReservedPrefix(token: String): Boolean =
         token.startsWith("@") || token.startsWith(":") || token.startsWith("#")
+
+    /**
+     * 将短语中的常见受控英文词（如 `Muse` / `Nexus`）展开为近音汉字序列；
+     * 若展开后仍残留未支持的英文字母，返回 `null` 由上层安全跳过，杜绝把「你好Foo」静默缩水成「你好」。
+     */
+    private fun expandPhoneticSource(
+        phrase: String,
+        hanziToTokens: Map<Char, List<String>>,
+    ): String? {
+        var hasUnsupportedAscii = false
+        val asciiExpanded = ASCII_WORD_REGEX.replace(phrase) { match ->
+            val mapped = KNOWN_ENGLISH_PHONETIC_WORDS[match.value.lowercase()]
+            if (mapped == null) {
+                hasUnsupportedAscii = true
+                match.value
+            } else {
+                mapped
+            }
+        }
+        if (hasUnsupportedAscii) return null
+        // 内置汉字音素表中「缪」读音为姓氏 m óu；遇「缪斯」且词表含「谬」(m iù) 时自动校正为真实读音 m iù s ī。
+        return if ('谬' in hanziToTokens && asciiExpanded.contains("缪斯")) {
+            asciiExpanded.replace("缪斯", "谬斯")
+        } else {
+            asciiExpanded
+        }
+    }
 }

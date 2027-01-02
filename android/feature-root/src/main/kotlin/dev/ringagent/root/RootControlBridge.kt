@@ -58,23 +58,43 @@ object RootControlBridge {
 
     /**
      * 采集当前前台页面 `uiautomator dump` XML 内容，采集完成后立即删除临时文件并保留真实退出码。
-     * 优先使用 `--compressed` 跳过无语义空壳布局容器（提速 30%~50%），失败时平滑回退标准 dump。
+     *
+     * 根因说明：
+     * - 部分大型应用（如微信朋友圈、自定义 RecyclerView）会把交互按钮挂在 `importantForAccessibility=no`
+     *   节点下，优先使用 `--compressed` 会把整页过滤成空 `<hierarchy/>`；
+     * - 因此默认首选完整 `uiautomator dump` 并要求输出必须真正包含 `<node`；
+     * - 若部分 Android 14–16 ROM 拒绝 UID 0 直接调用 `uiautomator`，自动降级尝试 `su 2000`（Shell UID）
+     *   与 `--compressed` 兜底，绝不把空 `<hierarchy rotation="0"/>` 误当成有效快照返回。
      */
     suspend fun dumpUiHierarchyXml(): Result<String> = withContext(Dispatchers.IO) {
-        val compressedCmd =
-            "uiautomator dump --compressed $TMP_UI_DUMP_PATH >/dev/null 2>&1 && cat $TMP_UI_DUMP_PATH; rc=\$?; rm -f $TMP_UI_DUMP_PATH; (exit \$rc)"
-        val (code1, out1) = runWhitelistedCommand(compressedCmd, timeoutSec = 7)
-        if (code1 == 0 && out1.contains("<hierarchy")) {
+        val fullCmd =
+            "uiautomator dump $TMP_UI_DUMP_PATH >/dev/null 2>&1 && cat $TMP_UI_DUMP_PATH; rc=\$?; rm -f $TMP_UI_DUMP_PATH; (exit \$rc)"
+        val (code1, out1) = runWhitelistedCommand(fullCmd, timeoutSec = 9)
+        if (code1 == 0 && hasValidHierarchyNodes(out1)) {
             return@withContext Result.success(out1)
         }
-        val fallbackCmd =
-            "uiautomator dump $TMP_UI_DUMP_PATH >/dev/null 2>&1 && cat $TMP_UI_DUMP_PATH; rc=\$?; rm -f $TMP_UI_DUMP_PATH; (exit \$rc)"
-        val (code2, out2) = runWhitelistedCommand(fallbackCmd, timeoutSec = 9)
-        if (code2 == 0 && out2.contains("<hierarchy")) {
-            Result.success(out2)
-        } else {
-            Result.failure(IllegalStateException("Root uiautomator 控件树采集失败（code=$code2）"))
+
+        val shellUidCmd =
+            "su 2000 -c 'uiautomator dump $TMP_UI_DUMP_PATH' >/dev/null 2>&1 && cat $TMP_UI_DUMP_PATH; rc=\$?; rm -f $TMP_UI_DUMP_PATH; (exit \$rc)"
+        val (code2, out2) = runWhitelistedCommand(shellUidCmd, timeoutSec = 8)
+        if (code2 == 0 && hasValidHierarchyNodes(out2)) {
+            return@withContext Result.success(out2)
         }
+
+        val compressedCmd =
+            "uiautomator dump --compressed $TMP_UI_DUMP_PATH >/dev/null 2>&1 && cat $TMP_UI_DUMP_PATH; rc=\$?; rm -f $TMP_UI_DUMP_PATH; (exit \$rc)"
+        val (code3, out3) = runWhitelistedCommand(compressedCmd, timeoutSec = 7)
+        if (code3 == 0 && hasValidHierarchyNodes(out3)) {
+            return@withContext Result.success(out3)
+        }
+
+        val emptyHierarchy = out1.contains("<hierarchy") || out2.contains("<hierarchy") || out3.contains("<hierarchy")
+        val detail = if (emptyHierarchy) {
+            "Root uiautomator 返回空控件树（建议同时开启「受控手机操控」无障碍服务以启用高速读屏）"
+        } else {
+            "Root uiautomator 控件树采集失败（codes=$code1/$code2/$code3）"
+        }
+        Result.failure(IllegalStateException(detail))
     }
 
     /** 白名单整型点击指令。 */
@@ -121,21 +141,46 @@ object RootControlBridge {
         else Result.failure(IllegalStateException("Root 清空输入框失败：${err.ifBlank { "exit=$code" }}"))
     }
 
-    /** 受控截屏采集：强制先查 `FLAG_SECURE`，读入内存后立即删除临时文件。 */
-    suspend fun captureScreenPng(cacheDir: File): Result<ByteArray> = withContext(Dispatchers.IO) {
+    /**
+     * 受控截屏采集：强制先查 `FLAG_SECURE`，读入内存后立即删除临时文件。
+     *
+     * 权限与隔离根因修复：
+     * - 先由 App 自身进程在私有 `cacheDir` 预创建并设为严格 `0600`（属主为本 App UID + `app_data_file` 上下文）；
+     * - Root 侧优先用 `cat >` 原地写入已有 inode，天然保留 App 属主、`0600` 私密权限与 SELinux 上下文，
+     *   彻底消除旧版 `cp && chmod 600` 造成 `root:root 0600` 导致 App 读取时报 `EACCES` 的故障；
+     * - 若遇内核限制重定向则自动回退 `cp && chown <appUid>:<appUid> && chmod 600`，同样零全局可读暴露。
+     */
+    suspend fun captureScreenPng(cacheDir: File, appUid: Int = -1): Result<ByteArray> = withContext(Dispatchers.IO) {
         if (isForegroundWindowSecure()) {
             return@withContext Result.failure(SecurityException("FLAG_SECURE"))
         }
+        // 清理历史异常中断可能遗留在私有缓存目录的旧临时截屏文件。
+        runCatching {
+            cacheDir.listFiles { f -> f.isFile && f.name.startsWith("nexus_pc_root_cap_") && f.name.endsWith(".png") }
+                ?.forEach { it.delete() }
+        }
         val privateTmp = File(cacheDir, "nexus_pc_root_cap_${System.currentTimeMillis()}.png")
         try {
+            privateTmp.parentFile?.mkdirs()
+            privateTmp.createNewFile()
+            privateTmp.setReadable(false, false)
+            privateTmp.setWritable(false, false)
+            privateTmp.setReadable(true, true)
+            privateTmp.setWritable(true, true)
+
             val safeDst = privateTmp.absolutePath.replace("'", "")
+            val writePart = if (appUid >= 0) {
+                "(cat $TMP_CAP_PNG_PATH > '$safeDst' 2>/dev/null || (cp $TMP_CAP_PNG_PATH '$safeDst' && chown $appUid:$appUid '$safeDst' && chmod 600 '$safeDst'))"
+            } else {
+                "cat $TMP_CAP_PNG_PATH > '$safeDst'"
+            }
             val cmd =
-                "screencap -p $TMP_CAP_PNG_PATH && cp $TMP_CAP_PNG_PATH '$safeDst' && chmod 600 '$safeDst'; rc=\$?; rm -f $TMP_CAP_PNG_PATH; (exit \$rc)"
+                "screencap -p $TMP_CAP_PNG_PATH >/dev/null 2>&1 && $writePart; rc=\$?; rm -f $TMP_CAP_PNG_PATH; (exit \$rc)"
             val (code, _) = runWhitelistedCommand(cmd, timeoutSec = 9)
             if (code == 0 && privateTmp.exists() && privateTmp.length() in 1L..MAX_RAW_PNG_BYTES) {
                 Result.success(privateTmp.readBytes())
             } else {
-                Result.failure(IllegalStateException("Root 截屏采集失败（code=$code）"))
+                Result.failure(IllegalStateException("Root 截屏采集失败（code=$code, size=${privateTmp.length()}）"))
             }
         } catch (err: Throwable) {
             Result.failure(err)
@@ -143,6 +188,10 @@ object RootControlBridge {
             runCatching { privateTmp.delete() }
         }
     }
+
+    /** 校验 `uiautomator dump` XML 是否真实包含有效 `<node` 元素（拒绝空 `<hierarchy rotation="0"/>`）。 */
+    fun hasValidHierarchyNodes(xml: String): Boolean =
+        xml.contains("<hierarchy") && xml.contains("<node")
 
     /** 纯函数解析 `dumpsys` 输出中的前台 `packageName` 与完整 `activityName`（便于 JVM 单测）。 */
     fun parseForegroundComponent(dumpsysOutput: String): Pair<String, String>? {

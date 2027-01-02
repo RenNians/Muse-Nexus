@@ -45,8 +45,8 @@ class AccessibilityControlEngine(
 
     override suspend fun readForegroundContext(): ForegroundAppContext? = withContext(Dispatchers.Main.immediate) {
         val service = PhoneControlAccessibilityService.activeService.value ?: return@withContext null
-        // 严格 Fail-Closed：rootInActiveWindow 为空（受限窗口、锁屏或下拉系统面板）时绝不回落过期白名单缓存。
-        val rootPkg = runCatching { service.rootInActiveWindow?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+        // 严格 Fail-Closed：优先读取当前活动窗口包名，受浮层短暂干扰时才查活跃应用窗；锁屏/系统安全窗返回 null。
+        val rootPkg = runCatching { service.resolveActiveApplicationPackage() }.getOrNull().orEmpty()
         if (rootPkg.isEmpty()) return@withContext null
         val cached = PhoneControlAccessibilityService.foregroundContext.value
         ForegroundAppContext(
@@ -67,6 +67,20 @@ class AccessibilityControlEngine(
         } ?: return Result.failure(IllegalStateException("当前无法读取活动窗口控件树"))
 
         val (fg, rawNodes) = captured
+        val blacklistedVisible = PhoneControlUiTreeParser.findHardBlacklistedVisiblePackage(rawNodes)
+        if (blacklistedVisible != null) {
+            return Result.success(
+                UiTreeSnapshot(
+                    packageName = blacklistedVisible,
+                    activityName = "",
+                    screenWidth = screenWidth.coerceAtLeast(1),
+                    screenHeight = screenHeight.coerceAtLeast(1),
+                    capturedAtMs = System.currentTimeMillis(),
+                    engine = kind,
+                    elements = emptyList(),
+                ),
+            )
+        }
         val resolvedPkg = fg.packageName.ifBlank { knownForeground?.packageName.orEmpty() }
         val resolvedAct = fg.activityName.ifBlank { knownForeground?.activityName.orEmpty() }
         val snapshot = PhoneControlUiTreeParser.buildSnapshot(

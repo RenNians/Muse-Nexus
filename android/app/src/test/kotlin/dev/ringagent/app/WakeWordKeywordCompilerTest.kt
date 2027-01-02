@@ -32,6 +32,11 @@ class WakeWordKeywordCompilerTest {
         àn 21
         l 22
         ǚ 23
+        m 24
+        iù 25
+        s 26
+        ī 27
+        óu 28
     """.trimIndent()
 
     private val sampleHanziTsv = """
@@ -42,6 +47,9 @@ class WakeWordKeywordCompilerTest {
         小	x iǎo
         伴	b àn
         侣	l ǚ
+        谬	m iù
+        缪	m óu
+        斯	s ī
         坏	NOT_IN_TOKENS x
     """.trimIndent()
 
@@ -156,5 +164,33 @@ class WakeWordKeywordCompilerTest {
         assertEquals(OfflineWakeWordController.DEFAULT_CUSTOM_PHRASE, compiled.acceptedLabels[0])
         assertEquals("你好助手", compiled.acceptedLabels[1])
         assertTrue(compiled.lines.all { !it.substringAfterLast('@').any(Char::isWhitespace) })
+    }
+
+    @Test
+    fun knownBrandEnglishWordsExpandToFullSyllablesWhileShortOrUnknownEnglishAreRejected() {
+        val validTokens = WakeWordKeywordCompiler.parseValidTokens(sampleTokensTxt)
+        val hanziMap = WakeWordKeywordCompiler.parseHanziTokenMap(sampleHanziTsv)
+
+        // 「你好Muse」必须完整展开为 4 音节（n ǐ h ǎo m iù s ī），绝不能静默截断成 2 字「你好」。
+        val compiled = WakeWordKeywordCompiler.compile(
+            rawPhrases = "你好Muse, 你好缪斯, 你好, 你好Unknown",
+            hanziToTokens = hanziMap,
+            validTokens = validTokens,
+        )
+
+        assertEquals(2, compiled.lines.size)
+        assertEquals("n ǐ h ǎo m iù s ī @你好Muse", compiled.lines[0])
+        assertEquals("n ǐ h ǎo m iù s ī @你好缪斯", compiled.lines[1])
+        assertEquals(listOf("你好Muse", "你好缪斯"), compiled.acceptedLabels)
+        assertEquals(listOf("你好", "你好Unknown"), compiled.skippedPhrases)
+        assertTrue(compiled.lines.all { WakeWordKeywordCompiler.isSafeSherpaKeywordLine(it, validTokens) })
+    }
+
+    @Test
+    fun pcm16RmsGateDistinguishesSilenceFromSpeech() {
+        val silence = ShortArray(320) { 0 }
+        val speech = ShortArray(320) { idx -> if (idx % 2 == 0) 2000 else -2000 }
+        assertEquals(0f, OfflineWakeWordController.computePcm16Rms(silence, silence.size), 0.0001f)
+        assertTrue(OfflineWakeWordController.computePcm16Rms(speech, speech.size) > 0.05f)
     }
 }

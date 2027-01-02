@@ -289,13 +289,22 @@ object MuseToolPermissionPolicy {
             guideSummary = "nexus.ui_key (press safe navigation key: back/home/recents; returns after_ui when still in whitelisted app)",
         ),
         MuseToolPrivacySpec(
+            toolId = "nexus.ui_sequence",
+            defaultEnabled = false,
+            tier = MuseToolRiskTier.EXPERIMENTAL_CONTROL,
+            riskBadge = "连续动作",
+            privacyImpact = "在白名单应用内连续执行 1–5 步基础导航动作（tap/swipe/key/wait），减少云端往返耗时，收尾返回最新脱敏界面快照。",
+            boundaryNote = "单批上限 5 步，禁止混入文本输入或截屏；每步独立过白名单、黑名单与锁屏校验，命中需确认动作立即暂停熔断。",
+            guideSummary = "nexus.ui_sequence (execute 1-5 safe tap/swipe/key/wait steps in one round-trip with per-step safety checks and final after_ui)",
+        ),
+        MuseToolPrivacySpec(
             toolId = "nexus.ui_screenshot",
             defaultEnabled = false,
             tier = MuseToolRiskTier.EXPERIMENTAL_CONTROL,
             riskBadge = "高风险截屏",
-            privacyImpact = "对白名单非隐私页面采集压缩截图（可选叠画 SoM 编号框）传给云端识别图标与画布界面。",
+            privacyImpact = "对白名单非隐私页面采集压缩截图（默认轻量快速档，可选局部裁剪 crop 与 SoM 编号框）传给云端识别图标与画布界面。",
             boundaryNote = "除总开关与本开关外，还必须单独开启 6B 受控截屏子开关；命中 FLAG_SECURE 或黑名单一律硬拒绝。",
-            guideSummary = "nexus.ui_screenshot (capture compressed screenshot with optional SoM markers of whitelisted non-secure screen)",
+            guideSummary = "nexus.ui_screenshot (capture compressed screenshot with optional crop, compact mode, and SoM markers of whitelisted non-secure screen)",
         ),
     )
 

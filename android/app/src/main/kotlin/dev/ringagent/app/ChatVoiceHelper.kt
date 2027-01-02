@@ -198,6 +198,9 @@ object ChatVoicePlayer {
     private var progressHandler: Handler? = null
     private var progressRunnable: Runnable? = null
 
+    /** 当前是否正在外放语音条或官方音频附件（供离线语音唤醒门卫抑制自播回声误触发）。 */
+    fun isPlaying(): Boolean = _inboundState.value.isPlaying
+
     @Synchronized
     fun playFile(messageId: String, file: File, onError: (String) -> Unit = {}) {
         val current = _inboundState.value

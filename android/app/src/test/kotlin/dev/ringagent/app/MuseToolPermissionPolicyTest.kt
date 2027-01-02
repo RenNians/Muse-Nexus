@@ -54,6 +54,7 @@ class MuseToolPermissionPolicyTest {
             "nexus.ui_swipe",
             "nexus.ui_input",
             "nexus.ui_key",
+            "nexus.ui_sequence",
             "nexus.ui_screenshot",
         )
         assertEquals(expectedEnabled, MuseToolPermissionPolicy.defaultEnabledToolIds)
@@ -118,7 +119,7 @@ class MuseToolPermissionPolicyTest {
     @Test
     fun buildDeviceGuideOnlyMentionsAuthorizedToolsAndHandlesEmptySet() {
         val defaultGuide = MuseToolPermissionPolicy.buildDeviceGuide(MuseToolPermissionPolicy.defaultEnabledToolIds)
-        assertTrue(defaultGuide.contains("Authorized skills (5/23)"))
+        assertTrue(defaultGuide.contains("Authorized skills (5/24)"))
         assertTrue(defaultGuide.contains("nexus.alert"))
         assertTrue(defaultGuide.contains("nexus.ring"))
         assertTrue(defaultGuide.contains("nexus.send_voice"))

@@ -4,6 +4,7 @@ package dev.ringagent.app.control
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.os.Process
 import dev.ringagent.root.RootControlBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -121,7 +122,7 @@ class RootControlEngine(
         RootControlBridge.keyEvent(key.androidKeyCode)
 
     override suspend fun captureScreenshot(): EngineScreenshotResult = withContext(Dispatchers.IO) {
-        val result = RootControlBridge.captureScreenPng(appContext.cacheDir)
+        val result = RootControlBridge.captureScreenPng(appContext.cacheDir, Process.myUid())
         result.fold(
             onSuccess = { bytes ->
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

@@ -195,7 +195,7 @@ fun OnboardingVoiceWakeStep(
                         customPhrasesDraft = it
                         customPhrasesSavedHint = ""
                     },
-                    label = { Text("自定义中文唤醒词（逗号分隔，建议 3–5 字）") },
+                    label = { Text("自定义唤醒词（至少 3 字汉字，支持 Muse/Nexus）") },
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(

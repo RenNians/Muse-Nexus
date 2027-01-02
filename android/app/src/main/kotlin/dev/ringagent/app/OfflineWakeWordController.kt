@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -57,6 +58,9 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
     private val running = AtomicBoolean(false)
     private val pausedForCall = AtomicBoolean(false)
+
+    @Volatile
+    private var cooldownUntilElapsedMs: Long = 0L
 
     @Volatile
     private var workerThread: Thread? = null
@@ -153,9 +157,10 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         stop()
     }
 
-    /** 通话结束后若用户仍开启离线唤醒，则自动恢复门卫监听。 */
+    /** 通话结束后若用户仍开启离线唤醒，则自动恢复门卫监听（附带防挂断回声冷却期）。 */
     fun resumeAfterCall() {
         pausedForCall.set(false)
+        cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + POST_TRIGGER_COOLDOWN_MS
         val cb = callback ?: return
         if (isEnabled()) {
             start(cb)
@@ -218,11 +223,16 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
                 val read = recorder.read(frameShorts, 0, frameShorts.size)
                 if (read > 0) {
-                    // 官方音效播放期间及 220ms 残响尾迹期内抑制唤醒检测，避免自播音频误触发。
-                    detector.setSuppressed(MuseSoundPlayerBridge.isPlayingOrInEchoTail())
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val suppressed = nowElapsed < cooldownUntilElapsedMs ||
+                        MuseSoundPlayerBridge.isPlayingOrInEchoTail() ||
+                        ChatVoicePlayer.isPlaying()
+                    // 冷却期、官方音效残响期及语音条外放期间抑制唤醒检测，避免自播音频与挂断爆音循环误触发。
+                    detector.setSuppressed(suppressed)
                     val detected = detector.feed16k(frameShorts, read)
-                    if (detected) {
+                    if (detected && !suppressed) {
                         Log.i(TAG, "Offline wake-word triggered: Hey Muse")
+                        cooldownUntilElapsedMs = nowElapsed + POST_TRIGGER_COOLDOWN_MS
                         releaseRecorder(recorder)
                         recorder = null
                         running.set(false)
@@ -247,7 +257,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
         val phrasesRaw = getCustomPhrases()
         val prepared = prepareCustomKwsFiles(phrasesRaw)
         if (prepared == null) {
-            _liveStatus.value = "自定义唤醒模型未就绪或唤醒词不含有效汉字"
+            _liveStatus.value = "唤醒词需 3 字以上汉字（支持 Muse/Nexus），请修改后保存"
             running.set(false)
             return
         }
@@ -269,8 +279,9 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                 ),
                 maxActivePaths = 4,
                 keywordsFile = keywordsFilePath,
-                keywordsScore = 1.5f,
-                keywordsThreshold = 0.25f,
+                // 稳健灵敏度参数：避免过高 boost 与 0.25 极低阈值把环境底噪强推成持续误唤醒。
+                keywordsScore = CUSTOM_KEYWORDS_SCORE,
+                keywordsThreshold = CUSTOM_KEYWORDS_THRESHOLD,
                 numTrailingBlanks = 1,
             )
             KeywordSpotter(assetManager = null, config = cfg)
@@ -294,6 +305,8 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
         try {
             Log.i(TAG, "Custom KWS listener started: labels=$displayLabels")
+            var lastSpeechElapsedMs = 0L
+            var streamHasUnresetAudio = false
             while (running.get()) {
                 val shouldListen = !isScreenOnOnly() || (powerManager?.isInteractive == true)
                 if (!shouldListen) {
@@ -301,6 +314,7 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                         releaseRecorder(recorder)
                         recorder = null
                         spotter.reset(stream)
+                        streamHasUnresetAudio = false
                     }
                     _liveStatus.value = "已暂停（息屏省电中）"
                     Thread.sleep(600L)
@@ -328,8 +342,28 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
                 val read = recorder.read(frameShorts, 0, frameShorts.size)
                 if (read > 0) {
-                    if (MuseSoundPlayerBridge.isPlayingOrInEchoTail()) {
-                        spotter.reset(stream)
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (nowElapsed < cooldownUntilElapsedMs ||
+                        MuseSoundPlayerBridge.isPlayingOrInEchoTail() ||
+                        ChatVoicePlayer.isPlaying()
+                    ) {
+                        if (streamHasUnresetAudio) {
+                            spotter.reset(stream)
+                            streamHasUnresetAudio = false
+                        }
+                        continue
+                    }
+                    // 人声能量门限：纯静音与轻底噪不送入解码，且连续静音超过 1.2s 自动重置流，彻底杜绝幽灵连发。
+                    val frameRms = computePcm16Rms(frameShorts, read)
+                    if (frameRms >= MIN_SPEECH_RMS) {
+                        lastSpeechElapsedMs = nowElapsed
+                    }
+                    val withinSpeechTail = lastSpeechElapsedMs > 0L && (nowElapsed - lastSpeechElapsedMs) <= SPEECH_TAIL_MS
+                    if (!withinSpeechTail) {
+                        if (streamHasUnresetAudio && (nowElapsed - lastSpeechElapsedMs) >= SILENCE_RESET_MS) {
+                            spotter.reset(stream)
+                            streamHasUnresetAudio = false
+                        }
                         continue
                     }
                     for (i in 0 until read) {
@@ -337,13 +371,16 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
                     }
                     val slice = if (read == frameFloats.size) frameFloats else frameFloats.copyOf(read)
                     stream.acceptWaveform(slice, 16_000)
+                    streamHasUnresetAudio = true
                     while (spotter.isReady(stream)) {
                         spotter.decode(stream)
                     }
                     val kw = spotter.getResult(stream).keyword.trim()
                     if (kw.isNotEmpty()) {
-                        Log.i(TAG, "Custom KWS wake-word triggered: $kw")
+                        Log.i(TAG, "Custom KWS wake-word triggered: $kw (rms=$frameRms)")
+                        cooldownUntilElapsedMs = nowElapsed + POST_TRIGGER_COOLDOWN_MS
                         spotter.reset(stream)
+                        streamHasUnresetAudio = false
                         releaseRecorder(recorder)
                         recorder = null
                         running.set(false)
@@ -465,6 +502,13 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
     companion object {
         private const val TAG = "OfflineKWS"
+        private const val CUSTOM_KEYWORDS_SCORE = 1.0f
+        private const val CUSTOM_KEYWORDS_THRESHOLD = 0.50f
+        private const val MIN_SPEECH_RMS = 0.012f
+        private const val SPEECH_TAIL_MS = 800L
+        private const val SILENCE_RESET_MS = 1_200L
+        private const val POST_TRIGGER_COOLDOWN_MS = 3_500L
+
         const val PREF_KWS_ENABLED = "kws_hey_muse_enabled"
         const val PREF_KWS_SCREEN_ON_ONLY = "kws_screen_on_only"
         const val PREF_KWS_ENGINE_MODE = "kws_engine_mode"
@@ -475,5 +519,17 @@ class OfflineWakeWordController(context: Context) : WakeupProvider {
 
         private val _liveStatus = MutableStateFlow("未开启")
         val liveStatus: StateFlow<String> = _liveStatus.asStateFlow()
+
+        /** 计算 16-bit PCM 音频帧的归一化 RMS 能量（0.0..1.0），用于静音门限拦截底噪误触。 */
+        internal fun computePcm16Rms(samples: ShortArray, count: Int): Float {
+            val len = count.coerceIn(0, samples.size)
+            if (len == 0) return 0f
+            var sumSq = 0.0
+            for (i in 0 until len) {
+                val norm = samples[i] / 32768.0
+                sumSq += norm * norm
+            }
+            return kotlin.math.sqrt(sumSq / len).toFloat()
+        }
     }
 }

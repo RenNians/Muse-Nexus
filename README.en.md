@@ -8,7 +8,7 @@
 
 Nexus is an open-source Android companion for Meta Muse. It uses the official **Muse Gadget SDK** to let cloud Muse call the phone, send voice messages, surface reminders and use a small set of phone tools. Conversations, memory and reasoning stay in the cloud; the device handles permissions, UI and local capabilities. No self-hosted relay is required.
 
-> The latest public pre-release is **v0.8.0-beta**. APIs, UI details and data formats may change during beta.
+> The latest public pre-release is **v0.8.1-beta**. APIs, UI details and data formats may change during beta.
 
 ## Features
 
@@ -16,7 +16,7 @@ Nexus is an open-source Android companion for Meta Muse. It uses the official **
 - **Chat & reading experience**: authoritative timeline merge/dedup, block & inline Markdown rendering (tables, `<details>`, task lists, safe external links), official option & image cards, fullscreen image zoom/save, in-place retry or edit-and-resend for failed messages, and real `MuseTurn` status indicators.
 - **Voice, video & widgets**: native voice reply controls (pause, resume, seek, 0.75×–2×) with clearly labelled transcripts; H.264 real-time video calls with in-call camera/gallery photo capture; 4×2 and 2×2 Android home-screen companion widgets.
 - **Inbound file bubbles & modular Dynamic Island**: unified ledger for `nexus.send_file` and official encrypted attachments with persistent per-file bubbles and system open; zero-screen-read accessibility cutout overlay with floating-window fallback, auto-expanded file completion, subtle wake alerts, and live Kill Switch.
-- **23 phone tools & privacy authorization center**: unified `nexus.*` catalog with protocol-level filtering and execution-layer gating, including 6 opt-in **experimental controlled phone control** tools (hot-switchable Accessibility / Shizuku ADB / Root engines, persistent Root shell & hybrid fast Accessibility reads, automatic `after_ui` snapshots, empty-by-default app whitelist, Fail-Closed `FLAG_SECURE` & payment/lockscreen blacklist, 3-tier confirmation, Dynamic Island/call coexistence with red Kill Switch, and 100-entry audit log). See the [tool manual](docs/muse-tools.md) (Chinese).
+- **24 phone tools & privacy authorization center**: unified `nexus.*` catalog with protocol-level filtering and execution-layer gating, including 7 opt-in **experimental controlled phone control** tools (hot-switchable Accessibility / Shizuku ADB / Root engines, persistent Root shell & hybrid fast Accessibility reads/screenshots, automatic `after_ui` snapshots with `visible_text_summary`, safe 1–5 step `nexus.ui_sequence` batching, cropped/compact screenshots, empty-by-default app whitelist, Fail-Closed `FLAG_SECURE` & payment/lockscreen blacklist, 3-tier confirmation, Dynamic Island/call coexistence with red Kill Switch, and 100-entry audit log). See the [tool manual](docs/muse-tools.md) (Chinese).
 - **Onboarding, notifications & on-device speech**: 5-step first-run onboarding with guided voiceprint prompts, quality scoring, and self-test; dedicated 3-tab notification forwarding center with local sensitive-content filtering; local Silero VAD, CAM++ speaker verification, and safe-compiled sherpa-onnx offline keyword spotting.
 - **Transparency**: Settings → About Nexus shows the version, licenses, privacy notice and a user-initiated GitHub release check.
 

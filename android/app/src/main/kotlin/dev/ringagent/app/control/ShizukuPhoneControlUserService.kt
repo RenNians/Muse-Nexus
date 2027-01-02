@@ -47,18 +47,18 @@ class ShizukuPhoneControlUserService : IPhoneControlShellService.Stub {
     override fun dumpUiHierarchyXml(): String {
         val tmpFile = File("/data/local/tmp/nexus_pc_shizuku_ui.xml")
         return try {
-            // 优先使用 --compressed 跳过无语义空壳布局容器（提速 30%~50%），失败自动回退标准 dump。
-            val (code1, _) = execArgs(listOf("uiautomator", "dump", "--compressed", tmpFile.absolutePath), timeoutSec = 7)
+            // 默认首选完整 uiautomator dump（保留微信等应用的非重要标记交互节点），且强制校验包含 <node。
+            val (code1, _) = execArgs(listOf("uiautomator", "dump", tmpFile.absolutePath), timeoutSec = 8)
             if (code1 == 0 && tmpFile.exists() && tmpFile.length() > 0L) {
-                val compressed = tmpFile.readText(Charsets.UTF_8)
-                if (compressed.contains("<hierarchy")) return compressed
+                val full = tmpFile.readText(Charsets.UTF_8)
+                if (full.contains("<hierarchy") && full.contains("<node")) return full
             }
-            val (code2, _) = execArgs(listOf("uiautomator", "dump", tmpFile.absolutePath), timeoutSec = 8)
+            val (code2, _) = execArgs(listOf("uiautomator", "dump", "--compressed", tmpFile.absolutePath), timeoutSec = 7)
             if (code2 == 0 && tmpFile.exists() && tmpFile.length() > 0L) {
-                tmpFile.readText(Charsets.UTF_8)
-            } else {
-                ""
+                val compressed = tmpFile.readText(Charsets.UTF_8)
+                if (compressed.contains("<hierarchy") && compressed.contains("<node")) return compressed
             }
+            ""
         } catch (_: Throwable) {
             ""
         } finally {

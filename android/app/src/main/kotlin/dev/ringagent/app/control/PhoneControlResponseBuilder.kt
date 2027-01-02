@@ -87,6 +87,10 @@ object PhoneControlResponseBuilder {
         .put("error", code)
         .put("message", message)
 
+    internal fun attachAfterUiTo(target: JSONObject, afterUi: AfterUiAttachment) {
+        target.appendAfterUi(afterUi)
+    }
+
     private fun JSONObject.appendAfterUi(afterUi: AfterUiAttachment) {
         when (afterUi) {
             is AfterUiAttachment.Attached -> {

@@ -271,4 +271,40 @@ class PhoneControlUiTreeParserTest {
         assertTrue(RootControlBridge.detectFocusedWindowSecureFlag(splitWithSecureOverlay, splitDisplays))
         assertTrue(ShizukuPhoneControlUserService.detectFocusedWindowSecureFlag(splitWithSecureOverlay, splitDisplays))
     }
+
+    @Test
+    fun validHierarchyCheckRejectsEmptyRootAndSnapshotBuildsRedactedTextSummary() {
+        assertFalse(RootControlBridge.hasValidHierarchyNodes(""))
+        assertFalse(RootControlBridge.hasValidHierarchyNodes("<?xml version='1.0'?><hierarchy rotation=\"0\" />"))
+        assertTrue(
+            RootControlBridge.hasValidHierarchyNodes(
+                "<?xml version='1.0'?><hierarchy rotation=\"0\"><node text=\"赞\" bounds=\"[0,0][100,100]\" /></hierarchy>",
+            ),
+        )
+
+        val snap = PhoneControlUiTreeParser.buildSnapshot(
+            packageName = "com.example.social",
+            activityName = "FeedActivity",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            capturedAtMs = 5_000L,
+            engine = PhoneControlEngineKind.ROOT,
+            rawNodes = listOf(
+                RawUiNode(text = "朋友圈", packageName = "com.example.social", bounds = UiNodeBounds(40, 80, 300, 140)),
+                RawUiNode(text = "朋友圈", packageName = "com.example.social", bounds = UiNodeBounds(40, 200, 300, 260)),
+                RawUiNode(contentDesc = "评论与点赞", packageName = "com.example.social", clickable = true, bounds = UiNodeBounds(900, 600, 1020, 680)),
+                RawUiNode(text = "secret999", packageName = "com.example.social", editable = true, password = true, bounds = UiNodeBounds(40, 800, 900, 900)),
+            ),
+        )
+
+        val summary = snap.buildVisibleTextSummary()
+        assertEquals(listOf("朋友圈", "评论与点赞"), summary)
+
+        val afterUiJson = snap.toAfterUiJson(appLabel = "社交演示")
+        val summaryArr = afterUiJson.getJSONArray("visible_text_summary")
+        assertEquals(2, summaryArr.length())
+        assertEquals("朋友圈", summaryArr.getString(0))
+        assertEquals("评论与点赞", summaryArr.getString(1))
+        assertFalse("可见文字摘要绝不能泄露密码原文", afterUiJson.toString().contains("secret999"))
+    }
 }

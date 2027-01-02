@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,45 +90,153 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /**
+     * 安全解析当前前台活跃应用包名：
+     * - 优先使用 `rootInActiveWindow`；若受浮层影响暂时为空，才在 `windows` 中查找活跃应用窗；
+     * - 若任意可见应用窗口命中硬黑名单（如分屏银行/支付/设置），直接返回该黑名单包名以便上层硬拦截；
+     * - 若当前焦点停留在系统弹窗/锁屏或找不到有效应用窗，严格 Fail-Closed 返回 `null`。
+     */
+    fun resolveActiveApplicationPackage(): String? {
+        findHardBlacklistedVisibleWindowPackage()?.let { return it }
+        val activeRootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+        if (activeRootPkg.isNotEmpty() && !isPassiveSelfOverlayWindow(activeRootPkg)) {
+            return activeRootPkg
+        }
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        // 若有系统/输入法安全窗当前获得焦点，严禁越过它去读底下的应用。
+        val focusedSystem = winList.firstOrNull {
+            (it.isFocused || it.isActive) && it.type == AccessibilityWindowInfo.TYPE_SYSTEM
+        }
+        val focusedSysPkg = runCatching { focusedSystem?.root?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+        if (focusedSysPkg.isNotEmpty() && focusedSysPkg != packageName) {
+            return focusedSysPkg
+        }
+        val appWindow = winList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused)
+        } ?: winList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val appPkg = runCatching { appWindow?.root?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+        return appPkg.ifBlank { null }
+    }
+
     /** 实时读取当前活动窗口包名与原始节点列表（在调用内即时完成脱敏前采集）。 */
     fun captureRawTree(): Pair<ForegroundAppContext, List<RawUiNode>>? {
-        val root = rootInActiveWindow ?: return null
-        val pkg = root.packageName?.toString()?.trim().orEmpty()
+        // 先检查同屏所有可见窗口是否含硬黑名单应用（防分屏银行/支付/系统设置漏网）。
+        findHardBlacklistedVisibleWindowPackage()?.let { blacklistedPkg ->
+            return ForegroundAppContext(packageName = blacklistedPkg, activityName = "") to emptyList()
+        }
+
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = activeRoot?.packageName?.toString()?.trim().orEmpty()
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+
+        // 选择主采集根节点：忽略自身非应用浮层（如灵动岛盖层），绝不忽略 Nexus 自身主应用窗口。
+        val primaryRoot: AccessibilityNodeInfo = if (activeRoot != null && !isPassiveSelfOverlayWindow(activePkg)) {
+            activeRoot
+        } else {
+            winList.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused)
+            }?.root
+                ?: winList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.root
+                ?: return null
+        }
+
+        val pkg = primaryRoot.packageName?.toString()?.trim().orEmpty()
             .ifBlank { _foregroundContext.value?.packageName.orEmpty() }
         val act = _foregroundContext.value?.takeIf { it.packageName == pkg }?.activityName.orEmpty()
-        val nodes = ArrayList<RawUiNode>(96)
+        val nodes = ArrayList<RawUiNode>(128)
+        var visitedCount = 0
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > MAX_TREE_DEPTH || nodes.size >= MAX_RAW_NODES) return
+            if (node == null || depth > MAX_TREE_DEPTH || visitedCount >= MAX_VISITED_NODES || nodes.size >= MAX_RAW_NODES) {
+                return
+            }
+            visitedCount++
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val bounds = UiNodeBounds(rect.left, rect.top, rect.right, rect.bottom)
-            nodes.add(
-                RawUiNode(
-                    packageName = node.packageName?.toString().orEmpty(),
-                    text = node.text?.toString().orEmpty(),
-                    contentDesc = node.contentDescription?.toString().orEmpty(),
-                    resourceId = node.viewIdResourceName.orEmpty(),
-                    className = node.className?.toString().orEmpty(),
-                    bounds = bounds,
-                    visibleToUser = node.isVisibleToUser,
-                    enabled = node.isEnabled,
-                    clickable = node.isClickable,
-                    editable = node.isEditable,
-                    scrollable = node.isScrollable,
-                    checked = if (node.isCheckable) node.isChecked else null,
-                    password = node.isPassword,
-                ),
-            )
+            val nodePkg = node.packageName?.toString().orEmpty()
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val clickable = node.isClickable
+            val editable = node.isEditable
+            val scrollable = node.isScrollable
+            val checkable = node.isCheckable
+            val password = node.isPassword
+            val visible = node.isVisibleToUser
+            val isCrossPackage = pkg.isNotEmpty() && nodePkg.isNotEmpty() && nodePkg != pkg
+
+            // 仅把具备文字/交互/敏感语义或跨包信号的有效节点纳入配额，避免微信等深层空容器提前耗尽 MAX_RAW_NODES。
+            val keepNode = isCrossPackage ||
+                password ||
+                (visible && bounds.isValid && (clickable || editable || scrollable || checkable || text.isNotBlank() || desc.isNotBlank()))
+            if (keepNode) {
+                nodes.add(
+                    RawUiNode(
+                        packageName = nodePkg,
+                        text = text,
+                        contentDesc = desc,
+                        resourceId = node.viewIdResourceName.orEmpty(),
+                        className = node.className?.toString().orEmpty(),
+                        bounds = bounds,
+                        visibleToUser = visible,
+                        enabled = node.isEnabled,
+                        clickable = clickable,
+                        editable = editable,
+                        scrollable = scrollable,
+                        checked = if (checkable) node.isChecked else null,
+                        password = password,
+                    ),
+                )
+            }
             val childCount = node.childCount
             for (i in 0 until childCount) {
+                if (visitedCount >= MAX_VISITED_NODES || nodes.size >= MAX_RAW_NODES) break
                 val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                 visit(child, depth + 1)
             }
         }
 
-        visit(root, 0)
+        visit(primaryRoot, 0)
+
+        // 若活动根是同应用轻量弹窗（如微信朋友圈点赞/评论浮窗）导致节点很少，补采同包主应用窗口节点以便上下文完整。
+        if (pkg.isNotEmpty() && nodes.size < 8) {
+            for (win in winList) {
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val winRoot = runCatching { win.root }.getOrNull() ?: continue
+                if (winRoot == primaryRoot) continue
+                val winPkg = winRoot.packageName?.toString()?.trim().orEmpty()
+                if (winPkg == pkg) {
+                    visit(winRoot, 0)
+                    if (nodes.size >= MAX_RAW_NODES) break
+                }
+            }
+        }
+
         return ForegroundAppContext(packageName = pkg, activityName = act) to nodes
+    }
+
+    private fun findHardBlacklistedVisibleWindowPackage(): String? {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        for (win in winList) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val winPkg = runCatching { win.root?.packageName?.toString()?.trim() }.getOrNull().orEmpty()
+            if (winPkg.isNotEmpty() && PhoneControlPolicy.isHardBlacklistedPackage(winPkg)) {
+                return winPkg
+            }
+        }
+        return null
+    }
+
+    private fun isPassiveSelfOverlayWindow(rootPkg: String): Boolean {
+        if (rootPkg != packageName) return false
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        // 只要存在自身 TYPE_APPLICATION 窗口处于前台，绝不视为浮层（保持禁止操控 Nexus 自身界面铁律）。
+        val hasSelfAppWindow = winList.any { win ->
+            win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                runCatching { win.root?.packageName?.toString()?.trim() }.getOrNull() == packageName
+        }
+        if (hasSelfAppWindow) return false
+        return winList.any { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
     }
 
     /** 尝试按匹配控件的原生无障碍点击；返回 false 时由上层回落坐标手势点击。 */
@@ -366,7 +475,8 @@ class PhoneControlAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "PhoneControlA11y"
-        private const val MAX_TREE_DEPTH = 32
+        private const val MAX_TREE_DEPTH = 64
+        private const val MAX_VISITED_NODES = 3_000
         private const val MAX_RAW_NODES = 600
 
         private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
